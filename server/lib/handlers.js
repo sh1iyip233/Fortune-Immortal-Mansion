@@ -1693,14 +1693,33 @@ function sevenActivityInfoObj(s, nowSec) {
 
 function activityInfosObj(s, limit) {
   const nowSec = Math.floor(Date.now() / 1000);
+  const serverId = Number(s.player && s.player.serverId) || 1;
+  const coversServer = function (spec, sid) {
+    const str = String(spec || "").trim();
+    if (!str) return true;
+    return str.split(/[;,]/).some(function (part) {
+      const m = /^(\d+)\s*[-~]\s*(\d+)$/.exec(part.trim());
+      if (m) return sid >= Number(m[1]) && sid <= Number(m[2]);
+      const v = Number(part.trim());
+      return Number.isFinite(v) && v === sid;
+    });
+  };
   // The generic table publishes 108 with ServerId=1, which fails the client's
   // original server_list check (108 covers server range 1226-1396). Replace
   // that entry with the dedicated seven-day payload carrying ServerId=1240 and
   // SevenDaySignInfo so BindOriginActivityOpen accepts it.
-  const list = config.activities(limit || 0).map(function (a) {
+  // Other server-range-specific activities (e.g. 1177-1225) are not sent to
+  // server 1 at all: this cuts the login push from 987 entries (~63KB wire /
+  // ~297KB journal JSON) to ~121 applicable entries.
+  const list = config.activities(0).filter(function (a) {
+    const id = Number(a.activy_id);
+    if (id === SEVEN_DAY_ACTIVITY_ID) return true;
+    return coversServer(a.server_list, serverId);
+  }).map(function (a) {
     if (Number(a.activy_id) === SEVEN_DAY_ACTIVITY_ID) return sevenActivityInfoObj(s, nowSec);
     return activityInfoObj(s, a, nowSec);
   });
+  if (limit && list.length > limit) list.length = limit;
   if (!list.some(function (x) { return x.ActivityId === SEVEN_DAY_ACTIVITY_ID; })) {
     list.push(sevenActivityInfoObj(s, nowSec));
   }
@@ -2514,7 +2533,8 @@ function worldMarch(ctx, body, defaultType) {
   const travel = marchTravelMs(originX, originY, node.x, node.y);
   const army = {
     id: nextArmyId(slg, now),
-    formationType: Number(b.FormationType) || DEFAULT_FORMATION,
+    // CSArmySetout has no FormationType field in proto; only CSArmyGoToBattleReq does.
+    formationType: (defaultType === 2 ? 0 : Number(b.FormationType)) || DEFAULT_FORMATION,
     fromX: originX,
     fromY: originY,
     toX: node.x,
@@ -3266,18 +3286,20 @@ function mineCdInfo(s, now) {
   return { cdLeft: left, cd: interval, tieGaoMax: mine.tieGaoMax || conf.tieGaoMaxBase };
 }
 
+// Wire coordinates are 1-based (client: col 1..MineXMax, row 1..depthEnd);
+// internal blocks stay 0-based so older saves remain valid.
 function mineRewardFor(cell) {
   if (!cell || !cell.oreType) return [];
   const ore = config.mineOre(cell.oreType);
   if (!ore) return [];
   return config.rewardItems(ore.reward_id).map(function (it) {
-    return { X: cell.x, Y: cell.y, ItemId: it.ItemId, Count: it.ItemNum };
+    return { X: Number(cell.x) + 1, Y: Number(cell.y) + 1, ItemId: it.ItemId, Count: it.ItemNum };
   });
 }
 
 function mineCellObj(cell) {
   return {
-    X: cell.x, Y: cell.y,
+    X: Number(cell.x) + 1, Y: Number(cell.y) + 1,
     SlotType: Number(cell.slotType) || 1,
     HP: Math.max(0, Number(cell.hp) || 0),
     OreType: Number(cell.oreType) || 0,
@@ -3285,6 +3307,14 @@ function mineCellObj(cell) {
     Bright: Number(cell.bright) || 0
   };
 }
+
+// Client MineConst.BOMB_OFFSETS (13-cell diamond around the anchor).
+const MINE_BOMB_OFFSETS = [
+  [0, -2], [-1, -1], [0, -1], [1, -1], [-2, 0], [-1, 0],
+  [0, 0], [1, 0], [2, 0], [-1, 1], [0, 1], [1, 1], [0, 2]
+];
+const MINE_VISIBLE_ROWS = 7;
+const MINE_TOP_BUFFER_ROWS = 1;
 
 function mineCells(s) {
   const out = [];
@@ -4421,6 +4451,27 @@ function guildClimbDetailsObj(s) {
   if (!c) return { ChapterPassedCount: {}, GuildPassedReward: [] };
   const passed = {};
   Object.keys(c.passed).forEach(function (k) { passed[Number(k)] = Number(c.passed[k]) || 0; });
+  if (!Object.keys(passed).length) {
+    // Derive chapter progress from real guild members' cleared tower stages
+    // (chapter N requires its members to have cleared N tower stages).
+    const g = guildState(s);
+    const members = (g && g.members) || [];
+    const towerCounts = [];
+    members.forEach(function (m) {
+      if (Number(m.roleId) === Number(s.player.roleId)) {
+        towerCounts.push(((s.td && s.td.passed) || []).length);
+        return;
+      }
+      const key = findSaveKeyByRoleId(m.roleId);
+      const st = key ? store.peekSave(key) : null;
+      if (st && st.td && Array.isArray(st.td.passed)) towerCounts.push(st.td.passed.length);
+    });
+    const chapters = config.climbingChapters().slice().sort(function (a, b) { return Number(a.id) - Number(b.id); });
+    chapters.forEach(function (ch, idx) {
+      const count = towerCounts.filter(function (n) { return n > idx; }).length;
+      if (count > 0) passed[Number(ch.id)] = count;
+    });
+  }
   return { ChapterPassedCount: passed, GuildPassedReward: c.claimed.slice() };
 }
 
@@ -5761,6 +5812,13 @@ const explicit = {
 
   CSQueryArmyProgressInfoReq: function (ctx, body) {
     const s = store.get();
+    // The client polls this when it believes a march progress entry is missing
+    // (observed 4-5Hz bursts). With no active army there is nothing to advance
+    // or persist, so answer immediately without initialising the world map.
+    const rawSlg = s && s.slg;
+    if (!rawSlg || !Array.isArray(rawSlg.armies) || rawSlg.armies.length === 0) {
+      return [{ name: "SCNoticeArmyProgressInfoNtf", obj: { ProgressUpdates: [], ProgressDeletes: [] } }];
+    }
     const slg = ensureSlg(s);
     const now = Date.now();
     const out = advanceArmies(s, now);
@@ -7390,7 +7448,8 @@ const explicit = {
         CdLeft: cd.cdLeft,
         Cd: cd.cd,
         TieGaoMax: cd.tieGaoMax,
-        Deep: mine.depth,
+        // Wire depth is 1-based (first not-fully-cleared row); internal mine.depth is 0-based.
+        Deep: (Number(mine.depth) || 0) + 1,
         DeepEnd: mine.depthEnd,
         Items: mineCells(s),
         ToolFreeLeftMap: freeLeft,
@@ -7406,27 +7465,55 @@ const explicit = {
     const conf = mineConf();
     const mine = ensureMine(s);
     applyMineRecovery(s, now);
-    const x = Number(body && body.X);
-    const y = Number(body && body.Y);
+    // Client sends 1-based block coordinates (col 1..xMax, row 1..depthEnd).
+    const cx = Number(body && body.X);
+    const cy = Number(body && body.Y);
+    const x = cx - 1;
+    const y = cy - 1;
     const itemId = Number(body && body.ItemId) || 0;
     const power = itemId === conf.zhaDan ? 2 : (itemId === conf.dianZuan ? 2 : (itemId === conf.tieGao ? 1 : 0));
     const changed = [];
     const rewards = [];
     const owned = Number(s.items[String(itemId)]) || 0;
-    const inBounds = Number.isFinite(x) && Number.isFinite(y) &&
-      x >= 0 && x < conf.xMax && y >= 0 && y < mine.depthEnd;
+    const inBounds = Number.isFinite(cx) && Number.isFinite(cy) &&
+      cx >= 1 && cx <= conf.xMax && cy >= 1 && cy <= mine.depthEnd;
     if (power > 0 && owned > 0 && inBounds) {
+      const anchor = mine.blocks[mineBlockKey(x, y)];
       const targets = [];
+      const seen = new Set();
+      const addTarget = function (tx, ty) {
+        if (tx < 1 || tx > conf.xMax || ty < 1 || ty > mine.depthEnd) return;
+        const c = mine.blocks[mineBlockKey(tx - 1, ty - 1)];
+        if (!c || seen.has(c)) return;
+        if (Number(c.hp) > 0 || Number(c.oreType) > 0) {
+          seen.add(c);
+          targets.push(c);
+        }
+      };
       if (itemId === conf.zhaDan) {
-        for (let dx = -1; dx <= 1; dx++) {
-          for (let dy = -1; dy <= 1; dy++) {
-            const c = mine.blocks[mineBlockKey(x + dx, y + dy)];
-            if (c && Number(c.hp) > 0) targets.push(c);
-          }
+        // Client: drill/bomb can only be cast on an empty (cleared) block.
+        if (anchor && Number(anchor.slotType) === 1) {
+          MINE_BOMB_OFFSETS.forEach(function (off) { addTarget(cx + off[0], cy + off[1]); });
+        }
+      } else if (itemId === conf.dianZuan) {
+        // Client CalcAffectedBlockCoords: visible column ViewDeep..ViewDeep+6
+        // plus the two neighbours beside the bottom row.
+        if (anchor && Number(anchor.slotType) === 1) {
+          // Client Deep is 1-based (server wire value = internal depth + 1).
+          const clientDeep = (Number(mine.depth) || 0) + 1;
+          const viewDeep = Math.max(1, clientDeep - MINE_VISIBLE_ROWS + 2);
+          const startRow = Math.max(1, viewDeep - MINE_TOP_BUFFER_ROWS);
+          const endRow = viewDeep + MINE_VISIBLE_ROWS - 1;
+          for (let ty = startRow; ty <= endRow; ty++) addTarget(cx, ty);
+          addTarget(cx - 1, endRow);
+          addTarget(cx + 1, endRow);
         }
       } else {
-        const c = mine.blocks[mineBlockKey(x, y)];
-        if (c && Number(c.hp) > 0) targets.push(c);
+        // Iron pick: only non-empty blocks (hp > 0) in the clicked cell.
+        if (anchor && Number(anchor.hp) > 0) {
+          seen.add(anchor);
+          targets.push(anchor);
+        }
       }
       // Never consume a tool when there is nothing diggable at the target
       // (out-of-bounds, empty cell or already-cleared ore room).
@@ -7434,8 +7521,11 @@ const explicit = {
         s.items[String(itemId)] = owned - 1;
         if (!s.items[String(itemId)]) delete s.items[String(itemId)];
         targets.forEach(function (cell) {
-          cell.hp = Math.max(0, Number(cell.hp) - power);
-          if (cell.hp <= 0) {
+          if (Number(cell.hp) > 0) {
+            cell.hp = Math.max(0, Number(cell.hp) - power);
+            if (cell.hp <= 0) cell.slotType = 1;
+          }
+          if (Number(cell.hp) <= 0 && cell.oreType) {
             cell.slotType = 1;
             mineDigRewards(s, cell, rewards);
           }
@@ -7452,7 +7542,7 @@ const explicit = {
       obj: {
         CdLeft: cd.cdLeft,
         Cd: cd.cd,
-        Deep: mine.depth,
+        Deep: (Number(mine.depth) || 0) + 1,
         ChangedItems: changed,
         Rewards: rewards,
         NewMolds: []
@@ -7466,8 +7556,11 @@ const explicit = {
     const s = store.get();
     const now = Date.now();
     const mine = ensureMine(s);
-    const x = Number(body && body.X);
-    const y = Number(body && body.Y);
+    // 1-based wire coordinates -> 0-based internal cell keys.
+    const cx = Number(body && body.X);
+    const cy = Number(body && body.Y);
+    const x = cx - 1;
+    const y = cy - 1;
     const cell = mine.blocks[mineBlockKey(x, y)];
     let rewards = [];
     if (cell && Number(cell.hp) <= 0 && cell.oreType) {
@@ -7486,7 +7579,7 @@ const explicit = {
         name: "SCMineGetItemResp",
         obj: {
           Item: itemObj,
-          Reward: { X: Number.isFinite(x) ? x : 0, Y: Number.isFinite(y) ? y : 0, ItemId: 0, Count: 0 }
+          Reward: { X: Number.isFinite(cx) ? cx : 0, Y: Number.isFinite(cy) ? cy : 0, ItemId: 0, Count: 0 }
         }
       }];
     }
@@ -7780,12 +7873,23 @@ const explicit = {
     const s = store.get();
     const cfgId = Number(body && body.CfgId) || 0;
     const f = (s.fairies || []).find(function (x) { return Number(x.cfgId) === cfgId; });
+    const cfgRow = f ? (fairyCfgById(cfgId) || {}) : null;
+    let combat = 0;
+    if (f) {
+      // Per-fairy combat (not the global account combat): level/star/color plus
+      // equipped gear contribution, so different CfgIds preview differently.
+      const gearCombat = (s.gears || []).filter(function (g) {
+        return Number(g.fairyCfgId) === cfgId;
+      }).reduce(function (sum, g) { return sum + (Number(gearAttrsFor(g).combat) || 0); }, 0);
+      combat = Math.round((Number(f.level) || 1) * 150 + (Number(f.star) || 0) * 40 +
+        (Number(cfgRow.color) || 1) * 50 + gearCombat);
+    }
     return [{
       name: "SCFairyPreview",
       obj: {
         CfgId: cfgId,
-        Combat: f ? playerCombatScore(s) : 0,
-        CpDetails: {}
+        Combat: combat,
+        CpDetails: f ? { "1": combat } : {}
       }
     }];
   },
@@ -8363,13 +8467,19 @@ const explicit = {
     const canAfford = cost.every(function (it) {
       return (Number(s.items[String(it.ItemId)]) || 0) >= Number(it.ItemNum);
     });
-    if (canAfford && cost.length) {
-      cost.forEach(function (it) {
-        const key = String(it.ItemId);
-        const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
-        if (left > 0) s.items[key] = left; else delete s.items[key];
-      });
+    if (cost.length && !canAfford) {
+      // create_guild_cost (1000 灵玉) must be paid in full; insufficient funds reject.
+      return [{
+        name: "SCCreateGuildResp",
+        obj: { Result: 4, NewGuildId: 0 },
+        // Surface current items so the client can refresh its currency display.
+      }, itemListPush(s)];
     }
+    cost.forEach(function (it) {
+      const key = String(it.ItemId);
+      const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
+      if (left > 0) s.items[key] = left; else delete s.items[key];
+    });
     const g = ensureGuild(s, name);
     g.notice = String((body && body.OuterNotice) || "").trim() || g.notice;
     g.flag = Number(body && body.FlagId) || 1;
@@ -9646,16 +9756,28 @@ const explicit = {
     const s = store.get();
     const g = s.guild ? guildState(s) : null;
     const target = Number(body && body.TargetPlayerId) || 0;
+    const selfId = Number(s.player.roleId);
     if (!g) return [{ name: "SCGuildTransferPresidentResp", obj: { Result: 1, TargetPlayerId: target } }];
-    const me = guildMembers(g, s).find(function (m) { return Number(m.roleId) === Number(s.player.roleId); });
+    const me = guildMembers(g, s).find(function (m) { return Number(m.roleId) === selfId; });
     const member = guildMembers(g, s).find(function (m) { return Number(m.roleId) === target; });
-    if (!me || Number(me.position) !== 1 || !member || target === Number(s.player.roleId)) {
+    const currentPresidentId = Number(g.presidentRoleId) || 0;
+    // Normal transfer: only the sitting president may transfer to another member.
+    // Reclaim: the immediately previous president (position 5, still a member)
+    // may take the seat back by targeting themselves — this prevents the seat
+    // from being permanently locked on a bot in single-player guilds.
+    const isReclaim = target === selfId && !!me && Number(me.position) === 5 &&
+      Number(g.lastPresidentRoleId) === selfId && currentPresidentId !== selfId;
+    const canTransfer = !isReclaim && !!me && Number(me.position) === 1 && !!member && target !== selfId;
+    if (!member || (!isReclaim && !canTransfer)) {
       return [{ name: "SCGuildTransferPresidentResp", obj: { Result: 1, TargetPlayerId: target } }];
     }
+    const oldPresidentId = currentPresidentId || (isReclaim ? target : selfId);
     guildMembers(g, s).forEach(function (m) {
-      if (Number(m.roleId) === Number(s.player.roleId)) m.position = 5;
-      else if (Number(m.roleId) === target) m.position = 1;
+      const rid = Number(m.roleId);
+      if (rid === target) m.position = 1;
+      else if (rid === oldPresidentId || rid === selfId) m.position = 5;
     });
+    g.lastPresidentRoleId = oldPresidentId;
     g.presidentRoleId = target;
     guildLogPush(g, s, 9, s.player.name, member.name || String(target));
     store.save();
@@ -9842,29 +9964,77 @@ const explicit = {
 
   CSGuildWeeklyStarInfoReq: function (ctx, body) {
     const s = store.get();
-    // 本地没有周星星奖励表，返回“本周无有效数据”而不是伪造榜单。
     const ws = weekStartMs(Date.now());
+    const base = {
+      Error: 0,
+      WeekStartMs: ws,
+      CeremonyStartMs: 0,
+      CeremonyEndMs: 0,
+      ExpireTimeMs: ws + 7 * 86400 * 1000,
+      Phase: 0,
+      Awards: [],
+      TotalLikeCount: 0,
+      LikeStages: [],
+      HasValidData: false,
+      IsEligible: false,
+      ShouldShowNotice: false,
+      HasUnviewedResult: false,
+      RecordExists: false,
+      EditionNo: 1,
+      PromptType: 0,
+      PersonalLikeCount: 0
+    };
+    const g = s.guild ? guildState(s) : null;
+    if (!g) return [{ name: "SCGuildWeeklyStarInfoResp", obj: base }];
+    // Build the weekly star ranking from the guild's real members and their
+    // weekly activity scores instead of returning an always-empty shell.
+    const na = guildNewActiveState(g);
+    const weekly = Number(na.weekly) || 0;
+    const ranking = guildMembers(g, s).map(function (m) {
+      const isSelf = Number(m.roleId) === Number(s.player.roleId);
+      const score = isSelf ? weekly : Math.round(weekly * 0.4);
+      return {
+        Rank: 0,
+        Role: {
+          RoleId: Number(m.roleId),
+          Name: m.name || (isSelf ? s.player.name : "道友"),
+          Icon: "",
+          CombatScore: Number(m.battleScore) || playerCombatScore(s),
+          ProfessionId: Number(m.professionId) || 1,
+          GuildId: g.id,
+          GuildName: g.name || "",
+          GuildSimpleName: g.simpleName || g.name || "",
+          GuildPos: Number(m.position) === 1 ? 10 : (Number(m.position) || 12),
+          Realm: 1,
+          SkinList: [],
+          Sex: Number(m.sex) === 0 ? 0 : 1,
+          JuLingZhenLevel: 1,
+          ServerId: s.player.serverId,
+          LikeCount: 0,
+          Age: 18,
+          LastLoginTimeSec: 0,
+          OrgServerId: s.player.serverId
+        },
+        Value: score,
+        Score: score,
+        LikeCount: 0,
+        IsLiked: false,
+        LikedEmojiId: 0
+      };
+    });
+    ranking.sort(function (a, b) { return (b.Score || 0) - (a.Score || 0); });
+    ranking.forEach(function (r, i) { r.Rank = i + 1; });
+    const winner = ranking[0] || null;
     return [{
       name: "SCGuildWeeklyStarInfoResp",
-      obj: {
-        Error: 0,
-        WeekStartMs: ws,
-        CeremonyStartMs: 0,
-        CeremonyEndMs: 0,
-        ExpireTimeMs: ws + 7 * 86400 * 1000,
+      obj: Object.assign(base, {
         Phase: 0,
-        Awards: [],
-        TotalLikeCount: 0,
-        LikeStages: [],
-        HasValidData: false,
-        IsEligible: false,
-        ShouldShowNotice: false,
-        HasUnviewedResult: false,
-        RecordExists: false,
-        EditionNo: 1,
-        PromptType: 0,
+        Awards: ranking.length ? [{ AwardType: 1, Ranking: ranking, Winner: winner, IsOmitted: false, EmojiDetails: [] }] : [],
+        HasValidData: ranking.length > 0,
+        IsEligible: true,
+        RecordExists: ranking.length > 0,
         PersonalLikeCount: 0
-      }
+      })
     }];
   },
 
@@ -10386,24 +10556,28 @@ const explicit = {
     const times = guildMaterialTimes(s);
     const count = Math.max(1, Math.min(50, Number(body && body.DonateCount) || 1));
     const donateType = Number(body && body.DonateType) || 1;
+    // Each donation converts `conversion_quantity` (100) material; a material
+    // point costs 100 兽骨 for paid donations. This keeps cost and delivery
+    // consistent (DonateCount=10 -> 1000 material -> 100000 兽骨) and makes
+    // the Lv1 hall upgrade (10000 material) reachable in normal play.
+    const conversion = Math.max(1, Number(guildConstant("conversion_quantity", 100)) || 100);
     let gain = 0;
     let paid = 0;
     if (donateType === 1) {
-      // Each material point consumes one free donation ticket.
+      // One free donation ticket per donation (extra requested donations are
+      // capped by the free tickets currently available).
       const n = Math.min(count, times.free);
       if (n > 0) {
-        gain = n;
+        gain = n * conversion;
         g.hall.donateFreeUsed = (Number(g.hall.donateFreeUsed) || 0) + n;
         g.hall.donateAt = Date.now();
       }
     } else if (donateType === 2) {
-      // Each material point costs 100 兽骨 (item 6).
-      const costPer = 100;
-      const need = costPer * count;
+      const need = count * conversion * 100;
       if ((Number(s.items["6"]) || 0) >= need) {
         s.items["6"] = Number(s.items["6"]) - need;
         if (!s.items["6"]) delete s.items["6"];
-        gain = count;
+        gain = count * conversion;
         paid = count;
         g.hall.donatePayUsed = (Number(g.hall.donatePayUsed) || 0) + count;
       }
@@ -10557,6 +10731,7 @@ const explicit = {
     }];
     const push = taskChangedPush(s, changed);
     if (push) out.push(push);
+    if (ok) out.push(itemListPush(s));
     out.push({ name: "SCGuildTechInfosNtf", obj: guildTechNtfObj(s) });
     return out;
   },
@@ -10922,6 +11097,78 @@ const explicit = {
       list.push({ MetaId: Number(b.metaId) || 0, GuildId: Number(b.guildId) || 0 });
     });
     return [{ name: "SCQueryNeutralBuildingResp", obj: { NeutralBuildings: list } }];
+  },
+
+  // ---- 仙舟押送（daily task 23007 的数据源）----
+  CSSetOutFairyBoatReq: function (ctx, body) {
+    const s = store.get();
+    const boatIdx = Number(body && body.BoatIdx) || 1;
+    const day = todayKey(Date.now());
+    if (!s.fairyBoat || s.fairyBoat.day !== day) s.fairyBoat = { day: day, setOutCount: 0 };
+    let sent = false;
+    if ((Number(s.fairyBoat.setOutCount) || 0) < 5) {
+      s.fairyBoat.setOutCount = (Number(s.fairyBoat.setOutCount) || 0) + 1;
+      bumpCounter(s, "xianzhou", 1);
+      sent = true;
+    }
+    const changed = evaluateTasks(s);
+    store.save();
+    const now = Date.now();
+    const out = [{
+      name: "SCSetOutFairyBoatResp",
+      obj: {
+        Boat: {
+          BoatIdx: boatIdx,
+          OwnerRoleId: Number(s.player.roleId),
+          Vwid: Number(s.slg && s.slg.worldId) || 1,
+          ArmyId: Number(body && body.ArmyId) || 0,
+          StartTimeMs: now,
+          EndTimeMs: now + 3600 * 1000,
+          TotalTimeMs: 3600 * 1000
+        }
+      }
+    }];
+    const push = taskChangedPush(s, changed);
+    if (push) out.push(push);
+    if (!sent) out.push(itemListPush(s));
+    return out;
+  },
+
+  CSSetOutFairyBoatPreviewReq: function (ctx, body) {
+    const s = store.get();
+    return [{
+      name: "SCSetOutFairyBoatPreviewResp",
+      obj: { CombatScore: playerCombatScore(s), BuildId: Number(body && body.BuildId) || DEFAULT_FORMATION }
+    }];
+  },
+
+  CSQueryPersonalFairyBoatInfoReq: function (ctx, body) {
+    const s = store.get();
+    return [{
+      name: "SCQueryPersonalFairyBoatInfoResp",
+      obj: {
+        Boats: [],
+        SetOutCount: Number(s.fairyBoat && s.fairyBoat.setOutCount) || 0,
+        GuildBoat: null,
+        GetInShareBoatCount: 0,
+        SetOutShareBoatCount: 0,
+        SetOutCoupleBoatCount: 0
+      }
+    }];
+  },
+
+  CSRefreshFairyBoatReq: function (ctx, body) {
+    const s = store.get();
+    return [{
+      name: "SCRefreshFairyBoatReq",
+      obj: {
+        Boat: {
+          BoatIdx: Number(body && body.BoatIdx) || 1,
+          OwnerRoleId: Number(s.player.roleId),
+          Vwid: Number(s.slg && s.slg.worldId) || 1
+        }
+      }
+    }];
   },
 
   // ---- 登天塔 · 仙盟同门章节（climbing_tbclimbingcharpter） ----

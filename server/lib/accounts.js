@@ -259,6 +259,25 @@ function login(body) {
   }
   user.lastLoginAt = Date.now();
   saveAccounts();
+  // A fresh HTTP login supersedes earlier tokens issued to this account
+  // (including the token returned by register), so retired tokens stop working.
+  const ss = loadSessions();
+  let revoked = false;
+  Object.keys(ss.tokens || {}).forEach(function (t) {
+    const rec = ss.tokens[t];
+    if (rec && Number(rec.userId) === Number(user.userId)) {
+      delete ss.tokens[t];
+      revoked = true;
+    }
+  });
+  Object.keys(ss.reLogin || {}).forEach(function (rid) {
+    const rec = ss.reLogin[rid];
+    if (rec && Number(rec.userId) === Number(user.userId)) {
+      delete ss.reLogin[rid];
+      revoked = true;
+    }
+  });
+  if (revoked) saveSessions();
   const token = issueToken(user);
   return {
     status: 200,

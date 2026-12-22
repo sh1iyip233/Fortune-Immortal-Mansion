@@ -319,7 +319,9 @@ async function main() {
   await pushed(take.cid, "SCMailNxNotify");
   log("mail ok (claimed " + (take.obj.OpRespMailIds || []).length + " mails)");
 
-  // 13) Guild: create, main info, hall, suggest/search.
+  // 13) Guild: create (costs 1000 灵玉 per guildconstant create_guild_cost), main info, hall, suggest/search.
+  const freeGift = await call("CSBuyGiftRewardReq", { GiftId: 990313 }, "SCBuyGiftRewardResp");
+  assert((freeGift.obj.Items || []).length > 0, "free starter gift 990313 failed");
   const g0 = await call("CSPlayerSelfGuildInfosReq", {}, "SCPlayerSelfGuildInfosResp");
   assert(g0.obj !== undefined, "self guild info missing");
   const gName = "仙门" + (Date.now() % 10000);

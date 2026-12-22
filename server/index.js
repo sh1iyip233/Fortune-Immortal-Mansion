@@ -432,6 +432,10 @@ function handleHttp(req, res) {
     readJsonBody(req, function (err, body) {
       if (err) return sendJson(res, err.status || 400, { ok: false, error: err.error || "请求格式错误" });
       const token = headerToken || String((body && body.token) || "");
+      if (!token) {
+        sendJson(res, 401, { ok: false, error: "未登录或登录已过期" });
+        return;
+      }
       const matched = findSocketsByToken(token);
       accounts.logout(token); // revokes token + associated reLogin record
       matched.forEach(function (sock) {
@@ -616,7 +620,7 @@ wss.on("connection", function (socket, request) {
     }
 
     const PRE_AUTH_ALLOWED = { CSServerListLS: 1, CSReLogin: 1, CSPing: 1, CSLogoff: 1 };
-    const PRE_SAVE_ALLOWED = { CSServerListLS: 1, CSGetServerList: 1, CSLogin: 1, CSReLogin: 1, CSPing: 1, CSLogoff: 1, CSLatency: 1 };
+    const PRE_SAVE_ALLOWED = { CSServerListLS: 1, CSLogin: 1, CSReLogin: 1, CSPing: 1, CSLogoff: 1, CSLatency: 1 };
     if (!socket.session.authed && !PRE_AUTH_ALLOWED[name]) {
       sendResponses([{ name: "SCLogoff", obj: { Reason: 8 }, closeAfter: true }], frame.cSerialId);
       return;
