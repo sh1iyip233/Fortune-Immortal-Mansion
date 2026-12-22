@@ -1,0 +1,18 @@
+{
+  "name": "zaohua-standalone-server",
+  "version": "1.0.0",
+  "description": "Multi-account local Node server for the WeChat mini-game 造化仙府",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "test": "node test_client.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "protobufjs": "^8.8.1",
+    "ws": "^8.23.2"
+  }
+}

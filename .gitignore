@@ -1,0 +1,18 @@
+# 测试与运行时临时产物
+.edge-*/
+.mimosa/
+_subagents/
+
+# Node
+node_modules/
+
+# 服务端运行时数据与日志（账号/存档/会话不入库）
+server/data/
+server/logs/
+*.log
+*.out
+server/probe_out*.txt
+server/test_out*.txt
+
+# 根目录测试截图
+/*.png

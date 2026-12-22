@@ -1,0 +1,352 @@
+"use strict";
+/*
+ * Protocol-level regression test for the multi-account clean server.
+ *
+ * Registers a brand-new account through the HTTP auth API, connects over the
+ * game WebSocket using the auth token, and walks the original new-player
+ * flow: clean starter state -> task/build/dispatch -> spirit-root stele
+ * recruit/reject -> fairy draw -> PVE campaign fight & settlement -> fairy
+ * level-up -> mail -> guild -> arena.
+ *
+ * Usage: node test_client.js   (server must be running on 127.0.0.1:5300)
+ */
+
+const WebSocket = require("ws");
+const framing = require("./lib/framing");
+const proto = require("./lib/proto");
+const config = require("./lib/config");
+
+const HOST = process.env.ZH_HOST || "127.0.0.1";
+const PORT = Number(process.env.ZH_PORT || 5300);
+const URL = "ws://" + HOST + ":" + PORT + "/ws";
+const API_BASE = "http://" + HOST + ":" + PORT;
+
+function secretHash(e, t) {
+  var i = 8e6,
+    n = ((e << 12 >>> 0) - t >>> 0 << 6 >>> 0) - e >>> 0,
+    a = ((t << 10 >>> 0) - e >>> 0 << 4 >>> 0) - t >>> 0;
+  return ((n %= i) * (a %= i) & 4294967295) >>> 0;
+}
+
+function encodeClientFrame(msgId, cSerialId, payload) {
+  const body = Buffer.from(payload);
+  framing.xorCoding(msgId + cSerialId, body);
+  const out = Buffer.alloc(10 + body.length);
+  out[0] = (msgId >>> 8) & 255;
+  out[1] = msgId & 255;
+  out[2] = (cSerialId >>> 24) & 255;
+  out[3] = (cSerialId >>> 16) & 255;
+  out[4] = (cSerialId >>> 8) & 255;
+  out[5] = cSerialId & 255;
+  const h = secretHash(msgId, cSerialId);
+  out[6] = (h >>> 24) & 255;
+  out[7] = (h >>> 16) & 255;
+  out[8] = (h >>> 8) & 255;
+  out[9] = h & 255;
+  body.copy(out, 10);
+  return out;
+}
+
+function decodeServerFrame(buf) {
+  const msgId = ((buf[0] << 8) | buf[1]) >>> 0;
+  const cSerialId = (((buf[2] << 24) | (buf[3] << 16) | (buf[4] << 8) | buf[5]) >>> 0);
+  const sSerialId = (((buf[6] << 24) | (buf[7] << 16) | (buf[8] << 8) | buf[9]) >>> 0);
+  const compress = buf[10];
+  const body = Buffer.from(buf.subarray(11));
+  framing.xorCoding(msgId + cSerialId, body);
+  const name = proto.nameById(msgId);
+  return { msgId, cSerialId, sSerialId, compress, name, body };
+}
+
+const received = [];
+let waiters = [];
+
+function onFrame(data) {
+  const f = decodeServerFrame(data);
+  f.obj = null;
+  if (f.name) {
+    try { f.obj = proto.decodeMessage(f.name, f.body); } catch (e) { f.decodeError = e.message; }
+  }
+  received.push(f);
+  if (process.env.TRACE_FRAMES) console.log("  recv " + f.name + "#" + f.cSerialId);
+  const pending = waiters;
+  waiters = [];
+  for (const w of pending) w();
+}
+
+function waitFor(predicate, timeoutMs, label) {
+  return new Promise(function (resolve, reject) {
+    const start = Date.now();
+    function check() {
+      const hit = received.find(predicate);
+      if (hit) return resolve(hit);
+      if (Date.now() - start > (timeoutMs || 5000)) {
+        return reject(new Error("timeout waiting for " + (label || predicate.toString())));
+      }
+      waiters.push(check);
+      setTimeout(check, 50);
+    }
+    check();
+  });
+}
+
+async function api(path, opts) {
+  const resp = await fetch(API_BASE + path, {
+    method: (opts && opts.method) || "GET",
+    headers: Object.assign({ "Content-Type": "application/json" }, (opts && opts.headers) || {}),
+    body: opts && opts.body ? JSON.stringify(opts.body) : undefined
+  });
+  const text = await resp.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
+  return { status: resp.status, data: data };
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error("ASSERT FAILED: " + msg);
+}
+
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+function log(msg) { console.log("  [ok] " + msg); }
+
+async function main() {
+  const username = "auto_" + Date.now().toString(36);
+  const password = "test1234";
+
+  // 1) Register a fresh account over the HTTP auth API.
+  const reg = await api("/api/auth/register", { method: "POST", body: { username, password, nickname: "测试道友" } });
+  assert(reg.status === 200 && reg.data.ok && reg.data.token && reg.data.userId, "register failed: " + JSON.stringify(reg));
+  const token = reg.data.token;
+  const userId = Number(reg.data.userId);
+  log("registered " + username + " userId=" + userId);
+
+  // 2) Connect and authenticate the WebSocket session.
+  const socket = await new Promise(function (resolve, reject) {
+    const s = new WebSocket(URL);
+    const timer = setTimeout(function () { reject(new Error("connect timeout")); }, 5000);
+    s.on("open", function () { clearTimeout(timer); resolve(s); });
+    s.on("error", function (e) { clearTimeout(timer); reject(e); });
+  });
+  socket.on("message", onFrame);
+  socket.on("error", function (e) { console.log("  ws error " + e.message); });
+
+  let serial = 0;
+  function send(name, obj) {
+    const id = proto.idByName(name);
+    if (id === null || id === undefined) throw new Error("unknown req " + name);
+    serial += 1;
+    const cSerial = serial;
+    const payload = proto.encodeMessage(name, obj || {});
+    socket.send(encodeClientFrame(id, cSerial, payload), { binary: true });
+    return cSerial;
+  }
+  async function call(reqName, body, respName, timeoutMs) {
+    const cid = send(reqName, body || {});
+    const frame = await waitFor(function (f) { return f.cSerialId === cid && f.name === respName; }, timeoutMs || 5000, respName);
+    if (frame.decodeError) throw new Error(respName + " decode error: " + frame.decodeError);
+    frame.cid = cid;
+    return frame;
+  }
+  async function pushed(cid, name, timeoutMs) {
+    return waitFor(function (f) { return f.cSerialId === cid && f.name === name; }, timeoutMs || 5000, name + "#" + cid);
+  }
+
+  // 3) CSServerListLS validates the token and binds the account.
+  const slr = await call("CSServerListLS", { UserId: userId, UserName: username, Token: token, ClientTS: Date.now() }, "SCServerListResp");
+  assert(Number(slr.obj.UserId) === userId, "server list userId mismatch");
+  log("server list ok (token accepted)");
+
+  // 4) Login into server 1 (fresh clean save).
+  const cidLogin = send("CSLogin", { ServerId: 1, UserId: userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
+  const loginResp = await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
+  await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+  const roleId = Number(loginResp.obj.RoleId);
+  assert(roleId > 0, "login did not assign roleId");
+  log("logged in roleId=" + roleId);
+
+  const loginPush = function (name) {
+    return received.find(function (f) { return f.cSerialId === cidLogin && f.name === name; });
+  };
+  assert(loginPush("SCBuildingInfoV2"), "missing SCBuildingInfoV2 on login");
+  assert(loginPush("SCTaskListResp"), "missing SCTaskListResp on login");
+  assert(loginPush("SCMailNxNotify"), "missing SCMailNxNotify on login");
+  assert(loginPush("SCNotifyAllActivityInfo"), "missing SCNotifyAllActivityInfo on login");
+  assert(loginPush("SCNotifyCommonEventResp"), "missing SCNotifyCommonEventResp on login");
+  assert(loginPush("SCApprenticeInfo"), "missing SCApprenticeInfo on login");
+
+  const buildings0 = loginPush("SCBuildingInfoV2").obj.Buildings || [];
+  const bIds0 = buildings0.map(function (b) { return Number(b.Id); });
+  assert(bIds0.indexOf(1001) >= 0 && bIds0.indexOf(2001) >= 0 && bIds0.indexOf(75001) >= 0, "clean starter buildings missing: " + bIds0);
+  const tasks0 = loginPush("SCTaskListResp").obj.Tasks || [];
+  const t101 = tasks0.filter(function (t) { return Number(t.TaskId) >= 32101 && Number(t.TaskId) <= 32108; });
+  assert(t101.length >= 6, "chapter 101 tasks not seeded: " + t101.length);
+  log("clean starter state ok: buildings=" + bIds0.join(",") + ", tasks=" + tasks0.length);
+
+  // 5) Claim first finished task (1001 Lv1 -> 32101).
+  const claim = await call("CSTaskGetRewardReq", { TaskIds: [32101] }, "SCTaskGetRewardResp");
+  const t32101 = (claim.obj.Tasks || []).find(function (t) { return Number(t.TaskId) === 32101; });
+  assert(t32101 && Number(t32101.Status) === 2, "task 32101 not received after claim");
+  log("task claim ok (32101 -> Received)");
+
+  // 6a) Timed upgrade: building 3001 stays Lv0 with future UpgradeEndTime, then
+  // CSSpiritBuildingExpand (sent by the client when the countdown ends) finishes it.
+  const cidBuild = send("CSBuildingLevelUpV2", { Id: 3001, Instant: false });
+  await waitFor(function (f) { return f.cSerialId === cidBuild && f.name === "SCBuildingLevelUpV2"; }, 3000, "SCBuildingLevelUpV2(3001)");
+  const buildInfo = await pushed(cidBuild, "SCBuildingInfoV2");
+  const b3001Start = (buildInfo.obj.Buildings || []).find(function (b) { return Number(b.Id) === 3001; });
+  assert(b3001Start && Number(b3001Start.Level) === 0, "timed build 3001 should stay Lv0 while building: " + (b3001Start && b3001Start.Level));
+  assert(Number(b3001Start.UpgradeEndTime) > Date.now(), "timed build 3001 has no future UpgradeEndTime");
+  await sleep(Math.max(0, Number(b3001Start.UpgradeEndTime) - Date.now()) + 300);
+  const cidExpand = send("CSSpiritBuildingExpand", { BuildingId: 3001 });
+  await waitFor(function (f) { return f.cSerialId === cidExpand && f.name === "SCSpiritBuildingExpand"; }, 3000, "SCSpiritBuildingExpand(3001)");
+  const buildDone = await pushed(cidExpand, "SCBuildingInfoV2");
+  const b3001 = (buildDone.obj.Buildings || []).find(function (b) { return Number(b.Id) === 3001; });
+  assert(b3001 && Number(b3001.Level) === 1 && Number(b3001.UpgradeEndTime) === 0, "3001 timed completion failed");
+  log("timed upgrade ok (3001 built after countdown + CSSpiritBuildingExpand)");
+
+  // 6b) Instant upgrade: 1001 -> Lv2 immediately, paying lingyu (quick_cost/quick_time).
+  const preExpandItems = await pushed(cidExpand, "SCItemListResp");
+  const beforeLingyu = (preExpandItems.obj.ItemList || []).find(function (it) { return Number(it.ItemId) === 2; });
+  const beforeLingyuCount = beforeLingyu ? Number(beforeLingyu.Count) : 0;
+  const cidUp = send("CSBuildingLevelUpV2", { Id: 1001, Instant: true });
+  await waitFor(function (f) { return f.cSerialId === cidUp && f.name === "SCBuildingLevelUpV2"; }, 3000, "SCBuildingLevelUpV2(1001)");
+  const upInfo = await pushed(cidUp, "SCBuildingInfoV2");
+  const b1001 = (upInfo.obj.Buildings || []).find(function (b) { return Number(b.Id) === 1001; });
+  assert(b1001 && Number(b1001.Level) === 2 && Number(b1001.UpgradeEndTime) === 0, "1001 instant upgrade did not reach Lv2");
+  const upItems = await pushed(cidUp, "SCItemListResp");
+  const lingyuAfter = (upItems.obj.ItemList || []).find(function (it) { return Number(it.ItemId) === 2; });
+  const afterLingyuCount = lingyuAfter ? Number(lingyuAfter.Count) : 0;
+  const constRows = config.table("constant_tbconstant");
+  const constRow = Array.isArray(constRows) ? constRows[0] : constRows;
+  const quickCost = Number(constRow && constRow.quick_cost) || 1;
+  const quickTime = Number(constRow && constRow.quick_time) || 30000;
+  const upRow = config.buildingLevelUp(1, 1) || {};
+  const upDuration = Number(upRow.time) || 0;
+  const expectedPrice = upDuration > 0 ? Math.max(0, Math.floor((upDuration + quickTime) / quickTime * quickCost)) : 0;
+  const rewardLingyu = config.pairsToItems(upRow.level_up_reward || [])
+    .filter(function (it) { return Number(it.ItemId) === 2; })
+    .reduce(function (a, it) { return a + Number(it.ItemNum); }, 0);
+  assert(afterLingyuCount === beforeLingyuCount - expectedPrice + rewardLingyu, "instant upgrade lingyu mismatch (" + beforeLingyuCount + " - " + expectedPrice + " + " + rewardLingyu + " != " + afterLingyuCount + ")");
+  const cidExp1001 = send("CSSpiritBuildingExpand", { BuildingId: 1001 });
+  await waitFor(function (f) { return f.cSerialId === cidExp1001 && f.name === "SCSpiritBuildingExpand"; }, 3000, "SCSpiritBuildingExpand(1001)");
+  const upInfo2 = await pushed(cidExp1001, "SCBuildingInfoV2");
+  const b1001b = (upInfo2.obj.Buildings || []).find(function (b) { return Number(b.Id) === 1001; });
+  assert(b1001b && Number(b1001b.Level) === 2, "1001 expand changed level unexpectedly");
+  log("instant upgrade ok (1001 Lv2, lingyu deducted)");
+
+  const apprInfo0 = await call("CSQueryBuildingApprenticeReq", {}, "SCApprenticeInfo");
+  const owned = apprInfo0.obj.Apprentices || [];
+  assert(owned.length >= 1, "clean account has no storyline disciples");
+  assert(owned.every(function (a) { return Number(a.Realm) >= 1000 && Array.isArray(a.Attrs) && a.Attrs.length > 0 && Number(a.DeathTime) > 0; }), "disciple realm/attrs/deathTime invalid");
+  log("buildings ok (1001 Lv2, 3001 Lv1), disciples=" + owned.length);
+
+  // 7) Assign a disciple to the spirit mine (task 32107 chain).
+  const firstId = Number(owned[0].Id);
+  const cidDisp = send("CSApprenticeBatchDispatchReq", { DispatchedApprentices: [{ BuildingId: 3001, ApprenticeIds: [firstId] }] });
+  await waitFor(function (f) { return f.cSerialId === cidDisp && f.name === "SCApprenticeBatchDispatchResp"; }, 3000, "SCApprenticeBatchDispatchResp");
+  const dispInfo = await pushed(cidDisp, "SCApprenticeInfo");
+  assert((dispInfo.obj.Apprentices || []).some(function (a) { return Number(a.Id) === firstId; }), "dispatched disciple vanished");
+  const dispBuild = await pushed(cidDisp, "SCBuildingInfoV2");
+  const b3001After = (dispBuild.obj.Buildings || []).find(function (b) { return Number(b.Id) === 3001; });
+  const assigned = b3001After && (b3001After.Apprentice || []).map(Number);
+  assert(assigned && assigned.indexOf(firstId) >= 0, "disciple not assigned to 3001");
+  log("dispatch ok (disciple " + firstId + " -> 3001)");
+
+  // 8) Spirit-root stele (8001): waiting candidates, recruit one, reject one.
+  const cidStele = send("CSBuildingLevelUpV2", { Id: 8001 });
+  await waitFor(function (f) { return f.cSerialId === cidStele && f.name === "SCBuildingLevelUpV2"; }, 3000, "SCBuildingLevelUpV2(8001)");
+  const steleInfo = await pushed(cidStele, "SCApprenticeInfo");
+  let cands = steleInfo.obj.BuildingApprentices || [];
+  if (!cands.length) {
+    const q = await call("CSQueryBuildingApprenticeReq", {}, "SCApprenticeInfo");
+    cands = q.obj.BuildingApprentices || [];
+  }
+  assert(cands.length >= 2, "spirit-root stele has no waiting candidates: " + cands.length);
+  const c0 = Number(cands[0].Id);
+  const c1 = Number(cands[1].Id);
+  const rec = await call("CSApprenticeRecruitReq", { ApprenticeId: c0 }, "SCApprenticeRecruitResp");
+  assert(Number(rec.obj.ApprenticeId) === c0, "recruit candidate failed");
+  await pushed(rec.cid, "SCApprenticeUpdate");
+  const rej = await call("CSApprenticeDismissReq", { ApprenticeId: c1, BuildingId: 0 }, "SCApprenticeDismissResp");
+  assert(Number(rej.obj.ApprenticeId) === c1, "reject candidate failed");
+  await pushed(rej.cid, "SCApprenticeUpdate");
+  log("spirit-root stele ok (candidates=" + cands.length + ", recruited " + c0 + ", rejected " + c1 + ")");
+
+  // 9) Fairy draw & query.
+  const draw = await call("CSFairyLotteryV2", { LotteryGroupId: 1, LotteryCnt: 1, isFreeLottery: true }, "SCFairyLotteryV2");
+  assert((draw.obj.RewardIds || []).length >= 1, "fairy draw returned nothing");
+  const fq0 = await pushed(draw.cid, "SCFairyQuery");
+  const fairies0 = fq0.obj.Fairies || [];
+  assert(fairies0.length >= 1, "fairy draw did not add an owned fairy");
+  const fairyCfg = Number(fairies0[0].CfgId);
+  log("fairy draw ok (cfgId=" + fairyCfg + ", total=" + fairies0.length + ")");
+
+  // 10) PVE campaign fight 1-1: start -> check -> pass result/rewards.
+  const start = await call("CSBattleStageStartReq", { BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 1, Query: false }, "SCBattleStartResp");
+  const bv2 = start.obj.BattleV2 || {};
+  assert(Number(bv2.MonsterGroupId) === 30001 && Number(bv2.SceneId) > 0, "battle start missing monster/scene");
+  assert(((bv2.Attacker || {}).BattleFairyList || []).length >= 1, "battle start has no attacker fairy");
+  const bf = ((bv2.Attacker || {}).BattleFairyList || [])[0].Fairy || {};
+  assert(Object.keys(bf.BattleSkillIds || {}).length >= 1, "battle fairy has no BattleSkillIds");
+  assert(Number(bf.Attrs && bf.Attrs.Props && bf.Attrs.Props[1]) > 0, "battle fairy has 0 hp");
+  const reportId = String(bv2.ReportUniqueId || "");
+  assert(reportId.length > 0, "battle start missing ReportUniqueId");
+  const check = await call("CSFightCheckReq", { BattleType: 1, BattleId: 1001, IsPass: true, Result: 1, ReportUniqueId: reportId }, "SCFightResultRespV2");
+  const pass = await pushed(check.cid, "SCBattleStagePassResp");
+  assert(Number(pass.obj.BattleResult) === 1, "battle result not Win");
+  const rewardIds = (pass.obj.RewardItems || []).map(function (it) { return Number(it.ItemId); });
+  assert(rewardIds.indexOf(80001) >= 0, "barrier 1001 rewards missing cultivation (80001): " + rewardIds);
+  const info = await call("CSBattleStageInfoReq", { RoleId: roleId }, "SCBattleStageInfoResp");
+  assert(Number(info.obj.BattleStageInfo.PassBattleStageId) === 1001 && Number(info.obj.BattleStageInfo.CurBattleStageId) === 1002, "battle stage did not advance");
+  log("campaign battle ok (1-1 win, rewards=" + rewardIds.join(",") + ", next=1-2)");
+
+  // 11) Fairy level-up consumes cultivation (修为 80001) and raises level.
+  const lvl = await call("CSFairyLevelUp", { CfgId: fairyCfg, AddLv: 2 }, "SCFairyLevelUp");
+  const fq1 = await pushed(lvl.cid, "SCFairyQuery");
+  const lvFairy = (fq1.obj.Fairies || []).find(function (f) { return Number(f.CfgId) === fairyCfg; });
+  assert(lvFairy && Number(lvFairy.Level) >= 3, "fairy level-up failed");
+  const itemFrame = await pushed(lvl.cid, "SCItemListResp");
+  const itemAfter = (itemFrame.obj.ItemList || []).find(function (it) { return Number(it.ItemId) === 80001; });
+  assert(itemAfter !== undefined && Number(itemAfter.Count) <= 2500 - 300, "cultivation cost not deducted");
+  log("fairy level-up ok (lv=" + lvFairy.Level + ")");
+
+  // 12) Mail NX query + one-key take attachments (with notify push).
+  const mail = await call("CSMailNxQueryChannel", { MailChannel: 1 }, "SCMailNxResp");
+  assert(mail.obj && (mail.obj.MailIds || []).length >= 0, "mail nx resp malformed");
+  const take = await call("CSMail2TakeAttachReq", { IsOneKey: true, Mail2Type: 0 }, "SCMail2OperateResp");
+  assert(take.obj && Array.isArray(take.obj.OpRespMailIds), "mail take malformed");
+  await pushed(take.cid, "SCMailNxNotify");
+  log("mail ok (claimed " + (take.obj.OpRespMailIds || []).length + " mails)");
+
+  // 13) Guild: create, main info, hall, suggest/search.
+  const g0 = await call("CSPlayerSelfGuildInfosReq", {}, "SCPlayerSelfGuildInfosResp");
+  assert(g0.obj !== undefined, "self guild info missing");
+  const gName = "仙门" + (Date.now() % 10000);
+  const gc = await call("CSCreateGuildReq", { GuildName: gName, FlagId: 1, FlagColor: 0 }, "SCCreateGuildResp");
+  assert(Number(gc.obj.Result) === 0, "create guild failed: " + JSON.stringify(gc.obj).slice(0, 120));
+  const gm = await call("CSGuildMainInfoReq", {}, "SCGuildMainInfoResp");
+  assert(gm.obj && gm.obj.GuildInfo && Number(gm.obj.GuildInfo.GuildID) > 0, "guild main info missing after create");
+  const hall = await call("CSGuildHallInfoReq", {}, "SCGuildHallInfoResp");
+  const hb = (hall.obj && hall.obj.GuildHallBasicInfo) || {};
+  assert(Number(hb.MaterialMaxCnt) > 0, "guild hall info malformed");
+  const sg = await call("CSGetSuggestGuildListReq", {}, "SCGetSuggestGuildListResp");
+  assert(sg.obj !== undefined, "suggest guild resp missing");
+  log("guild ok (id=" + gm.obj.GuildInfo.GuildID + ", " + gName + ")");
+
+  // 14) Arena basic endpoints.
+  const opp = await call("CSArenaOpponents", {}, "SCArenaOpponentsResp");
+  assert((opp.obj.Members || []).length > 0, "arena opponents empty");
+  const rank = await call("CSArenaRankInfo", {}, "SCArenaRankInfoResp");
+  assert(rank.obj !== undefined, "arena rank info missing");
+  log("arena ok (opponents=" + opp.obj.Members.length + ")");
+
+  console.log("\nALL PROTOCOL REGRESSION CHECKS PASSED (fresh account " + username + ")");
+  try { socket.close(); } catch (e) {}
+  setTimeout(function () { process.exit(0); }, 150);
+}
+
+main().catch(function (e) {
+  console.error("\nTEST FAILED: " + (e && e.stack || e));
+  process.exit(1);
+});

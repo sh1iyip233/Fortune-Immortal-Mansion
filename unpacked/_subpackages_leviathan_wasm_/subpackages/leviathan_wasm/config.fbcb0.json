@@ -1,0 +1,1 @@
+{"importBase":"import","nativeBase":"native","name":"leviathan_wasm","deps":[],"uuids":["42Y7YKpQdIJIcpmAwLQyHP"],"paths":{"0":["dont_delete",0]},"scenes":{},"packs":{},"versions":{"import":[0,"6222b"],"native":[]},"redirect":[],"debug":false,"extensionMap":{},"hasPreloadScript":true,"dependencyRelationships":{},"types":["cc.TextAsset"]}

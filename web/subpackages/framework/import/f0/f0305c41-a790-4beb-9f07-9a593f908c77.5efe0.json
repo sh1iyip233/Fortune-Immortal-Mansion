@@ -1,0 +1,1 @@
+[1,0,0,[["cc.TextAsset",["_name","text"],1]],[[0,0,1,3]],[[0,"README","* 来自https://github.com/hmoog/crypto-ts，也是https://github.com/brix/crypto-js的Ts版本\n\n没有通过node安装成module，而是直接源码形式，方便扩充和修改定制；特别是cocos下不应引入太多库造成包体变大。"]],0,0,[],[],[]]

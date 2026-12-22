@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>造化仙府 - Web</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%2314504a'/%3E%3Ctext x='32' y='45' font-size='36' text-anchor='middle' fill='%236fe0cf'%3E%E4%BB%99%3C/text%3E%3C/svg%3E">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; touch-action: none; }
+  /* The harness confines the drawing buffer to a portrait viewport; center it
+     in the browser window. !important survives the engine adapter rewriting
+     the canvas style attribute. */
+  body > canvas {
+    width: var(--game-css-width, 100vw) !important;
+    height: var(--game-css-height, 100vh) !important;
+    position: fixed !important;
+    left: 50% !important;
+    top: 50% !important;
+    transform: translate(-50%, -50%) !important;
+  }
+  #err { position: fixed; left: 0; right: 0; bottom: 0; max-height: 42%; overflow: auto;
+         background: rgba(120, 0, 0, .88); color: #fff; font: 12px/1.45 monospace;
+         padding: 8px; white-space: pre-wrap; display: none; z-index: 9999; }
+</style>
+</head>
+<body>
+<div id="err"></div>
+<script>
+  window.__logs = [];
+  (function () {
+    // Only enable full verbose console capture + title mirror when ?debug=1 is passed.
+    // Otherwise avoid per-call JSON.stringify and document.title mutations (heavy on mobile).
+    var debugMode = /(?:^|[?&])debug=1(?:&|$)/.test(location.search || "");
+    var maxLogs = debugMode ? 400 : 120;
+    ["log", "warn", "error", "info"].forEach(function (k) {
+      var orig = console[k].bind(console);
+      console[k] = function () {
+        var first = arguments.length ? arguments[0] : "";
+        var shouldRecord = debugMode || k === "error" || (typeof first === "string" && first.indexOf("@@") >= 0);
+        if (shouldRecord) {
+          var parts = [];
+          for (var i = 0; i < arguments.length; i++) {
+            var x = arguments[i];
+            try {
+              if (x instanceof Error) parts.push((x.name || "Error") + ": " + (x.message || "") + (debugMode && x.stack ? "\n" + x.stack : ""));
+              else if (debugMode && x && typeof x === "object") parts.push(JSON.stringify(x));
+              else parts.push(String(x));
+            } catch (e) { parts.push(String(x)); }
+          }
+          var line = k + ": " + parts.join(" ");
+          if (line.length > 512) line = line.slice(0, 512);
+          window.__logs.push(line);
+          if (window.__logs.length > maxLogs) window.__logs.shift();
+          if (debugMode) {
+            try { document.title = ("> " + line).slice(0, 90); } catch (e) {}
+          }
+        }
+        orig.apply(console, arguments);
+      };
+    });
+  })();
+  var errEl = document.getElementById("err");
+  function showErr(s) {
+    if (!errEl) return;
+    errEl.style.display = "block";
+    errEl.textContent += s + "\n";
+  }
+  window.addEventListener("error", function (e) {
+    showErr("[error] " + (e.message || e.type) + " " + (e.filename || "") + ":" + (e.lineno || ""));
+    try { console.log("@@ ERREVT " + (e.message || "") + " " + ((e.error && e.error.stack) || "")); } catch (x) {}
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    var r = e.reason;
+    showErr("[reject] " + (r && (r.stack || r.message || r)));
+    try { console.log("@@ REJ " + (r && (r.stack || r.message || r))); } catch (x) {}
+  });
+</script>
+<script src="harness.js?v=4.6.3.0-opt15"></script>
+<script src="auth.js"></script>
+<script>
+  Promise.all([window.__harnessReady, window.__zhAuthReady || Promise.resolve()]).then(function () {
+    window.__zhGameBooted = true;
+    var s = document.createElement("script");
+    s.src = "game.js";
+    document.body.appendChild(s);
+  });
+</script>
+</body>
+</html>

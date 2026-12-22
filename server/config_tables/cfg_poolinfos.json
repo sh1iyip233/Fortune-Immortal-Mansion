@@ -1,0 +1,1 @@
+[{"id":1,"name":"PreLoadPool1","packagename":"FrameworkPackage","assetname":"Assets/GameAssets/Cube.prefab","capacity":10,"preload":true},{"id":2,"name":"PreLoadPool2","packagename":"FrameworkPackage","assetname":"Assets/GameAssets/Cube.prefab","capacity":5,"preload":false}]

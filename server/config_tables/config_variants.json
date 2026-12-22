@@ -1,0 +1,1774 @@
+{
+  "version": 1,
+  "tables": {
+    "item_tbitems": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2674,
+          "mode": "diff",
+          "file": "item_tbitems_fshj_diff",
+          "start": 0,
+          "count": 348
+        }
+      ]
+    },
+    "item_tbgift": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 296,
+          "mode": "diff",
+          "file": "item_tbgift_fshj_diff",
+          "start": 0,
+          "count": 48
+        }
+      ]
+    },
+    "item_tblevelgift": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1230,
+          "mode": "diff",
+          "file": "item_tblevelgift_fshj_diff",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "constant_tbconstant": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "constant_tbconstant_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "guildconstant_tbguildconstant": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "guildconstant_tbguildconstant_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "buidingv2_tbbuildingv2system": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 86,
+          "mode": "full",
+          "file": "buidingv2_tbbuildingv2system_fshj",
+          "start": 0,
+          "count": 75
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2levelup": {
+      "key": "lvl",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1067,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2levelup_fshj",
+          "start": 0,
+          "count": 791
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2map": {
+      "key": "lvl",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 46,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2map_fshj",
+          "start": 0,
+          "count": 34
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2monster": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 71,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2monster_fshj",
+          "start": 0,
+          "count": 49
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2jingjie": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 45,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2jingjie_fshj",
+          "start": 0,
+          "count": 30
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2module": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 987,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2module_fshj",
+          "start": 0,
+          "count": 907
+        }
+      ]
+    },
+    "buildingv2_tbbuildingv2unlock": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 17,
+          "mode": "full",
+          "file": "buildingv2_tbbuildingv2unlock_fshj",
+          "start": 0,
+          "count": 14
+        }
+      ]
+    },
+    "attr_tbattr": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 837,
+          "mode": "full",
+          "file": "attr_tbattr_fshj",
+          "start": 0,
+          "count": 835
+        }
+      ]
+    },
+    "attr_tbattrcombatpre": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2002,
+          "mode": "full",
+          "file": "attr_tbattrcombatpre_fshj",
+          "start": 0,
+          "count": 68
+        }
+      ]
+    },
+    "attr_tbattrparam": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "attr_tbattrparam_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "attr_tbattrrealmsuppress": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 10,
+          "mode": "full",
+          "file": "attr_tbattrrealmsuppress_fshj",
+          "start": 0,
+          "count": 5
+        }
+      ]
+    },
+    "attr_tbattrpowerseg": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 30,
+          "mode": "full",
+          "file": "attr_tbattrpowerseg_fshj",
+          "start": 0,
+          "count": 31
+        }
+      ]
+    },
+    "arena_tbbattlejump": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 36,
+          "mode": "full",
+          "file": "arena_tbbattlejump_fshj",
+          "start": 0,
+          "count": 36
+        }
+      ]
+    },
+    "monster_tbmonster": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4428,
+          "mode": "full",
+          "file": "monster_tbmonster_fshj",
+          "start": 0,
+          "count": 4428
+        }
+      ]
+    },
+    "monster_tbmonstergroup": {
+      "key": "groupId",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5190,
+          "mode": "full",
+          "file": "monster_tbmonstergroup_fshj",
+          "start": 0,
+          "count": 5179
+        }
+      ]
+    },
+    "drop_tbdrop": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1699,
+          "mode": "diff",
+          "file": "drop_tbdrop_fshj_diff",
+          "start": 0,
+          "count": 69
+        }
+      ]
+    },
+    "drop_tbdropdata": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3129,
+          "mode": "full",
+          "file": "drop_tbdropdata_fshj",
+          "start": 0,
+          "count": 3229
+        }
+      ]
+    },
+    "newrolev2_tbrolelvl": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 200,
+          "mode": "full",
+          "file": "newrolev2_tbrolelvl_fshj",
+          "start": 0,
+          "count": 80
+        }
+      ]
+    },
+    "newrolev2_tbrolestar": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 12,
+          "mode": "full",
+          "file": "newrolev2_tbrolestar_fshj",
+          "start": 0,
+          "count": 12
+        }
+      ]
+    },
+    "newrolev2_tbrolerealm": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 33,
+          "mode": "full",
+          "file": "newrolev2_tbrolerealm_fshj",
+          "start": 0,
+          "count": 33
+        }
+      ]
+    },
+    "godlottery_tbpool": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 16,
+          "mode": "full",
+          "file": "godlottery_tbpool_fshj",
+          "start": 0,
+          "count": 15
+        }
+      ]
+    },
+    "abtest_tbabtest": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 15,
+          "mode": "diff",
+          "file": "abtest_tbabtest_fshj_diff",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "unlock_tbsystemunlock": {
+      "key": "unlock_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 567,
+          "mode": "diff",
+          "file": "unlock_tbsystemunlock_fshj_diff",
+          "start": 0,
+          "count": 47
+        }
+      ]
+    },
+    "skill_tbskillpro": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 7316,
+          "mode": "full",
+          "file": "skill_tbskillpro_fshj",
+          "start": 0,
+          "count": 7454
+        }
+      ]
+    },
+    "skill_tbskillbuffpro": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 8817,
+          "mode": "full",
+          "file": "skill_tbskillbuffpro_fshj",
+          "start": 0,
+          "count": 8910
+        }
+      ]
+    },
+    "skill_tbskillballpro": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 253,
+          "mode": "full",
+          "file": "skill_tbskillballpro_fshj",
+          "start": 0,
+          "count": 286
+        }
+      ]
+    },
+    "skill_tbskilllevel": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3984,
+          "mode": "full",
+          "file": "skill_tbskilllevel_fshj",
+          "start": 0,
+          "count": 3222
+        }
+      ]
+    },
+    "task_tbtask": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3369,
+          "mode": "full",
+          "file": "task_tbtask_fshj",
+          "start": 0,
+          "count": 3323
+        },
+        {
+          "baseStart": 3369,
+          "baseCount": 7,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "task_tbtaskchapter": {
+      "key": "chapter_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 10,
+          "mode": "full",
+          "file": "task_tbtaskchapter_fshj",
+          "start": 0,
+          "count": 10
+        }
+      ]
+    },
+    "task_tbdailytaskchest": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5,
+          "mode": "full",
+          "file": "task_tbdailytaskchest_fshj",
+          "start": 0,
+          "count": 5
+        }
+      ]
+    },
+    "barrier_tbbarrier": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 600,
+          "mode": "full",
+          "file": "barrier_tbbarrier_fshj",
+          "start": 0,
+          "count": 600
+        }
+      ]
+    },
+    "barrier_tbchapter": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 60,
+          "mode": "diff",
+          "file": "barrier_tbchapter_fshj_diff",
+          "start": 0,
+          "count": 6
+        }
+      ]
+    },
+    "common_gift_tbprivilegecard": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 38,
+          "mode": "diff",
+          "file": "common_gift_tbprivilegecard_fshj_diff",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "disciple_tbdisciplepool": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 368,
+          "mode": "diff",
+          "file": "disciple_tbdisciplepool_fshj_diff",
+          "start": 0,
+          "count": 230
+        }
+      ]
+    },
+    "disciple_tbdiscipleattr": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 985,
+          "mode": "full",
+          "file": "disciple_tbdiscipleattr_fshj",
+          "start": 0,
+          "count": 985
+        }
+      ]
+    },
+    "fangshi_tbfangshimain": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 13,
+          "mode": "full",
+          "file": "fangshi_tbfangshimain_fshj",
+          "start": 0,
+          "count": 11
+        }
+      ]
+    },
+    "gongfa_tbsection": {
+      "key": "section_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 12,
+          "mode": "full",
+          "file": "gongfa_tbsection_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "gongfa_tbgongfacell": {
+      "key": "node_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 266,
+          "mode": "full",
+          "file": "gongfa_tbgongfacell_fshj",
+          "start": 0,
+          "count": 191
+        }
+      ]
+    },
+    "gongfa_tbsubordinatenode": {
+      "key": "subordinate_node_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1814,
+          "mode": "full",
+          "file": "gongfa_tbsubordinatenode_fshj",
+          "start": 0,
+          "count": 913
+        }
+      ]
+    },
+    "function_jump_tbfunctionjump": {
+      "key": "jump_id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 536,
+          "mode": "diff",
+          "file": "function_jump_tbfunctionjump_fshj_diff",
+          "start": 0,
+          "count": 9
+        }
+      ]
+    },
+    "robot_tbrobot": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5264,
+          "mode": "full",
+          "file": "robot_tbrobot_fshj",
+          "start": 0,
+          "count": 5253
+        }
+      ]
+    },
+    "battle_loss_ratio_tbbattlelossratio": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 53,
+          "mode": "full",
+          "file": "battle_loss_ratio_tbbattlelossratio_fshj",
+          "start": 0,
+          "count": 53
+        }
+      ]
+    },
+    "action_cost_tbactioncost": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 63,
+          "mode": "full",
+          "file": "action_cost_tbactioncost_fshj",
+          "start": 0,
+          "count": 63
+        }
+      ]
+    },
+    "shenshi_suppress_tbshenshisuppress": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 8,
+          "mode": "diff",
+          "file": "shenshi_suppress_tbshenshisuppress_fshj_diff",
+          "start": 0,
+          "count": 8
+        }
+      ]
+    },
+    "soldier_tbsoldier": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 10,
+          "mode": "full",
+          "file": "soldier_tbsoldier_fshj",
+          "start": 0,
+          "count": 10
+        }
+      ]
+    },
+    "slg_res_tbslgres": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 264,
+          "mode": "full",
+          "file": "slg_res_tbslgres_fshj",
+          "start": 0,
+          "count": 264
+        }
+      ]
+    },
+    "slg_res_tbslgmonster": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 882,
+          "mode": "full",
+          "file": "slg_res_tbslgmonster_fshj",
+          "start": 0,
+          "count": 858
+        }
+      ]
+    },
+    "slg_res_tbslgmonsterreward": {
+      "key": "key",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 180,
+          "mode": "full",
+          "file": "slg_res_tbslgmonsterreward_fshj",
+          "start": 0,
+          "count": 180
+        }
+      ]
+    },
+    "slg_res_tbslgbarrier": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 63,
+          "mode": "full",
+          "file": "slg_res_tbslgbarrier_fshj",
+          "start": 0,
+          "count": 93
+        }
+      ]
+    },
+    "slg_res_tbslgdig": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 12,
+          "mode": "diff",
+          "file": "slg_res_tbslgdig_fshj_diff",
+          "start": 0,
+          "count": 4
+        }
+      ]
+    },
+    "skill_outside_pro_tbskilloutsidepro": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 838,
+          "mode": "full",
+          "file": "skill_outside_pro_tbskilloutsidepro_fshj",
+          "start": 0,
+          "count": 859
+        }
+      ]
+    },
+    "gvg_assemble_tbgvgassembletype": {
+      "key": "type",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 14,
+          "mode": "full",
+          "file": "gvg_assemble_tbgvgassembletype_fshj",
+          "start": 0,
+          "count": 14
+        }
+      ]
+    },
+    "leida_tbleidatask": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1083,
+          "mode": "full",
+          "file": "leida_tbleidatask_fshj",
+          "start": 0,
+          "count": 1233
+        }
+      ]
+    },
+    "leida_tbleidalvl": {
+      "key": "lvl",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 15,
+          "mode": "full",
+          "file": "leida_tbleidalvl_fshj",
+          "start": 0,
+          "count": 20
+        }
+      ]
+    },
+    "gvg_gvg_building_tbgvgbuilding": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 101,
+          "mode": "full",
+          "file": "gvg_gvg_building_tbgvgbuilding_fshj",
+          "start": 0,
+          "count": 101
+        },
+        {
+          "baseStart": 101,
+          "baseCount": 101,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 202,
+          "baseCount": 93,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "slg_world_boss_tbslgworldboss": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "slg_world_boss_tbslgworldboss_fshj",
+          "start": 0,
+          "count": 4
+        }
+      ]
+    },
+    "slg_world_boss_tbslgworldbossrank": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 32,
+          "mode": "full",
+          "file": "slg_world_boss_tbslgworldbossrank_fshj",
+          "start": 0,
+          "count": 32
+        }
+      ]
+    },
+    "slg_world_boss_tbslgworldbossreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 50,
+          "mode": "full",
+          "file": "slg_world_boss_tbslgworldbossreward_fshj",
+          "start": 0,
+          "count": 50
+        }
+      ]
+    },
+    "gvg_alliance_boss_tbguildbossactivity": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "gvg_alliance_boss_tbguildbossactivity_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "gvg_alliance_boss_tbguildbossdifficulty": {
+      "key": "key",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "gvg_alliance_boss_tbguildbossdifficulty_fshj",
+          "start": 0,
+          "count": 4
+        }
+      ]
+    },
+    "gvg_alliance_boss_tbguildbossrank": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 110,
+          "mode": "full",
+          "file": "gvg_alliance_boss_tbguildbossrank_fshj",
+          "start": 0,
+          "count": 135
+        }
+      ]
+    },
+    "gvg_alliance_boss_tbguildbossachievement": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 25,
+          "mode": "full",
+          "file": "gvg_alliance_boss_tbguildbossachievement_fshj",
+          "start": 0,
+          "count": 51
+        }
+      ]
+    },
+    "gvg_instructor_tbinstructoractivity": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2,
+          "mode": "full",
+          "file": "gvg_instructor_tbinstructoractivity_fshj",
+          "start": 0,
+          "count": 2
+        }
+      ]
+    },
+    "gvg_instructor_tbinstructordifficult": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 9,
+          "mode": "full",
+          "file": "gvg_instructor_tbinstructordifficult_fshj",
+          "start": 0,
+          "count": 9
+        }
+      ]
+    },
+    "gvg_instructor_tbinstructorreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 45,
+          "mode": "full",
+          "file": "gvg_instructor_tbinstructorreward_fshj",
+          "start": 0,
+          "count": 45
+        }
+      ]
+    },
+    "gvg_instructor_tbinstructorboss": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 9,
+          "mode": "full",
+          "file": "gvg_instructor_tbinstructorboss_fshj",
+          "start": 0,
+          "count": 9
+        }
+      ]
+    },
+    "gvg_doufa_tbgvgdoufa": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 128,
+          "mode": "full",
+          "file": "gvg_doufa_tbgvgdoufa_fshj",
+          "start": 0,
+          "count": 4
+        }
+      ]
+    },
+    "gvg_doufa_rank_tbgvgdoufarank": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 73,
+          "mode": "full",
+          "file": "gvg_doufa_rank_tbgvgdoufarank_fshj",
+          "start": 0,
+          "count": 79
+        }
+      ]
+    },
+    "gvg_doufa_stage_reward_tbgvgdoufastagereward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 10,
+          "mode": "full",
+          "file": "gvg_doufa_stage_reward_tbgvgdoufastagereward_fshj",
+          "start": 0,
+          "count": 10
+        }
+      ]
+    },
+    "vip_tbvipsource": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2,
+          "mode": "full",
+          "file": "vip_tbvipsource_fshj",
+          "start": 0,
+          "count": 2
+        }
+      ]
+    },
+    "act_battlepass_tbbattlepass": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 260,
+          "mode": "diff",
+          "file": "act_battlepass_tbbattlepass_fshj_diff",
+          "start": 0,
+          "count": 2
+        }
+      ]
+    },
+    "act_battlepass_tbbattlepassreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5794,
+          "mode": "diff",
+          "file": "act_battlepass_tbbattlepassreward_fshj_diff",
+          "start": 0,
+          "count": 6
+        }
+      ]
+    },
+    "show_tbshowcamp": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3,
+          "mode": "full",
+          "file": "show_tbshowcamp_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "skill_pro_tbskill_emitter": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2242,
+          "mode": "full",
+          "file": "skill_pro_tbskill_emitter_fshj",
+          "start": 0,
+          "count": 2286
+        }
+      ]
+    },
+    "skill_pro_tbskill_ball2": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 2428,
+          "mode": "full",
+          "file": "skill_pro_tbskill_ball2_fshj",
+          "start": 0,
+          "count": 2455
+        }
+      ]
+    },
+    "newcamp_restraint_tbnewcamprestraint": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3,
+          "mode": "full",
+          "file": "newcamp_restraint_tbnewcamprestraint_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "newcamp_prop_tbnewrolecampprop": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "newcamp_prop_tbnewrolecampprop_fshj",
+          "start": 0,
+          "count": 4
+        }
+      ]
+    },
+    "godgear_tbgear": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 20,
+          "mode": "full",
+          "file": "godgear_tbgear_fshj",
+          "start": 0,
+          "count": 20
+        }
+      ]
+    },
+    "godgear_tbgearenhance": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1620,
+          "mode": "full",
+          "file": "godgear_tbgearenhance_fshj",
+          "start": 0,
+          "count": 1220
+        }
+      ]
+    },
+    "godgear_tbgearforge": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 84,
+          "mode": "full",
+          "file": "godgear_tbgearforge_fshj",
+          "start": 0,
+          "count": 84
+        }
+      ]
+    },
+    "godgear_tbgearenhancelimit": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 81,
+          "mode": "full",
+          "file": "godgear_tbgearenhancelimit_fshj",
+          "start": 0,
+          "count": 101
+        }
+      ]
+    },
+    "top_commander_tbtopcommanderdailygoal": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 160,
+          "mode": "full",
+          "file": "top_commander_tbtopcommanderdailygoal_fshj",
+          "start": 0,
+          "count": 160
+        }
+      ]
+    },
+    "top_commander_tbtopcommanderrankreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 361,
+          "mode": "full",
+          "file": "top_commander_tbtopcommanderrankreward_fshj",
+          "start": 0,
+          "count": 361
+        }
+      ]
+    },
+    "act_turntable_tbturntable": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 87,
+          "mode": "diff",
+          "file": "act_turntable_tbturntable_fshj_diff",
+          "start": 0,
+          "count": 2
+        }
+      ]
+    },
+    "skill_replay_tbskillreplay": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 118,
+          "mode": "full",
+          "file": "skill_replay_tbskillreplay_fshj",
+          "start": 0,
+          "count": 121
+        }
+      ]
+    },
+    "power_overview_tbpoweroverview": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 37,
+          "mode": "full",
+          "file": "power_overview_tbpoweroverview_fshj",
+          "start": 0,
+          "count": 22
+        }
+      ]
+    },
+    "jingwei_tbjingweicfg": {
+      "key": "key",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 68,
+          "mode": "full",
+          "file": "jingwei_tbjingweicfg_fshj",
+          "start": 0,
+          "count": 68
+        }
+      ]
+    },
+    "jingwei_tbjingweireward": {
+      "key": "key",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 66,
+          "mode": "full",
+          "file": "jingwei_tbjingweireward_fshj",
+          "start": 0,
+          "count": 67
+        }
+      ]
+    },
+    "task_tbtaskchapterlimited": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 16,
+          "mode": "full",
+          "file": "task_tbtaskchapterlimited_fshj",
+          "start": 0,
+          "count": 16
+        }
+      ]
+    },
+    "character_tbfairy": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 53,
+          "mode": "full",
+          "file": "character_tbfairy_fshj",
+          "start": 0,
+          "count": 53
+        }
+      ]
+    },
+    "character_tbfairylevel": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 9000,
+          "mode": "full",
+          "file": "character_tbfairylevel_fshj",
+          "start": 0,
+          "count": 3600
+        }
+      ]
+    },
+    "character_tbfairystar": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1352,
+          "mode": "full",
+          "file": "character_tbfairystar_fshj",
+          "start": 0,
+          "count": 1352
+        }
+      ]
+    },
+    "character_tbfairyhonor": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 8428,
+          "mode": "full",
+          "file": "character_tbfairyhonor_fshj",
+          "start": 0,
+          "count": 8428
+        }
+      ]
+    },
+    "character_tbfairyskill": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 102,
+          "mode": "full",
+          "file": "character_tbfairyskill_fshj",
+          "start": 0,
+          "count": 165
+        }
+      ]
+    },
+    "battlefield_tbbattlefieldconstant": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "battlefield_tbbattlefieldconstant_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "battlefield_tbbattlefieldreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 8,
+          "mode": "full",
+          "file": "battlefield_tbbattlefieldreward_fshj",
+          "start": 0,
+          "count": 10
+        }
+      ]
+    },
+    "battlefield_tbbattlefieldsuccessreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "battlefield_tbbattlefieldsuccessreward_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "act_power_target_tbact_power_target": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 45,
+          "mode": "diff",
+          "file": "act_power_target_tbact_power_target_fshj_diff",
+          "start": 0,
+          "count": 9
+        }
+      ]
+    },
+    "power_target_tbpower_target": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 222,
+          "mode": "full",
+          "file": "power_target_tbpower_target_fshj",
+          "start": 0,
+          "count": 181
+        }
+      ]
+    },
+    "world_invader_tbinvaderhunt": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5,
+          "mode": "full",
+          "file": "world_invader_tbinvaderhunt_fshj",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 5,
+          "baseCount": 5,
+          "mode": "full",
+          "file": "world_invader_tbinvaderhunt_fshj",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 10,
+          "baseCount": 5,
+          "mode": "full",
+          "file": "world_invader_tbinvaderhunt_fshj",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "world_invader_tbinvaderrefreshconfig": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 7,
+          "mode": "full",
+          "file": "world_invader_tbinvaderrefreshconfig_fshj",
+          "start": 0,
+          "count": 7
+        },
+        {
+          "baseStart": 7,
+          "baseCount": 7,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 14,
+          "baseCount": 7,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "world_invader_tbinvaderconfig": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 70,
+          "mode": "full",
+          "file": "world_invader_tbinvaderconfig_fshj",
+          "start": 0,
+          "count": 70
+        },
+        {
+          "baseStart": 70,
+          "baseCount": 70,
+          "mode": "full",
+          "file": "world_invader_tbinvaderconfig_fshj",
+          "start": 70,
+          "count": 70
+        },
+        {
+          "baseStart": 140,
+          "baseCount": 70,
+          "mode": "full",
+          "file": "world_invader_tbinvaderconfig_fshj",
+          "start": 140,
+          "count": 70
+        }
+      ]
+    },
+    "chuancheng_tbchuanchenglv": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 240,
+          "mode": "full",
+          "file": "chuancheng_tbchuanchenglv_fshj",
+          "start": 0,
+          "count": 660
+        }
+      ]
+    },
+    "chuancheng_tbchuanchenggongming": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 32,
+          "mode": "full",
+          "file": "chuancheng_tbchuanchenggongming_fshj",
+          "start": 0,
+          "count": 38
+        }
+      ]
+    },
+    "new_fairy_weapon_tbfairy_weapon": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 23,
+          "mode": "full",
+          "file": "new_fairy_weapon_tbfairy_weapon_fshj",
+          "start": 0,
+          "count": 23
+        }
+      ]
+    },
+    "new_fairy_weapon_tbfairy_weapon_enhance": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 460,
+          "mode": "full",
+          "file": "new_fairy_weapon_tbfairy_weapon_enhance_fshj",
+          "start": 0,
+          "count": 230
+        }
+      ]
+    },
+    "three_lane_arena_tbthreelaneranksettlementreward": {
+      "key": "key",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 24,
+          "mode": "full",
+          "file": "three_lane_arena_tbthreelaneranksettlementreward_fshj",
+          "start": 0,
+          "count": 24
+        }
+      ]
+    },
+    "three_lane_arena_tbthreelanekillreward": {
+      "key": "kill_num",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 6,
+          "mode": "full",
+          "file": "three_lane_arena_tbthreelanekillreward_fshj",
+          "start": 0,
+          "count": 6
+        }
+      ]
+    },
+    "three_lane_arena_tbthreelanebattlebuff": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3,
+          "mode": "full",
+          "file": "three_lane_arena_tbthreelanebattlebuff_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "shuangxiu_tbshuangxiueffect": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 8,
+          "mode": "full",
+          "file": "shuangxiu_tbshuangxiueffect_fshj",
+          "start": 0,
+          "count": 8
+        }
+      ]
+    },
+    "shitu_tbshitureward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 12,
+          "mode": "full",
+          "file": "shitu_tbshitureward_fshj",
+          "start": 0,
+          "count": 12
+        }
+      ]
+    },
+    "gvg_gvg_mijing_tbgvgmijing": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijing_fshj",
+          "start": 0,
+          "count": 4
+        },
+        {
+          "baseStart": 4,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijing_fshj",
+          "start": 4,
+          "count": 4
+        },
+        {
+          "baseStart": 8,
+          "baseCount": 4,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "gvg_gvg_mijing_tbgvgmijinglevel": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 4,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijinglevel_fshj",
+          "start": 0,
+          "count": 4
+        },
+        {
+          "baseStart": 4,
+          "baseCount": 4,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 8,
+          "baseCount": 4,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "gvg_gvg_mijing_tbgvgmijingpersonalrank": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 28,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijingpersonalrank_fshj",
+          "start": 0,
+          "count": 28
+        },
+        {
+          "baseStart": 28,
+          "baseCount": 28,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 56,
+          "baseCount": 28,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "gvg_gvg_mijing_tbgvgmijingalliancerank": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 20,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijingalliancerank_fshj",
+          "start": 0,
+          "count": 20
+        },
+        {
+          "baseStart": 20,
+          "baseCount": 20,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        },
+        {
+          "baseStart": 40,
+          "baseCount": 20,
+          "mode": "base",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    },
+    "gvg_gvg_mijing_tbgvgmijingconstant": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "gvg_gvg_mijing_tbgvgmijingconstant_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "feisheng_tbfeishengconstant": {
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "feisheng_tbfeishengconstant_fshj",
+          "start": 0,
+          "count": 1
+        }
+      ]
+    },
+    "reward_tbnewreward": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 5661,
+          "mode": "full",
+          "file": "reward_tbnewreward_fshj",
+          "start": 0,
+          "count": 5906
+        }
+      ]
+    },
+    "guild_mobilize_tbguildmobilizetaskpool": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 10,
+          "mode": "full",
+          "file": "guild_mobilize_tbguildmobilizetaskpool_fshj",
+          "start": 0,
+          "count": 14
+        }
+      ]
+    },
+    "leida_tbleidadizong": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 30,
+          "mode": "diff",
+          "file": "leida_tbleidadizong_fshj_diff",
+          "start": 0,
+          "count": 6
+        }
+      ]
+    },
+    "gvg_obtain_tbgvgobtain": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 3,
+          "mode": "full",
+          "file": "gvg_obtain_tbgvgobtain_fshj",
+          "start": 0,
+          "count": 3
+        }
+      ]
+    },
+    "soldier_tbsoldierhuojingskill": {
+      "key": "id",
+      "layers": [
+        {
+          "baseStart": 0,
+          "baseCount": 1,
+          "mode": "full",
+          "file": "soldier_tbsoldierhuojingskill_fshj",
+          "start": 0,
+          "count": 0
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,1 @@
+[{"id":30001,"task_type":1,"parameter":[1],"goto_guid":0,"reward":0,"time":86400,"title":"sp_guild_task_30001_title","desc":"sp_guild_task_30001_desc","image":"icon_lobby_Todo02"},{"id":30002,"task_type":2,"parameter":[1],"goto_guid":0,"reward":0,"time":172800,"title":"sp_guild_task_30002_title","desc":"sp_guild_task_30002_desc","image":"icon_lobby_Todo01"}]

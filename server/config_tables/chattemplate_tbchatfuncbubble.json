@@ -1,0 +1,1 @@
+[{"id":1,"type":1,"priority":1,"check_func":"CheckIsShowRedPacket"},{"id":2,"type":2,"priority":2,"check_func":"CheckIsShowDigMachine"}]

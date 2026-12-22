@@ -1,0 +1,175 @@
+# 造化仙府 多账号本地服务端
+
+微信小游戏《造化仙府》（Cocos Creator + protobuf + 自定义 XOR 分帧）的本地多账号服务端（Node.js）。默认使用 clean 新号模式：新账号从官方初始物品/建筑重新走完原版引导与主线流程；设置 `ZH_SANDBOX_MODE=1` 才恢复旧的单人沙盒初始资源。
+
+## 能做什么
+
+- 完整复刻客户端的**网络协议**：protobuf 编解码、XOR 混淆分帧、大小端、消息 ID 注册表。
+- 实现完整**登录握手**：`CSServerListLS → SCServerListResp → CSLogin → SCLoginResp + SCLoginComplete`，以及断线重连 `CSReLogin`、心跳 `CSPing → SCPong`、登出 `CSLogoff`。
+- **多账号与 Token 鉴权**：HTTP API `/api/auth/register`、`/api/auth/login`、`/api/auth/me`、`/api/auth/logout`；WebSocket 首包 `CSServerListLS` 携带 `Token` 校验账号，随后按 `saveKey = u_<uid>_s_<sid>` 隔离存档（`data/saves/u_<uid>_s_<sid>.json`）。
+- 登录后主动推送玩家数据：建筑列表、物品列表、任务列表、邮件列表、世界信息、活动大厅、法宝/弟子数据。
+- 已实现**可持久化的核心玩法数据与操作**：
+  - **货币/物品**：灵石、灵木、兽骨、云铁、灵玉、抽卡券等；`CSUseItemReq` / `CSUseItemBatchReq` 消耗并回推物品列表；背包保底放入可用道具。
+  - **建筑**：初始三栋（1001/2001/75001）；初始化、信息、收取产出（按离线时长累积，5 分钟一档、上限 8 小时）、点击奖励、上阵精灵、刷新。**定时升级**：`CSBuildingLevelUpV2(Instant=false)` 按配置 `time` 设置 `UpgradeEndTime`（升级中 Level 保持旧值），倒计时结束后客户端发 `CSSpiritBuildingExpand` 才真正升级并发放 `level_up_reward`/`module`；`CSBuildingLevelUpV2(Instant=true)` 按 `quick_cost/quick_time` 扣灵玉立即完成；`CSBuildingSpeedUpV2` 支持灵玉与 `speedup_map_id_time` 加速道具（`CostItems`）缩短/完成升级。
+  - **任务**：第 101 章主线任务 + 每日任务（官方每日任务 ID：1201/1204/1216/1206/1219）；任务列表、主线领奖、每日领奖；每日任务按日期自动重置。奖励严格按 `task_tbtask.reward` 发放；章节领奖 `CSTaskGetChapterRewardReq` 按 `task_tbtaskchapter` 校验并推进章节（回包含 `ChapterId/Tasks/CurChapterId`，不再空包）。
+  - **邮件**：同时实现旧版 `CSMailListReq` 与现行邮件面板使用的 **NX 邮件频道**（`CSMailNxQueryChannel`、`CSMailNxQueryMailReq`、`CSMailNxChangeStatus`、收藏/查询收藏）。系统/公告/战报三个频道都有真实邮件；领取会真正加物品并持久化，`ContentArgs` 使用合法 JSON，邮件列表可正常渲染。
+  - **坊市/商店**：读取官方 `fangshi` 配置，登录推送 13 个商店及商品；购买扣货币发货、刷新重置限购。
+  - **精灵**：主角精灵 81000；查询、升级（等级决定角色境界显示）、抽卡（V2/V3，消耗灵玉发奖）。
+  - **精灵装备**：4 件初始装备；列表（`Gears` / `GearList`）、穿脱、强化、锻造升星、按配置打造，均持久化。
+  - **法宝**：初始法宝；登录推送 `SCArtifactQuery`，支持初始化与升星。
+  - **宠物**：初始宠物；信息查询、升级、突破、洗练、契约，均持久化。
+  - **弟子**：官方 `auto_type` 弟子物品自动转化为拥有弟子（林铁玄/百灵等），`SCApprenticeInfo` 补齐 `Realm`(TbDiscipleJingjie)、`Attrs`、`DeathTime` 等字段；支持加经验、境界突破、批量派遣（`CSApprenticeBatchDispatchReq`）。
+  - **灵根试炼（灵根碑 8001）**：建成 8001 后候补池 `BuildingApprentices` 自动产生 2 名候选弟子；`CSApprenticeRecruitReq` 招募入职、`CSApprenticeDismissReq`/`CSApprenticeBatchDismissReq` 拒绝，均推送增量 `SCApprenticeUpdate` 并计入任务 30014“招募或拒绝弟子”次数，候补池自动补充。
+  - **仙友唤灵与养成**：`CSFairyLotteryV2`/`CSFairyLotteryV3` 从 `character_tbfairy` 奖池真实抽取仙友（重复转碎片），`SCFairyQuery` 下发 `BattleSkillIds/BattleSkillLvs`、`Attrs`；`CSFairyLevelUp` 按 `character_tbfairylevel` 扣除修为 80001 升级。
+  - **PVE 讨伐战斗**：`CSBattleStageStartReq` 构造完整 `BattleStructV2`（我方出阵仙友含 BattleSkillIds/Attrs、怪物组/场景来自 `barrier_tbbarrier`），客户端本地战斗后 `CSFightCheckReq` 结算，服务端回 `SCFightResultRespV2` + `SCBattleStagePassResp`、推进 `battle.stage/pass` 并按 `barrier.rewards` 发奖（含修为 80001），任务 6001 随之推进。
+  - **聊天**：IM 握手与发送确认（原版聊天由外部 IM 承载，这里本地应答保证流程可用）。
+  - **角色**：改名、性别切换，变更后推送 `SCRoleInfoUpdate`；个人资料 `CSPersonalInfoReq`。
+  - **帮派**：创建帮派（玩家为盟主）、帮派主信息/成员/列表查询、申请加入与一键加入，入盟状态持久化。仙门大厅等级/材料/捐献次数、仙盟科技（节点等级与进度按 `guild_tech_*` 配置推进）、每日宝箱、仙盟日志均为真实存档数据。
+  - **战斗关卡**：开启关卡、关卡信息、通关（推进下一关并发奖励）；离线战斗奖励按离线时长结算（上限 12 小时）。
+  - **竞技场**：本地机器人对手、排行信息、挑战结算（积分变化并持久化）。
+  - **原版斗法台（SLG 竞技场）**：`CSGVGDouFaListReq` 按客户端语义返回**毫秒**时间窗（`PrepareSeconds/PkBeginSeconds/ShowBeginSeconds/EndSeconds`），并补齐 `Info`（MaxRank/TodayBattleCnt/BattleCntBuffer/RewardAchievementId 等）与 `SelfRank`，`CSGVGDouFaRankReq` 支持分页（每页 100）；默认存档包含斗法台建筑 16001，满足 `unlock_tbsystemunlock 1106` 的解锁条件，原版 `SLGArenaMainPop` 可正常打开。
+  - **竞技场挑战闭环**：`CSGetGVGDouFaDefendListReq`（3 名真实战力的本地对手）、`CSGVGDouFaGetBattlePreviewReq`（双方 `BattleRoleStructV2`，含玩家弟子队伍）、`CSGVGDouFaAttackReq`（服务端权威结算，同时回 `SCGVGDouFaAttackEndResp`：胜负/积分/排名/`SCFightResultRespV2`）、战报入库与 `CSGetGVGDouFaBattleRecordReq`、每日宝箱 `CSGVGDouFaGetStageRewardReq`（`gvg_doufa_stage_reward_*`）、成就 `CSGVGDouFaAchievementRewardReq`、买次数 `CSGVGDouFaBuyBattleCntReq`、点赞、3v3 复仇列表。积分/排名/战报/已领宝箱均持久化。
+  > 单机服没有录播帧，`SCFightResultRespV2.Version` 为空，客户端会直接展示结算面板（而不是播放空录播）。
+  - **矿洞**：`CSMineOpenReq` 返回 720 格真实矿洞（`mine_*` 配置驱动的槽位/矿脉/宝箱/房间），铁镐 900s 恢复 1 点、上限 60（`mine_tbmineconstant`），支持挖掘（铁镐/电钻/炸弹）、拾取与每日免费领取，全部落档。
+  - **塔防**：通关进度查询、弟子派驻（查询/设置并持久化）。`SCQueryTDPassedBattleIdResp.BattleId` 只包含真实关卡 ID（20001~20017），不再用占位值 1。`CSCommonEventUpdateBattlePassTimeReq` 已实现：`EventId` 传塔防关卡 id（或 general_event id）即可**真结算**——首次通关写 `td.passed`、按 `tower_defense_tbtdstage.reward` 发奖、回 `Pass=true`（解除客户端延迟胜利面板）并回推 `SCQueryTDPassedBattleIdResp`。`CSTDChangeApprenticeStatusReq` 也已实现（死亡/瓶颈真实结算）。
+  - **世界地图（出城）**：`CSEnterMapReq` 返回真实 `WorldInfo` 与出生坐标，并按官方 `slg_res_tbslgres` / `slg_res_tbslgmonster` 配置在角色城池周围生成资源点与妖兽点，通过 `SCNotifySceneMessages` 分批推送；支持 `CSMapSearch`、`CSMapPlayerMove`、`CSWatchMapReq`、`CSQueryArmyProgressInfoReq`、地图书签查询。客户端可进入雪原地图、看到并选中资源/妖兽节点。
+  - **世界地图行军 / 采集 / 战斗结算**（服务端权威，完整生命周期）：
+    - 出征消耗 20 点行军体力（`slg_initial_move_single`，道具 15），体力按 `slg_energy_rise` 自动恢复、上限 `slg_energy_max`，并支持 `CSClaimSlgFreeEnergyReq` 领取每日 12:00 / 18:00 的免费体力；单机沙盒下存档重启时体力低于 40 会补到 200，避免软锁。
+    - 行军时间按坐标距离与移动速度计算（`CSSlgGetArmyTimeCostReq` / `CSArmyGoToBattlePreviewReq` 返回真实时间、战力与采集速度），客户端行军弹窗的到达时间与服务器一致。
+    - 状态机：`SETOUT`（行军）→ 资源点 `EXPLOITING`（采集，按采集速度累积到携带上限）或妖兽点 `BATTLE`（按玩家真实战力与妖兽战力结算胜负）→ `RETURN`（携带战利品回城）→ 回城入库。
+    - 采集：按官方资源表 `resReserves` 生成储量与 `resType` 对应道具，采集完成扣除节点储量、推送 `SCMapNodeUpdate`；资源点耗尽后消失并按 `resourceRespawnMs` 重生。
+    - 战斗：胜利发放官方 `reward` 配置并让妖兽点消失、按 `monsterRespawnMs` 重生；失败削弱妖兽战力（可再次挑战），部队返回。
+    - 全程推送 `MapArmyUpdate` / `MapRouteUpdate`（地图上行军队伍与路线）、`SCArmyProgressUpdate`（部队列表进度）、`SCMapArmyBattleResultNtf`、`SCMapNodeUpdate` / `SCMapNodeDisappear`、`SCArmyProgressDelete`、`SCItemListResp`，重进地图会恢复在途部队。
+    - `CSArmyReturn` / `CSArmyRecallReq` 可召回（采集中途召回按已采数量结算），`CSArmySpeedUpReq` / `CSArmySpeedup` 可加速当前阶段，`CSArmyInfoListReq` 返回在途与空闲队列状态。
+    - 服务端每秒 tick 推进结算（针对当前已连接且已登录的存档），即使没有请求在途也会完成到达、采集、返程与重生；离线期间在下次请求/登录时按时间补算。
+  - **成长任务**：内存档迁移会补入官方主线/支线任务（task_system 2/3，如 20501-20505、300001、303001/303002），成长任务页签显示并可领取。
+  - **宗门悬赏**：`CSDelegationPersonalInfoReq` / `CSRefreshDelegationReq` 返回 3-4 个官方 GVG 悬赏任务（300101-300104，星级/奖励取自配置）；`CSStartDelegationReq` 接取（Status=1、记录队伍与到期时间），`CSCompleteDelegationReq` 完成并按配置发奖、写战报、移除任务、回推 `SCDelegationPersonalInfoResp` + `SCItemListResp`，刷新/接取/完成/领奖/移除全流程可跑通。
+  - **七日签到**：登录推送七日登录活动（官方活动 108，`SevenDaySignInfo.RewardedDayNums` 持久化已领天数）；`CSActivitySevenDaySignTakeReward` 按角色创建日解锁天数、从 `seven_reward_tbsevenreward` 发奖并回推 `SCNotifyActivityInfo` + `SCItemListResp`。活动信息带 `ServerId=1240` 以通过客户端的分服校验。
+  - **活动大厅**：登录推送 `SCNotifyAllActivityInfo`（取自官方 `activity_control_tbactivityopen`，带开放时间），“超值活动”等页签不再空白。
+  - **杂项**：`CSUpdateKVStorageReq`（客户端设置持久化）、`CSFightQueueEnergyRecoverReq`（体力随时间恢复）、`CSLatency`、`CSGetRecentRechargeOrderReq`、`CSCPSQueryRewardInfo`、`CSZcdsRewardTake` 等均有明确处理。
+- 对其余 `CS*` 请求：按命名规则自动匹配对应的 `SC*` 响应，返回**类型正确的空响应**，避免客户端回调超时；无对应响应的（GM/通知类）记录日志不回复。所有请求/响应写入 `server/logs/requests.jsonl`，可用于核对客户端实际调用面。
+- 所有响应逐帧串行发送（等待上一帧刷出）；支持延迟推送（世界地图节点必须等客户端切换场景后才能被接收）。
+
+- **105~109 章主线配套**：宗门威望（`prestige_tbprestige` / `task_tbtaskprestigegroup`，物品 173 自动转威望，`CSPrestigeQueryInfoReq` / `CSPrestigeClaimTaskRewardReq` 推进威望任务组）；战斗弟子训练（`CSTrainSolidersReq` / `CSSpeedUpTrainSolidersReq` / `CSCollectSolidersReq`，按 `soldier_tbsoldier` 扣材料并计时）；堪舆/雷达任务（`CSQueryRadarInfo` / `CSAssignRadarTaskNode` / `CSTakeRadarTaskReward`）；功法（`SCTechnologyListResp` / `CSTechnologyUpgradeReq` / `CSTechnologyUpgradeCompleteReq` / `CSTechnologyUpgradeSpeedReq`，按 `gongfa_*` 消耗与前置校验）；仙友唤灵按 `godlottery_tbpool` 消耗太虚引仙令（道具 70）并每日免费 1 次；`CSFairyStarUp` 按 `character_tbfairystar` 扣碎片升星。
+
+> **覆盖范围与已知限制**
+>
+> 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
+>
+> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、充值/支付、结婚/社交关系、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+
+
+## 目录
+
+```
+D:/造化仙府/
+├─ proto/
+│  ├─ messages.proto        # 从客户端提取的 3354 个消息定义
+│  ├─ registry.json         # 消息ID ↔ 消息名（2686 条）
+│  └─ extract_report.json
+├─ server/
+│  ├─ index.js              # WebSocket 服务入口（端口 5300）
+│  ├─ lib/framing.js        # 分帧 + XOR
+│  ├─ lib/proto.js          # protobuf 加载/编解码
+│  ├─ lib/handlers.js       # 请求处理（登录 + 通用回退）
+│  ├─ lib/store.js          # JSON 存档
+│  ├─ lib/config.js         # 官方配置表读取（坊市等）
+│  ├─ test_client.js        # 协议级冒烟测试（登录+核心玩法）
+│  ├─ config_tables/        # 官方 4.6.3.0 配置表（830 个 JSON，服务端取值参考）
+│  └─ data/saves/           # 每个账号+服一个 JSON 存档
+├─ tools/                   # 解包/提取脚本（离线使用）
+├─ unpacked/                # 解包出的客户端资源（离线参考）
+└─ wxapkg/                  # 原始加密包
+```
+
+## 本地替代面板数据（只读）
+
+`node index.js` 同时在本机 `127.0.0.1:5301` 提供 `GET /panels`（需要 `Authorization: Bearer <token>`，按 token 所属账号读取其存档；仅允许 localhost 来源跨域）。当前 web 运行时已改为直接走协议，不再依赖该接口；保留仅用于本地调试。`ZH_PANEL_PORT` 可改端口。
+
+## 运行
+
+```bash
+cd D:/造化仙府/server
+npm install        # 首次：ws + protobufjs
+node index.js      # 启动，监听 ws://0.0.0.0:5300/ws
+```
+
+Windows 也可以双击 `server/start.bat`（已设置 UTF-8 代码页）。
+
+存档在 `server/data/saves/u_<uid>_s_<sid>.json`，账号表在 `server/data/accounts.json`。`node test_client.js` 每次通过 HTTP 注册一个全新测试账号，不影响已有玩家存档。
+
+另开一个终端做自检：
+
+```bash
+cd D:/造化仙府/server
+node test_client.js
+# 期望输出 ALL PROTOCOL REGRESSION CHECKS PASSED
+```
+
+## 客户端接入
+
+1. 启动服务端（保持运行）。
+2. 打开游戏登录界面，在“服务器地址”输入框填：
+   - 本机：`127.0.0.1`（客户端会拼成 `ws://127.0.0.1:5300/ws`）
+   - 同局域网手机/其它电脑：填本机内网 IP，如 `192.168.1.10`
+   - 也可直接粘贴完整地址 `ws://192.168.1.10:5300/ws`
+3. 微信开发者工具需勾选“不校验合法域名、web-view（业务域名）、TLS 版本以及 HTTPS 证书”，否则 `ws://` 会被拦截。
+4. 服务端使用 `0.0.0.0` 绑定，Windows 防火墙需放行 5300/TCP。
+
+## 协议要点（复刻自客户端）
+
+- **C→S 帧**：`u16BE msgId | u32BE cSerialId | u32BE secretHash | xor(protobuf)`
+- **S→C 帧**：`u16BE msgId | u32BE cSerialId | u32BE sSerialId | u8 compressType | xor(protobuf)`
+- **XOR**：种子 = `msgId + cSerialId`，每字节 `seed = ((seed*191231241 + 91102) >> 16) & 32767`，异或 `seed & 0xff`。
+- **secretHash**（仅 C→S 携带，服务端不校验也可）：见 `test_client.js` / 客户端 `ProtobufEncodeHandler.SecretHash`。
+- `compressType`：0=None，1=Deflate，2=Zlib；本服务端固定 0。
+- 一条 WebSocket 二进制消息即一帧，无额外长度前缀。
+- 响应按 `cSerialId` 与请求配对（客户端 `mNetHandles`）。
+
+## 扩展某个玩法
+
+在 `server/lib/handlers.js` 的 `explicit` 对象里加：
+
+```js
+CSYourReq: function (ctx, body) {
+  const s = store.get();
+  return [{ name: "SCYourResp", obj: { /* 填充字段 */ } }];
+}
+```
+
+字段名取自 `proto/messages.proto`。写完后重启服务端即可。
+
+## 自动化测试
+
+- `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
+- 服务端每个请求/响应都会追加到 `server/logs/requests.jsonl`；`ZH_LOG=0` 可关闭。日志超过 `ZH_LOG_MAX_MB`（默认 32MB）自动轮转到 `requests.jsonl.1`，启动时若发现遗留的超大日志会移到 `logs/archive/`；同一请求每秒只记录前 20 次（之后每 100 次记一条），避免异常轮询把日志刷爆。
+- `server/cdp_*.js` 是本地 Edge 无头浏览器调试脚本（打开网页版、截图、读取场景、`cdp_tap.js` 模拟点击），不参与运行。
+- 解包/提取工具（离线，仅在需要重新从 wxapkg 生成协议时使用）：
+  - `tools/wxapkg_decode.py`：V1MMWX 解密 + 解包（另有内联用法见历史命令）
+  - `tools/extract_proto.js`：从 `unpacked/.../main_game/game.js` 提取 `.proto` 与注册表
+
+## 网页版联调（可选）
+
+`web/` 是把客户端搬到浏览器的运行时。已验证：
+
+1. `node index.js` 启动服务端；
+2. `python -m http.server 8088 --bind 127.0.0.1 --directory D:/造化仙府/web`；
+3. 打开 `http://127.0.0.1:8088/`。
+
+在主界面可复现：邮件面板显示真实邮件并可领取、活动大厅有内容、商店可购买、出城后地图加载雪原与资源/妖兽节点。`web/harness.js` 里有一个引导看门狗：当客户端因缺失引导步骤而留下全屏输入遮罩时，3 秒后自动释放，避免主城无法点击。
+
+## 客户端：去除微信登录依赖
+
+`client_nologin/` 是已打补丁的客户端副本（原 `unpacked/` 未改）：
+
+- 绕过微信 / Tuyoo SDK 登录，改用本地 uid 直登；
+- 默认连接 `ws://127.0.0.1:5300/ws`；
+- uid 取自登录界面保存的 `~uid`（缺省 123456）。
+
+详见 `client_nologin/README_PATCH.md`。若要重新生成：
+
+```bash
+cd D:/造化仙府
+rm -rf client_nologin && cp -r unpacked client_nologin
+node tools/apply_no_wechat_login.js
+```
