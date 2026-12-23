@@ -685,6 +685,8 @@ function normalizeState(state, opts) {
   if (!Array.isArray(state.couple.gifts)) state.couple.gifts = [];
   if (!Array.isArray(state.couple.recivedRewards)) state.couple.recivedRewards = [];
   if (!state.couple.boat || typeof state.couple.boat !== "object") state.couple.boat = {};
+  if (!Array.isArray(state.couple.shareInvites)) state.couple.shareInvites = [];
+  if (!Array.isArray(state.couple.achievements)) state.couple.achievements = [];
   if (!Number.isFinite(Number(state.couple.partnerRoleId))) state.couple.partnerRoleId = 0;
 
   if (!state.chat || typeof state.chat !== "object") state.chat = { messages: [], nextId: 1 };

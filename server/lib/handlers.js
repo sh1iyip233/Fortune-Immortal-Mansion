@@ -4696,6 +4696,190 @@ function guildClimbDetailsObj(s) {
 // ---- 社交点赞（跨玩家）----
 // 单机世界只有本角色，没有任何其他真实玩家会给本角色点赞；这里如实记录/同步
 // 本角色收到的点赞数（当前为 0 起算），不用编造的机器人点赞充数。
+// ---- 道侣 / 双修 social relationship system ----
+function ensureCouple(s) {
+  if (!s.couple || typeof s.couple !== "object") s.couple = {};
+  const c = s.couple;
+  ["invites", "receivedInvites", "gifts", "recivedRewards", "shareInvites", "achievements"].forEach(function (k) {
+    if (!Array.isArray(c[k])) c[k] = [];
+  });
+  if (!c.boat || typeof c.boat !== "object") c.boat = {};
+  ["partnerRoleId", "startTime", "progress", "mutualAidCount", "sendGiftCount", "helpMutualAidCount",
+    "divorceStatus", "divorceCount", "title", "lastGiftTime", "lastAidTime"].forEach(function (k) {
+    if (!Number.isFinite(Number(c[k]))) c[k] = 0;
+  });
+  if (typeof c.partnerName !== "string") c.partnerName = "";
+  return c;
+}
+
+function shuangxiuConstant() {
+  const rows = config.rawTable("shuangxiu_tbshuangxiuconstant");
+  return (Array.isArray(rows) ? rows[0] : rows) || {};
+}
+
+function roleSimpleStruct(st, online) {
+  const p = (st && st.player) || {};
+  const guild = st && st.guild;
+  return {
+    RoleId: Number(p.roleId) || 0,
+    Name: p.name || "道友",
+    Icon: "",
+    CombatScore: playerCombatScore(st || {}),
+    ProfessionId: (Number(p.professionId) || 0) || 1,
+    GuildId: guild ? Number(guild.id) || 0 : 0,
+    GuildName: guild ? (guild.name || "") : "",
+    GuildSimpleName: guild ? (guild.simpleName || String(guild.name || "").slice(0, 2)) : "",
+    GuildPos: 0,
+    Realm: Number(p.realm) || 1,
+    SkinList: [],
+    Sex: (Number(p.sex) === 0 || Number(p.sex) === 1) ? Number(p.sex) : 1,
+    JulingZhenLevel: (st && st.radar && st.radar.level) || 1,
+    ServerId: Number(p.serverId) || 1,
+    OrgServerId: Number(p.serverId) || 1,
+    LikeCount: Number(st && st.social && st.social.likeCount) || 0,
+    Age: 18,
+    LastLoginTimeSec: Math.floor((Number(st && st.lastLogin) || 0) / 1000),
+    IsOnline: !!online,
+    CoupleRoleId: Number(st && st.couple && st.couple.partnerRoleId) || 0
+  };
+}
+
+function couplePlaceholderSimple(roleId, name, coupleId) {
+  return {
+    RoleId: Number(roleId) || 0,
+    Name: name || "道友",
+    Icon: "",
+    CombatScore: 1,
+    ProfessionId: 1,
+    GuildId: 0,
+    GuildName: "",
+    GuildSimpleName: "",
+    GuildPos: 0,
+    Realm: 1,
+    SkinList: [],
+    Sex: 1,
+    JulingZhenLevel: 1,
+    ServerId: 1,
+    OrgServerId: 1,
+    LikeCount: 0,
+    Age: 18,
+    LastLoginTimeSec: 0,
+    IsOnline: false,
+    CoupleRoleId: Number(coupleId) || 0
+  };
+}
+
+function offlinePlayerInfo(roleId) {
+  const rid = Number(roleId) || 0;
+  if (rid <= 0) return null;
+  const key = findSaveKeyByRoleId(rid);
+  if (!key) return null;
+  const st = store.peekSave(key);
+  return st ? { key: key, state: st } : null;
+}
+
+function coupleInviteStruct(rec, selfRoleId, partnerName) {
+  const info = offlinePlayerInfo(rec.roleId);
+  const other = info && info.state ? roleSimpleStruct(info.state, false) : couplePlaceholderSimple(rec.roleId, rec.name || partnerName, selfRoleId);
+  return {
+    roleSimple: other,
+    content: String(rec.content || ""),
+    StartTimeMs: Number(rec.ts) || 0
+  };
+}
+
+function coupleInfoObj(s, ctx) {
+  const c = ensureCouple(s);
+  const slg = s.slg || {};
+  let partnerSimple = null;
+  let couplePosition = { X: 0, Y: 0, Vwid: Number(slg.worldId) || 1 };
+  let online = false;
+  if (c.partnerRoleId) {
+    const info = offlinePlayerInfo(c.partnerRoleId);
+    if (info && info.state) {
+      online = !!(ctx && typeof ctx.isRoleOnline === "function" && ctx.isRoleOnline(c.partnerRoleId));
+      partnerSimple = roleSimpleStruct(info.state, online);
+      const pslg = info.state.slg || {};
+      couplePosition = { X: Number(pslg.x) || 0, Y: Number(pslg.y) || 0, Vwid: Number(pslg.worldId) || 1 };
+      if (!c.partnerName && info.state.player) c.partnerName = info.state.player.name || "";
+    } else {
+      partnerSimple = couplePlaceholderSimple(c.partnerRoleId, c.partnerName, s.player.roleId);
+    }
+  }
+  const now = Date.now();
+  const selfPos = { X: Number(slg.x) || 0, Y: Number(slg.y) || 0, Vwid: Number(slg.worldId) || 1 };
+  const obj = {
+    Progress: Number(c.progress) || 0,
+    InviteList: c.invites.map(function (r) { return coupleInviteStruct(r, s.player.roleId, ""); }),
+    IntivedList: c.receivedInvites.filter(function (r) { return !r.share; }).map(function (r) { return coupleInviteStruct(r, s.player.roleId, ""); }),
+    MutualAidCount: Number(c.mutualAidCount) || 0,
+    SendGiftCount: Number(c.sendGiftCount) || 0,
+    DivorceStatus: Number(c.divorceStatus) || 0,
+    MutualAidStatus: 0,
+    IsOnline: online,
+    StartTimeMs: Number(c.startTime) || 0,
+    GiftRecords: c.gifts.map(function (g) {
+      return { SendGiftRoleId: Number(g.roleId) || 0, SendGiftTimeMs: Number(g.ts) || 0, Progress: Number(g.progress) || 0 };
+    }),
+    HelpMutualAidCount: Number(c.helpMutualAidCount) || 0,
+    NeedHelpCoupleSpeedUp: false,
+    ShareIntivedList: c.receivedInvites.filter(function (r) { return !!r.share; }).map(function (r) { return coupleInviteStruct(r, s.player.roleId, ""); }),
+    SelfPosition: selfPos,
+    CouplePosition: couplePosition,
+    RecivedRewardList: (c.recivedRewards || []).map(Number),
+    DivorceCount: Number(c.divorceCount) || 0
+  };
+  if (partnerSimple) obj.CoupleRoleSimple = partnerSimple;
+  return obj;
+}
+
+function coupleInfoPush(s, ctx) {
+  return { name: "SCQueryCoupleInfoResp", obj: coupleInfoObj(s, ctx) };
+}
+
+function withOtherState(roleId, fn) {
+  const key = findSaveKeyByRoleId(roleId);
+  if (!key) return null;
+  return store.runWithSave(key, function () {
+    const st = store.get();
+    if (!st) return null;
+    const r = fn(st);
+    store.save();
+    return r === undefined ? true : r;
+  });
+}
+
+function coupleBoatObj(ownerSt, viewerSt, ctx) {
+  const oc = ensureCouple(ownerSt);
+  const boat = oc.boat || {};
+  const slg = ownerSt.slg || {};
+  const rewards = config.pairsToItems(boat.rewards || shuangxiuConstant().shuangxiu_xianzhou_reward || []);
+  const now = Date.now();
+  const endMs = Number(boat.endTime) || 0;
+  return {
+    NodeId: Number(boat.nodeId) || 1,
+    EndTimeMs: endMs,
+    StartTimeMs: Number(boat.startTime) || 0,
+    TotalTimeMs: Number(boat.totalTimeMs) || 0,
+    CfgId: Number(boat.cfgId) || 3001,
+    BoatType: 1,
+    BoatIdx: Number(boat.boatIdx) || 1,
+    OwnerRoleId: Number(ownerSt.player.roleId) || 0,
+    GuardRoleId: Number(oc.partnerRoleId) || 0,
+    Vwid: Number(slg.worldId) || 1,
+    pos: { X: Number(boat.x) || Number(slg.x) || 15, Y: Number(boat.y) || Number(slg.y) || 15, Vwid: Number(slg.worldId) || 1 },
+    Rewards: rewards,
+    RobRewards: [],
+    RobCount: 0,
+    RefreshCount: Number(boat.refreshCount) || 0,
+    roleSimple: roleSimpleStruct(ownerSt, !!(ctx && typeof ctx.isRoleOnline === "function" && ctx.isRoleOnline(ownerSt.player.roleId))),
+    RoleList: viewerSt && Number(viewerSt.player.roleId) !== Number(ownerSt.player.roleId) ? [roleSimpleStruct(viewerSt, true)] : [],
+    IsFromShare: false,
+    IsReceived: false,
+    IsDoubleReward: false
+  };
+}
+
 function socialState(s) {
   if (!s.social || typeof s.social !== "object") s.social = {};
   const st = s.social;
@@ -7472,6 +7656,484 @@ const explicit = {
     const push = taskChangedPush(s, changed);
     if (push) out.push(push);
     return out;
+  },
+
+  // ---- 道侣 / 双修 / 离婚 ----
+  CSQueryCoupleInfoReq: function (ctx, body) {
+    const s = store.get();
+    ensureCouple(s);
+    store.save();
+    return [coupleInfoPush(s, ctx)];
+  },
+
+  CSInviteToBeCoupleReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const targetId = Number(body && body.RoleId) || 0;
+    const content = String((body && body.Content) || "");
+    if (targetId > 0 && targetId !== Number(s.player.roleId) && !Number(c.partnerRoleId)) {
+      const targetInfo = offlinePlayerInfo(targetId);
+      if (targetInfo && targetInfo.state) {
+        const tc = ensureCouple(targetInfo.state);
+        if (!Number(tc.partnerRoleId)) {
+          c.invites = c.invites.filter(function (r) { return Number(r.roleId) !== targetId; });
+          c.invites.push({ roleId: targetId, name: targetInfo.state.player.name || "", content: content, ts: Date.now() });
+          withOtherState(targetId, function (ts) {
+            const t2 = ensureCouple(ts);
+            t2.receivedInvites = t2.receivedInvites.filter(function (r) { return Number(r.roleId) !== Number(s.player.roleId) || r.share; });
+            t2.receivedInvites.push({ roleId: Number(s.player.roleId), name: s.player.name || "", content: content, ts: Date.now() });
+          });
+          store.save();
+        }
+      }
+    }
+    return [{ name: "SCInviteToBeCoupleResp", obj: {} }];
+  },
+
+  CSInviteToBeCoupleFromShareReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const targetId = Number(body && body.RoleId) || 0;
+    const content = String((body && body.Context) || "");
+    const limit = Number(shuangxiuConstant().shuangxiu_share_invite_limit) || 3;
+    if (targetId > 0 && targetId !== Number(s.player.roleId) && c.shareInvites.length < limit) {
+      const targetInfo = offlinePlayerInfo(targetId);
+      if (targetInfo && targetInfo.state) {
+        c.shareInvites = c.shareInvites.filter(function (r) { return Number(r.roleId) !== targetId; });
+        c.shareInvites.push({ roleId: targetId, name: targetInfo.state.player.name || "", content: content, ts: Date.now() });
+        withOtherState(targetId, function (ts) {
+          const t2 = ensureCouple(ts);
+          t2.receivedInvites = t2.receivedInvites.filter(function (r) { return !(r.share && Number(r.roleId) === Number(s.player.roleId)); });
+          t2.receivedInvites.push({ roleId: Number(s.player.roleId), name: s.player.name || "", content: content, ts: Date.now(), share: true });
+        });
+        store.save();
+      }
+    }
+    return [{ name: "SCInviteToBeCoupleFromShareResp", obj: {} }];
+  },
+
+  CSAgreeToBeCoupleReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const targetId = Number(body && body.RoleId) || 0;
+    const selfId = Number(s.player.roleId);
+    const invite = c.receivedInvites.find(function (r) { return Number(r.roleId) === targetId; });
+    let ok = false;
+    if (targetId > 0 && targetId !== selfId && invite && !Number(c.partnerRoleId)) {
+      const targetInfo = offlinePlayerInfo(targetId);
+      if (targetInfo && targetInfo.state) {
+        const tc = ensureCouple(targetInfo.state);
+        if (!Number(tc.partnerRoleId)) {
+          const now = Date.now();
+          const progress = Math.max(Number(c.progress) || 0, Number(tc.progress) || 0, 0);
+          withOtherState(targetId, function (ts) {
+            const t2 = ensureCouple(ts);
+            t2.partnerRoleId = selfId;
+            t2.partnerName = s.player.name || "";
+            t2.startTime = now;
+            t2.progress = progress;
+            t2.divorceStatus = 0;
+            t2.invites = [];
+            t2.receivedInvites = [];
+            t2.shareInvites = [];
+          });
+          c.partnerRoleId = targetId;
+          c.partnerName = targetInfo.state.player.name || "";
+          c.startTime = now;
+          c.progress = progress;
+          c.divorceStatus = 0;
+          c.invites = [];
+          c.receivedInvites = [];
+          c.shareInvites = [];
+          ok = true;
+          store.save();
+          if (ctx && typeof ctx.pushToRole === "function") {
+            const pst = offlinePlayerInfo(targetId);
+            if (pst && pst.state) ctx.pushToRole(targetId, [coupleInfoPush(pst.state, ctx)]);
+          }
+        }
+      }
+    }
+    const out = [{ name: "SCAgreeToBeCoupleResp", obj: {} }];
+    if (ok) out.push(coupleInfoPush(s, ctx));
+    return out;
+  },
+
+  CSRejectToBeCoupleReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const targetId = Number(body && body.RoleId) || 0;
+    c.receivedInvites = c.receivedInvites.filter(function (r) { return Number(r.roleId) !== targetId; });
+    c.invites = c.invites.filter(function (r) { return Number(r.roleId) !== targetId; });
+    withOtherState(targetId, function (ts) {
+      const t2 = ensureCouple(ts);
+      t2.invites = t2.invites.filter(function (r) { return Number(r.roleId) !== Number(s.player.roleId); });
+      t2.receivedInvites = t2.receivedInvites.filter(function (r) { return Number(r.roleId) !== Number(s.player.roleId); });
+    });
+    store.save();
+    return [{ name: "SCRejectToBeCoupleResp", obj: {} }];
+  },
+
+  CSCancelCoupleInvitationReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const targetId = Number(body && body.RoleId) || 0;
+    const existed = c.invites.some(function (r) { return Number(r.roleId) === targetId; });
+    c.invites = c.invites.filter(function (r) { return Number(r.roleId) !== targetId; });
+    withOtherState(targetId, function (ts) {
+      const t2 = ensureCouple(ts);
+      t2.receivedInvites = t2.receivedInvites.filter(function (r) { return Number(r.roleId) !== Number(s.player.roleId); });
+    });
+    const items = [];
+    if (existed) {
+      // 取消邀请返还刷新道具（若常量配置了）。
+      const refreshItem = Number(shuangxiuConstant().shuangxiu_refresh_item) || 0;
+      if (refreshItem > 0) {
+        addItem(s, refreshItem, 1);
+        items.push({ ItemId: refreshItem, ItemNum: 1 });
+      }
+    }
+    store.save();
+    const out = [{ name: "SCCancelCoupleInvitationResp", obj: { Items: items } }];
+    if (items.length) out.push(itemListPush(s));
+    return out;
+  },
+
+  CSRejectCoupleShareInviteReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const ids = Array.isArray(body && body.RejectRoleIdList) ? body.RejectRoleIdList.map(Number) : [];
+    c.receivedInvites = c.receivedInvites.filter(function (r) {
+      return !(r.share && ids.indexOf(Number(r.roleId)) >= 0);
+    });
+    c.shareInvites = c.shareInvites.filter(function (r) { return ids.indexOf(Number(r.roleId)) < 0; });
+    store.save();
+    return [{ name: "SCRejectCoupleShareInviteResp", obj: {} }];
+  },
+
+  CSSendGiftToCoupleReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    let addProgress = 0;
+    if (partnerId > 0) {
+      const items = (body && body.Items) || {};
+      let totalCount = 0;
+      const spend = [];
+      Object.keys(items).forEach(function (k) {
+        const iid = Number(k) || 0;
+        const cnt = Math.max(0, Number(items[k]) || 0);
+        if (iid > 0 && cnt > 0 && (Number(s.items[String(iid)]) || 0) >= cnt) {
+          spend.push({ id: iid, cnt: cnt });
+          totalCount += cnt;
+        }
+      });
+      if (totalCount > 0) {
+        spend.forEach(function (it) {
+          const left = (Number(s.items[String(it.id)]) || 0) - it.cnt;
+          if (left > 0) s.items[String(it.id)] = left; else delete s.items[String(it.id)];
+          withOtherState(partnerId, function (ts) { addItem(ts, it.id, it.cnt); });
+        });
+        addProgress = Math.max(1, totalCount * 2);
+        const newProgress = (Number(c.progress) || 0) + addProgress;
+        c.progress = newProgress;
+        c.sendGiftCount = (Number(c.sendGiftCount) || 0) + 1;
+        c.lastGiftTime = Date.now();
+        c.gifts.push({ roleId: Number(s.player.roleId), ts: Date.now(), progress: newProgress });
+        if (c.gifts.length > 100) c.gifts = c.gifts.slice(-100);
+        withOtherState(partnerId, function (ts) {
+          const t2 = ensureCouple(ts);
+          t2.progress = newProgress;
+          t2.gifts.push({ roleId: Number(s.player.roleId), ts: Date.now(), progress: newProgress });
+          if (t2.gifts.length > 100) t2.gifts = t2.gifts.slice(-100);
+          t2.sendGiftCount = (Number(t2.sendGiftCount) || 0) + 1;
+        });
+        store.save();
+        if (ctx && typeof ctx.pushToRole === "function") {
+          const pst = offlinePlayerInfo(partnerId);
+          if (pst && pst.state) ctx.pushToRole(partnerId, [coupleInfoPush(pst.state, ctx)]);
+        }
+      }
+    }
+    const out = [{ name: "SCSendGiftToCoupleResp", obj: { AddProgress: addProgress, Progress: Number(c.progress) || 0 } }];
+    if (addProgress > 0) out.push(itemListPush(s));
+    return out;
+  },
+
+  CSCoupleAddMutualAidReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    if (partnerId > 0) {
+      const aidType = Number(body && body.AidType) || 0;
+      const buildingId = Number(body && body.BuildingId) || 0;
+      const now = Date.now();
+      const reduceMs = Math.min(30 * 60 * 1000, 5 * 60 * 1000 + Math.floor((Number(c.progress) || 0) / 10) * 60 * 1000);
+      let reduced = 0;
+      const tryReduce = function (st) {
+        if (!buildingId || !Array.isArray(st.buildings)) return 0;
+        const b = st.buildings.find(function (x) { return Number(x.id) === buildingId; });
+        if (!b || !(Number(b.upgradeEnd) > now)) return 0;
+        const left = Number(b.upgradeEnd) - now;
+        const cut = Math.min(left, reduceMs);
+        b.upgradeEnd = Number(b.upgradeEnd) - cut;
+        return cut;
+      };
+      withOtherState(partnerId, function (ts) {
+        reduced = tryReduce(ts);
+        const t2 = ensureCouple(ts);
+        t2.helpMutualAidCount = (Number(t2.helpMutualAidCount) || 0) + 1;
+      });
+      if (!reduced) reduced = tryReduce(s);
+      c.mutualAidCount = (Number(c.mutualAidCount) || 0) + 1;
+      c.lastAidTime = now;
+      if (aidType === 0 && buildingId === 0) {
+        // 无指定目标时也按一次互助记录。
+      }
+      store.save();
+      if (ctx && typeof ctx.pushToRole === "function") {
+        const pst = offlinePlayerInfo(partnerId);
+        if (pst && pst.state) ctx.pushToRole(partnerId, [coupleInfoPush(pst.state, ctx)]);
+      }
+    }
+    return [{ name: "SCCoupleAddMutualAidResp", obj: {} }, coupleInfoPush(s, ctx)];
+  },
+
+  CSHelpCoupleReduceTimeReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    if (partnerId > 0) {
+      const now = Date.now();
+      const reduceMs = Math.min(30 * 60 * 1000, 5 * 60 * 1000 + Math.floor((Number(c.progress) || 0) / 10) * 60 * 1000);
+      withOtherState(partnerId, function (ts) {
+        let best = null;
+        (ts.buildings || []).forEach(function (b) {
+          if (Number(b.upgradeEnd) > now && (!best || Number(b.upgradeEnd) < Number(best.upgradeEnd))) best = b;
+        });
+        if (best) {
+          const left = Number(best.upgradeEnd) - now;
+          best.upgradeEnd = Number(best.upgradeEnd) - Math.min(left, reduceMs);
+        }
+        const t2 = ensureCouple(ts);
+        t2.helpMutualAidCount = (Number(t2.helpMutualAidCount) || 0) + 1;
+      });
+      c.mutualAidCount = (Number(c.mutualAidCount) || 0) + 1;
+      c.lastAidTime = now;
+      store.save();
+      if (ctx && typeof ctx.pushToRole === "function") {
+        const pst = offlinePlayerInfo(partnerId);
+        if (pst && pst.state) ctx.pushToRole(partnerId, [coupleInfoPush(pst.state, ctx), { name: "SCBuildingInfoV2", obj: buildingInfoObj(pst.state) }]);
+      }
+    }
+    return [{ name: "SCHelpCoupleReduceTimeResp", obj: {} }, coupleInfoPush(s, ctx)];
+  },
+
+  CSChooseCoupleTitleReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const rewardId = Number(body && body.RewardId) || 0;
+    const groupId = Number(body && body.GroupId) || 1;
+    const rows = config.rawTable("shuangxiu_tbshuangxiuachievement") || [];
+    const row = rows.find(function (r) { return Number(r.id) === rewardId; });
+    let items = [];
+    if (row && c.recivedRewards.indexOf(rewardId) < 0) {
+      const func = Number(row.func) || 0;
+      const para = Number(row.func_para) || 0;
+      let eligible = false;
+      if (func === 1) eligible = Number(c.partnerRoleId) > 0;
+      else if (func === 2) eligible = Number(c.partnerRoleId) > 0 && (Number(c.progress) || 0) >= para;
+      else if (func === 3) eligible = (Number(c.divorceCount) || 0) >= para;
+      if (eligible) {
+        const pairs = groupId === 2 ? (row.reward2 || []) : (row.reward1 || []);
+        items = config.pairsToItems(pairs);
+        items.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
+        c.recivedRewards.push(rewardId);
+        c.title = rewardId;
+        store.save();
+      }
+    }
+    const out = [{ name: "SCChooseCoupleTitleResp", obj: { Items: items } }];
+    if (items.length) out.push(itemListPush(s));
+    out.push(coupleInfoPush(s, ctx));
+    return out;
+  },
+
+  CSStartCoupleFairyBoatReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    if (Number(c.partnerRoleId) > 0) {
+      const now = Date.now();
+      const map = config.rawTable("shuangxiu_tbshuangxiueffect") || [];
+      const effect = map.find(function (r) { return Number(r.shuangxiu_id) === 3001; });
+      const para = effect && Array.isArray(effect.para) && effect.para.length ? Number(effect.para[0]) : 0;
+      const cfgRows = config.rawTable("shuangxiu_tbshuangxiucfg") || [];
+      const cfg = cfgRows.find(function (r) { return Number(r.id) === 3001; }) || {};
+      const durSec = Number(shuangxiuConstant().shuangxiu_xianzhou_time) || 60;
+      const slg = s.slg || {};
+      c.boat = {
+        nodeId: 1,
+        cfgId: Number(cfg.id) || 3001,
+        startTime: now,
+        endTime: now + Math.max(10, durSec) * 1000,
+        totalTimeMs: Math.max(10, durSec) * 1000,
+        rewards: shuangxiuConstant().shuangxiu_xianzhou_reward || [],
+        ownerRoleId: Number(s.player.roleId),
+        x: Number(slg.x) || 15,
+        y: Number(slg.y) || 15,
+        boatIdx: 1,
+        refreshCount: 0
+      };
+      if (para > 0 && Number(c.progress) < para) {
+        c.boat = {};
+      }
+      store.save();
+      if (ctx && typeof ctx.pushToRole === "function") {
+        const pst = offlinePlayerInfo(c.partnerRoleId);
+        if (pst && pst.state) ctx.pushToRole(c.partnerRoleId, [coupleInfoPush(pst.state, ctx)]);
+      }
+    }
+    return [{ name: "SCStartCoupleFairyBoatResp", obj: {} }, coupleInfoPush(s, ctx)];
+  },
+
+  CSJoinCoupleFairyBoatReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(body && body.CoupleRoleId) || Number(c.partnerRoleId) || 0;
+    const info = offlinePlayerInfo(partnerId);
+    let boat = null;
+    if (info && info.state) {
+      const oc = ensureCouple(info.state);
+      if (oc.boat && Number(oc.boat.endTime) > 0) boat = coupleBoatObj(info.state, s, ctx);
+    }
+    if (!boat && Number(c.partnerRoleId) > 0) {
+      if (!c.boat || !Number(c.boat.endTime)) {
+        const now = Date.now();
+        const durSec = Number(shuangxiuConstant().shuangxiu_xianzhou_time) || 60;
+        const slg = s.slg || {};
+        c.boat = {
+          nodeId: 1, cfgId: 3001, startTime: now, endTime: now + Math.max(10, durSec) * 1000,
+          totalTimeMs: Math.max(10, durSec) * 1000, rewards: shuangxiuConstant().shuangxiu_xianzhou_reward || [],
+          ownerRoleId: Number(s.player.roleId), x: Number(slg.x) || 15, y: Number(slg.y) || 15, boatIdx: 1, refreshCount: 0
+        };
+        store.save();
+      }
+      boat = coupleBoatObj(s, null, ctx);
+    }
+    return [{ name: "SCJoinCoupleFairyBoatResp", obj: { Boat: boat || {} } }];
+  },
+
+  CSChangeCoupleFairyBoatReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(body && body.CoupleRoleId) || Number(c.partnerRoleId) || 0;
+    const targetOwner = (function () {
+      if (partnerId > 0 && partnerId !== Number(s.player.roleId)) {
+        const info = offlinePlayerInfo(partnerId);
+        if (info && info.state) return info.state;
+      }
+      return s;
+    })();
+    const changed = withOtherState(Number(targetOwner.player.roleId), function (ts) {
+      const t2 = ensureCouple(ts);
+      if (!t2.boat || !Number(t2.boat.endTime)) {
+        const now = Date.now();
+        const durSec = Number(shuangxiuConstant().shuangxiu_xianzhou_time) || 60;
+        const slg = ts.slg || {};
+        t2.boat = {
+          nodeId: 1, cfgId: 3001, startTime: now, endTime: now + Math.max(10, durSec) * 1000,
+          totalTimeMs: Math.max(10, durSec) * 1000, rewards: shuangxiuConstant().shuangxiu_xianzhou_reward || [],
+          ownerRoleId: Number(ts.player.roleId), x: Number(slg.x) || 15, y: Number(slg.y) || 15, boatIdx: 1, refreshCount: 0
+        };
+      } else {
+        const now = Date.now();
+        t2.boat.refreshCount = (Number(t2.boat.refreshCount) || 0) + 1;
+        t2.boat.x = (Number(t2.boat.x) || 15) + 1;
+        t2.boat.y = (Number(t2.boat.y) || 15) + 1;
+        const durSec = Number(shuangxiuConstant().shuangxiu_xianzhou_time) || 60;
+        t2.boat.startTime = now;
+        t2.boat.endTime = now + Math.max(10, durSec) * 1000;
+      }
+      return coupleBoatObj(ts, targetOwner === s ? null : s, ctx);
+    });
+    store.save();
+    return [{ name: "SCChangeCoupleFairyBoatResp", obj: { Boat: changed || {} } }];
+  },
+
+  // ---- 道侣离婚 ----
+  CSStartToDivorceReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    if (partnerId > 0) {
+      c.divorceStatus = 1;
+      withOtherState(partnerId, function (ts) {
+        const t2 = ensureCouple(ts);
+        t2.divorceStatus = 1;
+      });
+      store.save();
+      if (ctx && typeof ctx.pushToRole === "function") {
+        const pst = offlinePlayerInfo(partnerId);
+        if (pst && pst.state) ctx.pushToRole(partnerId, [coupleInfoPush(pst.state, ctx)]);
+      }
+    }
+    return [{ name: "SCStartToDivorceResp", obj: {} }, coupleInfoPush(s, ctx)];
+  },
+
+  CSAgreeToDivorceReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    let ok = false;
+    if (partnerId > 0) {
+      const now = Date.now();
+      const selfId = Number(s.player.roleId);
+      withOtherState(partnerId, function (ts) {
+        const t2 = ensureCouple(ts);
+        t2.divorceCount = (Number(t2.divorceCount) || 0) + 1;
+        t2.partnerRoleId = 0;
+        t2.partnerName = "";
+        t2.startTime = 0;
+        t2.progress = 0;
+        t2.divorceStatus = 0;
+        t2.boat = {};
+        t2.lastDivorceTime = now;
+        t2.gifts = [];
+      });
+      c.divorceCount = (Number(c.divorceCount) || 0) + 1;
+      c.partnerRoleId = 0;
+      c.partnerName = "";
+      c.startTime = 0;
+      c.progress = 0;
+      c.divorceStatus = 0;
+      c.boat = {};
+      c.gifts = [];
+      c.lastDivorceTime = now;
+      ok = true;
+      store.save();
+      if (ctx && typeof ctx.pushToRole === "function") {
+        const pst = offlinePlayerInfo(partnerId);
+        if (pst && pst.state) ctx.pushToRole(partnerId, [coupleInfoPush(pst.state, ctx)]);
+      }
+    }
+    const out = [{ name: "SCAgreeToDivorceResp", obj: {} }];
+    if (ok) out.push(coupleInfoPush(s, ctx));
+    return out;
+  },
+
+  CSRejectToDivorceReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureCouple(s);
+    const partnerId = Number(c.partnerRoleId) || 0;
+    if (partnerId > 0) {
+      c.divorceStatus = 0;
+      withOtherState(partnerId, function (ts) {
+        const t2 = ensureCouple(ts);
+        t2.divorceStatus = 0;
+      });
+      store.save();
+    }
+    return [{ name: "SCRejectToDivorceResp", obj: {} }, coupleInfoPush(s, ctx)];
   },
 
   // ---- chat: IM is external in the original game; acknowledge locally ----
@@ -11358,6 +12020,135 @@ const explicit = {
     // 客户端 GetLatestDailyNewsDate() = 昨天，顶部小报跟随该日期。
     const report = newsReportObj(s, newsAvailableDates(Date.now())[1]);
     return [{ name: "SCDailyNewsCurrentTop3Resp", obj: { Report: report } }];
+  },
+
+  // ---- 社交点赞 / 互动 ----
+  CSSocialClickLikeReq: function (ctx, body) {
+    const s = store.get();
+    const st = socialState(s);
+    if (!st.dailyClicks || typeof st.dailyClicks !== "object") st.dailyClicks = {};
+    if (!st.sentLikes || typeof st.sentLikes !== "object") st.sentLikes = {};
+    const targetId = Number(body && body.RoleId) || 0;
+    const type = Number(body && body.Type) || 0;
+    const reqCount = Math.max(1, Math.min(10, Number(body && body.ClickCount) || 1));
+    const day = todayKey(Date.now());
+    if (st.dailyDay !== day) { st.dailyDay = day; st.dailyClicks = {}; }
+    const selfId = Number(s.player.roleId);
+    let success = 0;
+    if (targetId > 0 && targetId !== selfId) {
+      const targetKey = findSaveKeyByRoleId(targetId);
+      const targetSt = targetKey ? store.peekSave(targetKey) : null;
+      if (targetSt) {
+        const dictKey = String(type);
+        const used = Number(st.dailyClicks[dictKey]) || 0;
+        const dailyMax = 10;
+        const allowed = Math.min(reqCount, Math.max(0, dailyMax - used));
+        if (allowed > 0) {
+          st.dailyClicks[dictKey] = used + allowed;
+          success = allowed;
+          st.sentLikes[String(targetId)] = (Number(st.sentLikes[String(targetId)]) || 0) + allowed;
+          withOtherState(targetId, function (ts) {
+            const tst = socialState(ts);
+            tst.likeCount = (Number(tst.likeCount) || 0) + allowed;
+            if (!Array.isArray(tst.records)) tst.records = [];
+            tst.records.unshift({
+              roleId: selfId,
+              name: s.player.name || "",
+              ts: Date.now(),
+              type: type,
+              count: allowed
+            });
+            if (tst.records.length > 100) tst.records = tst.records.slice(0, 100);
+          });
+          store.save();
+          if (ctx && typeof ctx.pushToRole === "function") {
+            const pst = offlinePlayerInfo(targetId);
+            if (pst && pst.state) {
+              const tst = socialState(pst.state);
+              ctx.pushToRole(targetId, [{
+                name: "SCSocialClickLikeNtf",
+                obj: { LikeCount: Number(tst.likeCount) || 0, DailyClickDict: {} }
+              }]);
+            }
+          }
+        }
+      }
+    }
+    const dailyDict = {};
+    Object.keys(st.dailyClicks || {}).forEach(function (k) { dailyDict[Number(k)] = Number(st.dailyClicks[k]) || 0; });
+    return [{
+      name: "SCSocialClickLikeInfoResp",
+      obj: { DailyClickDict: dailyDict, SuccessClickCount: success, Type: type }
+    }];
+  },
+
+  CSQueryRoleSocialLikeResourceDetailReq: function (ctx, body) {
+    const s = store.get();
+    const st = socialState(s);
+    const targetId = Number(body && body.RoleId) || Number(s.player.roleId);
+    const targetInfo = offlinePlayerInfo(targetId);
+    const targetSt = targetInfo && targetInfo.state ? targetInfo.state : s;
+    const tst = socialState(targetSt);
+    const selfId = Number(s.player.roleId);
+    const selfLike = targetId === selfId
+      ? (Object.keys(st.sentLikes || {}).reduce(function (a, k) { return a + (Number(st.sentLikes[k]) || 0); }, 0))
+      : (Number(st.sentLikes && st.sentLikes[String(targetId)]) || 0);
+    return [{
+      name: "SCQueryRoleSocialLikeResourceDetailResp",
+      obj: { TotalCount: Number(tst.likeCount) || 0, SelfLikeCount: selfLike }
+    }];
+  },
+
+  CSQuerySocialClickLikeActivityInfoReq: function (ctx, body) {
+    const s = store.get();
+    const actId = Number(body && body.ActId) || 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return [{
+      name: "SCQuerySocialClickLikeActivityInfoResp",
+      obj: {
+        StartTimeSec: nowSec - 86400,
+        EndTimeSec: nowSec + 7 * 86400,
+        RoleSimple: roleSimpleStruct(s, true),
+        ActId: actId
+      }
+    }];
+  },
+
+  CSQuerySocialClickLikeActivityRankReq: function (ctx, body) {
+    const s = store.get();
+    return [{
+      name: "SCQuerySocialClickLikeActivityRankResp",
+      obj: {
+        SelfRole: roleSimpleStruct(s, true),
+        RankList: [roleSimpleStruct(s, true)]
+      }
+    }];
+  },
+
+  CSQuerySocialClickLikeRecordsReq: function (ctx, body) {
+    const s = store.get();
+    const st = socialState(s);
+    const pageNum = Math.max(1, Number(body && body.PageNum) || 1);
+    const pageSize = Math.max(1, Math.min(50, Number(body && body.PageSize) || 20));
+    const all = Array.isArray(st.records) ? st.records : [];
+    const start = (pageNum - 1) * pageSize;
+    const slice = all.slice(start, start + pageSize).map(function (r) {
+      const info = offlinePlayerInfo(r.roleId);
+      const simple = info && info.state
+        ? roleSimpleStruct(info.state, false)
+        : couplePlaceholderSimple(r.roleId, r.name, 0);
+      return {
+        RoleSimple: simple,
+        CreateTimeSec: Math.floor((Number(r.ts) || 0) / 1000),
+        Type: Number(r.type) || 0,
+        Count: Number(r.count) || 1,
+        AwardType: 0
+      };
+    });
+    return [{
+      name: "SCQuerySocialClickLikeRecordsResp",
+      obj: { Records: slice, PageNum: pageNum, PageSize: pageSize, TotalRecordCount: all.length }
+    }];
   },
 
   // ---- 社交点赞查询 ----

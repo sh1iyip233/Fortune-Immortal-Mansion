@@ -30,6 +30,13 @@
   - **PVE 讨伐战斗**：`CSBattleStageStartReq` 构造完整 `BattleStructV2`（我方出阵仙友含 BattleSkillIds/Attrs、怪物组/场景来自 `barrier_tbbarrier`），客户端本地战斗后 `CSFightCheckReq` 结算，服务端回 `SCFightResultRespV2` + `SCBattleStagePassResp`、推进 `battle.stage/pass` 并按 `barrier.rewards` 发奖（含修为 80001），任务 6001 随之推进。
   - **聊天**：IM 握手与发送确认（原版聊天由外部 IM 承载，这里本地应答保证流程可用）。
   - **角色**：改名、性别切换，变更后推送 `SCRoleInfoUpdate`；个人资料 `CSPersonalInfoReq`。
+  - **道侣 / 双修 / 离婚（跨账号）**：读取官方 `shuangxiu_tbshuangxiu*` 配置并跨存档操作另一真实角色：
+    - 邀请 `CSInviteToBeCoupleReq` / 分享邀请 `CSInviteToBeCoupleFromShareReq` → 对方 `IntivedList/ShareIntivedList`；同意 `CSAgreeToBeCoupleReq`、拒绝 `CSRejectToBeCoupleReq`、取消 `CSCancelCoupleInvitationReq`（返还 `shuangxiu_refresh_item`）；
+    - `CSQueryCoupleInfoReq` 返回双方 `RoleSimpleStruct`、在线状态、位置、亲密度、邀请/礼物记录与离婚状态；
+    - 送礼 `CSSendGiftToCoupleReq` 真实扣背包并把物品发给道侣、同步亲密度与 `GiftRecords`；互助 `CSCoupleAddMutualAidReq` / `CSHelpCoupleReduceTimeReq` 实际缩短对方建造 `UpgradeEndTime`；称号成就 `CSChooseCoupleTitleReq` 按 `shuangxiu_tbshuangxiuachievement` 校验并只发一次；
+    - 仙侣鸾驾 `CSStartCoupleFairyBoatReq` / `CSJoinCoupleFairyBoatReq` / `CSChangeCoupleFairyBoatReq` 持久化鸾驾与奖励；
+    - 离婚 `CSStartToDivorceReq` → `CSAgreeToDivorceReq` / `CSRejectToDivorceReq` 双方状态同步并累计 `DivorceCount`。
+  - **社交点赞**：`CSSocialClickLikeReq`（按日限次、跨账号给目标加赞并推送 `SCSocialClickLikeNtf`）、`CSQueryNewSocialClickLikeReq`、`CSQueryRoleSocialLikeResourceDetailReq`、`CSQuerySocialClickLikeActivityInfoReq/RankReq`、`CSQuerySocialClickLikeRecordsReq` 均为真实存档数据；登录后目标存档的 `likeCount` 会被保留。
   - **帮派**：创建帮派（玩家为盟主）、帮派主信息/成员/列表查询、申请加入与一键加入，入盟状态持久化。仙门大厅等级/材料/捐献次数、仙盟科技（节点等级与进度按 `guild_tech_*` 配置推进）、每日宝箱、仙盟日志均为真实存档数据。
   - **战斗关卡**：开启关卡、关卡信息、通关（推进下一关并发奖励）；离线战斗奖励按离线时长结算（上限 12 小时）。
   - **竞技场**：本地机器人对手、排行信息、挑战结算（积分变化并持久化）。
@@ -62,7 +69,7 @@
 >
 > 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
 >
-> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、结婚/社交关系、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
 
 
 ## 目录
@@ -147,6 +154,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
+- `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
 - `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
 - 服务端每个请求/响应都会追加到 `server/logs/requests.jsonl`；`ZH_LOG=0` 可关闭。日志超过 `ZH_LOG_MAX_MB`（默认 32MB）自动轮转到 `requests.jsonl.1`，启动时若发现遗留的超大日志会移到 `logs/archive/`；同一请求每秒只记录前 20 次（之后每 100 次记一条），避免异常轮询把日志刷爆。
 - `server/cdp_*.js` 是本地 Edge 无头浏览器调试脚本（打开网页版、截图、读取场景、`cdp_tap.js` 模拟点击），不参与运行。

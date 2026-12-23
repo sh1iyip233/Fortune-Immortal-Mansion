@@ -134,6 +134,37 @@ function makeContext(socket) {
     },
     ws: socket,
     session: socket.session,
+    isRoleOnline: function (roleId) {
+      const rid = Number(roleId) || 0;
+      if (rid <= 0) return false;
+      let online = false;
+      clients.forEach(function (other) {
+        if (!other || other.readyState !== 1 || !other.session) return;
+        if (other.session.saveKey && Number(other.session.roleId) === rid) online = true;
+      });
+      return online;
+    },
+    pushToRole: function (roleId, frames) {
+      const rid = Number(roleId) || 0;
+      if (rid <= 0 || !Array.isArray(frames) || !frames.length) return 0;
+      let sent = 0;
+      clients.forEach(function (other) {
+        if (!other || other.readyState !== 1 || !other.session) return;
+        if (other.session.saveKey && Number(other.session.roleId) === rid) {
+          frames.forEach(function (f) { sendPushFrame(other, f); sent++; });
+        }
+      });
+      return sent;
+    },
+    pushToAll: function (frames) {
+      if (!Array.isArray(frames) || !frames.length) return 0;
+      let sent = 0;
+      clients.forEach(function (other) {
+        if (!other || other.readyState !== 1 || !other.session || !other.session.saveKey) return;
+        frames.forEach(function (f) { sendPushFrame(other, f); sent++; });
+      });
+      return sent;
+    },
     kickUserSessions: function (userId, exceptSocket, reason) {
       const uid = Number(userId);
       clients.forEach(function (other) {
