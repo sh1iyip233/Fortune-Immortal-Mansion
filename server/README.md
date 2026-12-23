@@ -58,6 +58,18 @@
   - **成长任务**：内存档迁移会补入官方主线/支线任务（task_system 2/3，如 20501-20505、300001、303001/303002），成长任务页签显示并可领取。
   - **宗门悬赏**：`CSDelegationPersonalInfoReq` / `CSRefreshDelegationReq` 返回 3-4 个官方 GVG 悬赏任务（300101-300104，星级/奖励取自配置）；`CSStartDelegationReq` 接取（Status=1、记录队伍与到期时间），`CSCompleteDelegationReq` 完成并按配置发奖、写战报、移除任务、回推 `SCDelegationPersonalInfoResp` + `SCItemListResp`，刷新/接取/完成/领奖/移除全流程可跑通。
   - **七日签到**：登录推送七日登录活动（官方活动 108，`SevenDaySignInfo.RewardedDayNums` 持久化已领天数）；`CSActivitySevenDaySignTakeReward` 按角色创建日解锁天数、从 `seven_reward_tbsevenreward` 发奖并回推 `SCNotifyActivityInfo` + `SCItemListResp`。活动信息带 `ServerId=1240` 以通过客户端的分服校验。
+  - **限时运营活动（配置驱动数值）**：
+    - 通用状态：`s.activities[活动ID]` 持久化 `ProgressDict/Rewarded/CommodityIdId` 与活动专属数据，登录与领奖/抽奖后回推 `SCNotifyActivityInfo`；活动礼包购买自动写入 `CommodityIdId`；
+    - **基金**（`act_fund_tbfund`/`tbfundreward`）：购买基金礼包后按聚灵阵等级（`progress >= 5..27`）逐档领取，未购买或等级不足会被拒绝；
+    - **转盘**（`act_turntable_*`）：`CSTurnTableSpinReq` 扣抽奖道具、按 `possibility_rights` 权重抽奖、累计 `ProgressDict.all` 并支持 `CSTurnTableSwitchReq` 切换奖池与进度档位领奖；
+    - **Corona 轮盘**（`act_corona_*`）：免费次数/冷却、消耗道具、奖池库存 `LeftItem`/保底轮次重置、`BigReward` 自选、每日积分档位奖励、抽取历史；
+    - **金字塔**（`act_pyramid_*`）：扣道具抽奖、随机升级/降级与 `Results` 结算、自选大奖、历史与进度档位奖励；
+    - **灵蛋**（`act_eggs_*`）：选蛋、每日首次免费孵化/后续扣材料、累计积分与 `PbEggsHatchRecord`、开箱与每日积分奖励；
+    - **探宝**（`acttanbao_*`）：自选大奖、按 `need_item_num` 递增消耗开箱、概率权重奖励、重置与任务奖励；
+    - **钓鱼**（`act_fishing_*`）：地图切换、鱼种权重抽取与图鉴最大重量、图鉴奖励；
+    - **累计充值**（`act_totalcharge_*`）：充值按 `score_item` 发放积分、按档位一次性领奖（含 `Tbc2Content` 连续充值档）；
+    - **冲榜**：`CSQueryActivityRankList` / `CSQuerySelfActivityRankInfoReq` 合并本服真实账号与本地榜单对手；`CSQueryActivityGrandPrizeInfoReq` 返回真实结构；
+    - **战令**：`CSActivityBattlePassBuyCounterReq` 识别已购战令、`CSGetBpActivityRewardReq` 按经验领取免费/付费奖励轨道。
   - **活动大厅**：登录推送 `SCNotifyAllActivityInfo`（取自官方 `activity_control_tbactivityopen`，带开放时间），“超值活动”等页签不再空白。
   - **杂项**：`CSUpdateKVStorageReq`（客户端设置持久化）、`CSFightQueueEnergyRecoverReq`（体力随时间恢复）、`CSLatency`、`CSGetRecentRechargeOrderReq`、`CSCPSQueryRewardInfo`、`CSZcdsRewardTake` 等均有明确处理。
 - 对其余 `CS*` 请求：按命名规则自动匹配对应的 `SC*` 响应，返回**类型正确的空响应**，避免客户端回调超时；无对应响应的（GM/通知类）记录日志不回复。所有请求/响应写入 `server/logs/requests.jsonl`，可用于核对客户端实际调用面。
@@ -69,7 +81,7 @@
 >
 > 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
 >
-> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
 
 
 ## 目录
@@ -154,6 +166,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
+- `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
 - `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
 - `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
 - 服务端每个请求/响应都会追加到 `server/logs/requests.jsonl`；`ZH_LOG=0` 可关闭。日志超过 `ZH_LOG_MAX_MB`（默认 32MB）自动轮转到 `requests.jsonl.1`，启动时若发现遗留的超大日志会移到 `logs/archive/`；同一请求每秒只记录前 20 次（之后每 100 次记一条），避免异常轮询把日志刷爆。

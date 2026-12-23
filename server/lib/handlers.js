@@ -1657,23 +1657,425 @@ function sevenSignRewarded(s) {
   return Array.isArray(list) ? list.map(Number) : [];
 }
 
+// ---- limited-time activity framework (fund / gacha / rank / battlepass) ----
+function activityRowById(activityId) {
+  const rows = config.table("activity_control_tbactivityopen") || [];
+  return rows.find(function (r) { return Number(r.activy_id) === Number(activityId); }) || null;
+}
+
+function activityTypeOf(activityId) {
+  const row = activityRowById(activityId);
+  return row ? (Number(row.act_type) || 0) : 0;
+}
+
+function activityState(s, activityId) {
+  if (!s.activities || typeof s.activities !== "object") s.activities = {};
+  const key = String(Number(activityId) || activityId);
+  if (!s.activities[key] || typeof s.activities[key] !== "object") {
+    s.activities[key] = { progress: {}, rewarded: [], commodityIdId: [], data: {} };
+  }
+  const st = s.activities[key];
+  if (!st.progress || typeof st.progress !== "object") st.progress = {};
+  if (!Array.isArray(st.rewarded)) st.rewarded = [];
+  if (!Array.isArray(st.commodityIdId)) st.commodityIdId = [];
+  if (!st.data || typeof st.data !== "object") st.data = {};
+  return st;
+}
+
+function activityGiftIds(activityId, actType) {
+  const id = Number(activityId);
+  const t = Number(actType) || 0;
+  const raw = function (name) { return config.rawTable(name) || []; };
+  if (t === 41) {
+    const row = raw("act_fund_tbfund").find(function (r) { return Number(r.id) === id; });
+    return row && Number(row.gift) > 0 ? [Number(row.gift)] : [];
+  }
+  if (t === 38) {
+    const row = raw("act_turntable_tbturntable").find(function (r) { return Number(r.id) === id; });
+    return row && Array.isArray(row.gift) ? row.gift.map(Number) : [];
+  }
+  if (t === 97) {
+    const row = raw("act_corona_tbactcorona").find(function (r) { return Number(r.activity_id) === id; });
+    return row && Array.isArray(row.gift_id) ? row.gift_id.map(Number) : [];
+  }
+  if (t === 89) {
+    const row = raw("act_pyramid_tbactpyramid").find(function (r) { return Number(r.activity_id) === id; });
+    return row && Array.isArray(row.gift_id) ? row.gift_id.map(Number) : [];
+  }
+  if (t === 91) {
+    const row = raw("act_eggs_tbacteggs").find(function (r) { return Number(r.activity_id) === id; });
+    return row && Array.isArray(row.gift_id) ? row.gift_id.map(Number) : [];
+  }
+  if (t === 74) {
+    const row = raw("acttanbao_tbtanbao").find(function (r) { return Number(r.id) === id; });
+    return row && Array.isArray(row.gift) ? row.gift.map(Number) : [];
+  }
+  if (t === 32) {
+    const row = raw("act_battlepass_tbbattlepass").find(function (r) { return Number(r.id) === id; });
+    return row && Array.isArray(row.gift) ? row.gift.map(Number) : [];
+  }
+  const openRow = activityRowById(id);
+  if (openRow && Array.isArray(openRow.parameter3)) return openRow.parameter3.map(Number).filter(function (n) { return n > 0; });
+  return [];
+}
+
+function activityCommodityIds(s, activityId, actType, st) {
+  const set = new Set((st && st.commodityIdId ? st.commodityIdId : []).map(Number));
+  const r = rechargeState(s, Date.now());
+  activityGiftIds(activityId, actType).forEach(function (gid) {
+    if (Number(r.history[String(gid)]) > 0 || Number(s.giftBought && s.giftBought[gid]) > 0) set.add(gid);
+  });
+  return Array.from(set).sort(function (a, b) { return a - b; });
+}
+
+function activityTotalChargeControl(activityId) {
+  const rows = config.rawTable("act_totalcharge_tblccontrol") || [];
+  return rows.find(function (r) { return Number(r.activity_id) === Number(activityId); }) || null;
+}
+
+function activityScoreValue(s, activityId, actType, st) {
+  const type = Number(actType) || activityTypeOf(activityId);
+  if (type === 15) {
+    const ctrl = activityTotalChargeControl(activityId);
+    if (ctrl && Array.isArray(ctrl.score_item) && ctrl.score_item.length) {
+      const itemId = Number(ctrl.score_item[0][0]) || 0;
+      return Number(s.items[String(itemId)]) || 0;
+    }
+    return Number(st.progress.Score) || 0;
+  }
+  if (type === 38) return Number(st.data.totalDraws) || 0;
+  if (type === 97) return Number(st.data.score) || Number(st.progress.Score) || 0;
+  if (type === 70) return Number(st.data.totalDrawCnt) || 0;
+  if (type === 89) return Number(st.data.totalDrawCount) || 0;
+  if (type === 91) return Number(st.data.points) || 0;
+  if (type === 74) return Number(st.data.totalOpenCnt) || 0;
+  if (type === 16) return activitySelfScore(s, Number(activityId)) || 0;
+  return Number(st.progress.Score) || 0;
+}
+
+function activityProgressDict(s, activityId, actType, st) {
+  const out = {};
+  Object.keys(st.progress || {}).forEach(function (k) { out[String(k)] = Number(st.progress[k]) || 0; });
+  out.Score = activityScoreValue(s, activityId, actType, st);
+  if (Number(actType) === 38) {
+    out.all = Number(st.data.totalDraws) || 0;
+    out.index = Number(st.data.groupIndex) || 0;
+  }
+  return out;
+}
+
+// Total-charge activities show progress through a dedicated score item
+// (e.g. item 81, 1 RMB -> 10 points). Grant it when a recharge completes so
+// the cumulative-recharge panels light up with real values.
+function grantTotalChargeScore(s, gift, count) {
+  const price = Number(gift && gift.price) || 0;
+  if (!(price > 0)) return [];
+  const times = Math.max(1, Number(count) || 1);
+  const ctrls = config.rawTable("act_totalcharge_tblccontrol") || [];
+  // Only the score items of activities that are currently pushed to this server.
+  const rows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
+  const openIds = new Set(rows.map(function (a) { return Number(a.activy_id); }));
+  const itemPoints = {};
+  ctrls.forEach(function (c) {
+    if (!openIds.has(Number(c.activity_id))) return;
+    if (!Array.isArray(c.score_item) || !c.score_item.length) return;
+    const itemId = Number(c.score_item[0][0]) || 0;
+    const rate = Number(c.score_item[0][1]) || 0;
+    if (itemId > 0 && rate > 0) itemPoints[itemId] = Math.max(itemPoints[itemId] || 0, rate);
+  });
+  const gained = [];
+  Object.keys(itemPoints).forEach(function (iid) {
+    const num = price * itemPoints[iid] * times;
+    if (num > 0) {
+      addItem(s, Number(iid), num);
+      gained.push({ ItemId: Number(iid), ItemNum: num });
+    }
+  });
+  return gained;
+}
+
+// ---- activity-specific payload builders & state helpers ----
+function astData(st) {
+  if (!st.data || typeof st.data !== "object") st.data = {};
+  return st.data;
+}
+
+function pickWeighted(rows, weightFn) {
+  const list = (rows || []).filter(function (r) { return (Number(weightFn(r)) || 0) > 0; });
+  if (!list.length) return null;
+  let total = 0;
+  list.forEach(function (r) { total += Number(weightFn(r)) || 0; });
+  let roll = Math.random() * total;
+  for (let i = 0; i < list.length; i++) {
+    roll -= Number(weightFn(list[i])) || 0;
+    if (roll <= 0) return list[i];
+  }
+  return list[list.length - 1];
+}
+
+function consumeItems(s, itemId, count) {
+  const have = Number(s.items[String(itemId)]) || 0;
+  if (itemId <= 0 || count <= 0 || have < count) return false;
+  const left = have - count;
+  if (left > 0) s.items[String(itemId)] = left; else delete s.items[String(itemId)];
+  return true;
+}
+
+function addRewardPairs(s, pairs, outItems) {
+  const items = config.pairsToItems(pairs);
+  items.forEach(function (it) {
+    addItem(s, it.ItemId, it.ItemNum);
+    if (outItems) outItems.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+  });
+  return items;
+}
+
+// ---- Corona wheel (act_type 97) ----
+function coronaRow(activityId) {
+  return (config.rawTable("act_corona_tbactcorona") || []).find(function (r) {
+    return Number(r.activity_id) === Number(activityId);
+  }) || null;
+}
+function coronaWheelConf(wheelId) {
+  return (config.rawTable("act_corona_tbcoronawheel") || []).find(function (r) {
+    return Number(r.wheel_id) === Number(wheelId);
+  }) || null;
+}
+function coronaPools(wheelId) {
+  return (config.rawTable("act_corona_tbcoronawheelpool") || []).filter(function (r) {
+    return Number(r.wheel_id) === Number(wheelId);
+  });
+}
+function coronaDefaultLeft(wheelId) {
+  const left = {};
+  coronaPools(wheelId).forEach(function (r) {
+    left[Number(r.pool_id)] = Math.max(1, Number(Array.isArray(r.reward_copies) && r.reward_copies[0]) || 1);
+  });
+  return left;
+}
+function coronaWheelState(activityId, ast, wheelId) {
+  const d = astData(ast);
+  if (!d.wheels || typeof d.wheels !== "object") d.wheels = {};
+  const key = String(wheelId);
+  if (!d.wheels[key] || typeof d.wheels[key] !== "object") {
+    d.wheels[key] = {
+      freeDrawTime: 0,
+      leftItem: coronaDefaultLeft(wheelId),
+      bigReward: {},
+      historyReward: {},
+      totalDrawCount: 0,
+      rounds: 0
+    };
+  }
+  const w = d.wheels[key];
+  if (!w.leftItem || typeof w.leftItem !== "object") w.leftItem = coronaDefaultLeft(wheelId);
+  if (!w.bigReward || typeof w.bigReward !== "object") w.bigReward = {};
+  if (!w.historyReward || typeof w.historyReward !== "object") w.historyReward = {};
+  w.totalDrawCount = Number(w.totalDrawCount) || 0;
+  w.rounds = Number(w.rounds) || 0;
+  return w;
+}
+function coronaWheelObj(wheelId, w) {
+  const left = {};
+  Object.keys(w.leftItem || {}).forEach(function (k) { left[Number(k)] = Number(w.leftItem[k]) || 0; });
+  const big = {};
+  Object.keys(w.bigReward || {}).forEach(function (k) { big[Number(k)] = Number(w.bigReward[k]) || 0; });
+  const hist = {};
+  Object.keys(w.historyReward || {}).forEach(function (k) { hist[Number(k)] = Number(w.historyReward[k]) || 0; });
+  return {
+    WheelId: Number(wheelId),
+    FreeDrawTime: Number(w.freeDrawTime) || 0,
+    LeftItem: left,
+    BigReward: big,
+    HistoryReward: hist,
+    TotalDrawCount: Number(w.totalDrawCount) || 0
+  };
+}
+function coronaInfoObj(s, activityId, ast) {
+  const row = coronaRow(activityId);
+  const d = astData(ast);
+  const wheels = [];
+  (row && Array.isArray(row.wheel_ids) ? row.wheel_ids : []).forEach(function (wid) {
+    const w = coronaWheelState(activityId, ast, wid);
+    wheels.push(coronaWheelObj(wid, w));
+  });
+  return {
+    Score: Number(d.score) || 0,
+    Wheels: wheels,
+    DailyScore: Number(d.dailyScore) || 0,
+    DailyScoreRewardTaken: Number(d.dailyRewardTaken) || 0,
+    HistoryCount: Number(d.historyCount) || 0
+  };
+}
+
+// ---- Fishing (act_type 70) ----
+function fishingSetRow(activityId) {
+  return (config.rawTable("act_fishing_tbactfishingset") || []).find(function (r) {
+    return Number(r.id) === Number(activityId);
+  }) || null;
+}
+function fishingInfoObj(s, activityId, ast) {
+  const d = astData(ast);
+  const book = {};
+  Object.keys(d.book || {}).forEach(function (k) {
+    const b = d.book[k] || {};
+    book[Number(k)] = { MaxWeight: Number(b.maxWeight) || 0, IsRewarded: !!b.rewarded };
+  });
+  const draws = (d.draws || []).slice(-20).map(function (dr) {
+    return {
+      Time: Number(dr.time) || 0,
+      FishInfos: (dr.fish || []).map(function (f) {
+        return { FishId: Number(f.fishId), Weight: Number(f.weight), Rewards: f.rewards || [] };
+      })
+    };
+  });
+  return {
+    FishingBook: book,
+    SpecialFish: [],
+    DrawInfos: draws,
+    MapId: Number(d.mapId) || 1,
+    FishBookAllCollect: {},
+    FishBookAllCrown: {},
+    TotalDrawCnt: Number(d.totalDrawCnt) || 0,
+    IsSpecialFishRewarded: false
+  };
+}
+
+// ---- Pyramid (act_type 89) ----
+function pyramidRow(activityId) {
+  return (config.rawTable("act_pyramid_tbactpyramid") || []).find(function (r) {
+    return Number(r.activity_id) === Number(activityId);
+  }) || null;
+}
+function pyramidInfoObj(s, activityId, ast) {
+  const d = astData(ast);
+  const row = pyramidRow(activityId);
+  const defaultBig = row && Array.isArray(row.choose_item) && row.choose_item[0] && Array.isArray(row.choose_item[0][1])
+    ? Number(row.choose_item[0][1][0]) || 0 : 0;
+  return {
+    CurrentRound: Number(d.currentRound) || 1,
+    CurrentLevel: Number(d.currentLevel) || 1,
+    SelectBigRewardId: Number(d.selectBigRewardId) || 0,
+    TotalDrawCount: Number(d.totalDrawCount) || 0,
+    CurrentRoundDrawCount: Number(d.currentRoundDrawCount) || 0,
+    FreeDailyUsed: !!d.freeDailyUsed,
+    ProgressRewardRound: Number(d.progressRewardRound) || 0,
+    RewardHistoryRead: [],
+    RewardHistoryUnRead: (d.history || []).map(function (h) { return { Round: Number(h.round) || 0, Rewards: h.rewards || [] }; }),
+    DefaultSelectBigRewardId: Number(d.defaultSelectBigRewardId) || defaultBig,
+    RoundDrawCounts: d.roundDrawCounts || {},
+    DailyDrawCount: Number(d.dailyDrawCount) || 0
+  };
+}
+
+// ---- Eggs (act_type 91) ----
+function eggsRow(activityId) {
+  return (config.rawTable("act_eggs_tbacteggs") || []).find(function (r) {
+    return Number(r.activity_id) === Number(activityId);
+  }) || null;
+}
+function eggsInfoObj(s, activityId, ast) {
+  const d = astData(ast);
+  const boxInv = {};
+  Object.keys(d.boxInventory || {}).forEach(function (k) { boxInv[Number(k)] = Number(d.boxInventory[k]) || 0; });
+  const lvlRewards = {};
+  Object.keys(d.levelActualRewards || {}).forEach(function (k) {
+    lvlRewards[Number(k)] = { Rewards: d.levelActualRewards[k] || [] };
+  });
+  return {
+    ChosenBeastId: Number(d.chosenBeastId) || 0,
+    Grid: Array.isArray(d.grid) ? d.grid.map(Number) : [],
+    Points: Number(d.points) || 0,
+    LevelHitCounts: d.levelHitCounts || {},
+    TotalHatchCount: Number(d.totalHatchCount) || 0,
+    PityCounters: d.pityCounters || {},
+    DailyPoints: Number(d.dailyPoints) || 0,
+    DailyRewardClaimed: Number(d.dailyRewardClaimed) || 0,
+    HatchItemConsumed: Number(d.hatchItemConsumed) || 0,
+    RewardHistoryRead: {},
+    RewardHistoryUnRead: {},
+    BoxInventory: boxInv,
+    BasketCount: Number(d.basketCount) || 0,
+    NestLevel: Number(d.nestLevel) || 1,
+    NestMultiplier: Number(d.nestMultiplier) || 1,
+    BoxOpenedCounts: d.boxOpenedCounts || {},
+    LevelActualRewards: lvlRewards
+  };
+}
+
+// ---- TanBao (act_type 74) ----
+function tanbaoRow(activityId) {
+  return (config.rawTable("acttanbao_tbtanbao") || []).find(function (r) {
+    return Number(r.id) === Number(activityId);
+  }) || null;
+}
+function tanbaoInfoObj(s, activityId, ast) {
+  const d = astData(ast);
+  const row = tanbaoRow(activityId);
+  const opened = (d.openedBoxRewards || []).slice(-30).map(function (b) {
+    return {
+      Rate: Number(b.rate) || 0,
+      Rewards: b.rewards || [],
+      TanBaoType: Number(b.tanBaoType) || 0,
+      BoxIdx: Number(b.boxIdx) || 0
+    };
+  });
+  const normalIds = [];
+  const groupRows = (config.rawTable("acttanbao_tbtanbaogroup") || []).filter(function (g) {
+    return row && Number(g.groupid) === Number(row.normal_reward_group);
+  });
+  groupRows.slice(0, 6).forEach(function (g, i) { normalIds.push(i + 1); });
+  return {
+    TotalOpenCnt: Number(d.totalOpenCnt) || 0,
+    SelectWishRewardIdx: Number(d.selectWishRewardIdx) || 0,
+    OpenedBoxRewards: opened,
+    CostItemCnt: Number(d.costItemCnt) || 0,
+    RewardedHuntTaskIds: (ast.rewarded || []).map(Number),
+    NormalBoxIds: normalIds,
+    Rate: Number(d.rate) || 0
+  };
+}
+
+function activityInfoPush(s, activityId) {
+  const a = activityRowById(activityId);
+  if (!a) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  return { name: "SCNotifyActivityInfo", obj: { Infos: [activityInfoObj(s, a, nowSec)] } };
+}
+
 function activityInfoObj(s, a, nowSec, overrides) {
+  const activityId = Number(a.activy_id);
+  const actType = Number(a.act_type) || activityTypeOf(activityId);
+  const astKey = String(activityId);
+  const ast = (s.activities && s.activities[astKey] && typeof s.activities[astKey] === "object")
+    ? s.activities[astKey]
+    : { progress: {}, rewarded: [], commodityIdId: [], data: {} };
+  if (!ast.progress || typeof ast.progress !== "object") ast.progress = {};
+  if (!Array.isArray(ast.rewarded)) ast.rewarded = [];
+  if (!Array.isArray(ast.commodityIdId)) ast.commodityIdId = [];
+  if (!ast.data || typeof ast.data !== "object") ast.data = {};
+  const progressDict = activityProgressDict(s, activityId, actType, ast);
   const base = {
-    ActivityId: Number(a.activy_id),
+    ActivityId: activityId,
     ShowBeginTime: nowSec - 86400,
     ShowEndTime: nowSec + 30 * 86400,
     BeginTime: nowSec - 86400,
     EndTime: nowSec + 30 * 86400,
-    Rewarded: [],
+    Rewarded: ast.rewarded.slice(),
     LastUpdateTime: nowSec,
     RewardedTaskIds: [],
-    CommodityIdId: [],
-    ProgressDict: {},
+    CommodityIdId: activityCommodityIds(s, activityId, actType, ast),
+    ProgressDict: progressDict,
     NextRefreshTime: nowSec + 86400,
     ExchangeShop: {},
     IsFinalRewarded: false,
     ServerId: s.player.serverId
   };
+  if (actType === 97) base.ActCoronaInfo = coronaInfoObj(s, activityId, ast);
+  if (actType === 70) base.FishingInfo = fishingInfoObj(s, activityId, ast);
+  if (actType === 89) base.ActPyramidInfo = pyramidInfoObj(s, activityId, ast);
+  if (actType === 91) base.ActEggsInfo = eggsInfoObj(s, activityId, ast);
+  if (actType === 74) base.ActTanBao = tanbaoInfoObj(s, activityId, ast);
   return Object.assign(base, overrides || {});
 }
 
@@ -4212,6 +4614,7 @@ function grantRechargeGift(s, gift, times, opts) {
     const rec = firstRewardRec(s, idKey);
     rec.commonGift = 1;
   }
+  const scoreItems = grantTotalChargeScore(s, gift, count);
   const orderId = o.orderId || ("local_" + now + "_" + (Object.keys(r.recentOrders).length + 1));
   r.recentOrders[orderId] = {
     ProdId: idKey,
@@ -4219,7 +4622,7 @@ function grantRechargeGift(s, gift, times, opts) {
     PayType: String(o.payType || "LOCAL"),
     ts: now
   };
-  return { ok: true, err: 0, items: out, orderId: orderId };
+  return { ok: true, err: 0, items: out, scoreItems: scoreItems, orderId: orderId };
 }
 
 function firstRechargeClaim(s, prodId, rewardType, rewardId) {
@@ -4299,6 +4702,7 @@ function buyGift(body, times, respName) {
         const res = grantRechargeGift(s, gift, timesN, { payType: "VOUCHER" });
         if (res.ok) {
           res.items.forEach(function (r) { items.push(r); });
+          if (res.scoreItems && res.scoreItems.length) store.save();
         }
         store.save();
       }
@@ -4467,15 +4871,47 @@ function activitySelfScore(s, rankId) {
 
 function activityRankLadder(s, rankId, count) {
   const selfScore = activitySelfScore(s, rankId);
+  const selfId = Number(s.player.roleId);
   const n = Math.max(1, Math.min(30, count || 10));
   const rows = [];
-  for (let i = 0; i < n; i++) {
+  // Real accounts on this server (most recently active saves first).
+  const realSaves = store.listSaveKeys().slice(0, 80);
+  realSaves.forEach(function (key) {
+    const st = store.peekSave(key);
+    if (!st || !st.player || Number(st.player.roleId) === selfId) return;
+    if (rows.some(function (r) { return Number(r.Player.RoleID) === Number(st.player.roleId); })) return;
+    let score = playerCombatScore(st);
+    if (Number(rankId) === 100201 || Number(rankId) === 100301) {
+      score = Number(arenaCfgState(st, 1001).score) || 1000;
+    }
+    rows.push({
+      Player: {
+        RoleID: Number(st.player.roleId),
+        Name: st.player.name || "道友",
+        Icon: "",
+        CombatScore: playerCombatScore(st),
+        ClimbingLevel: 1,
+        Realm: Number(st.player.realm) || 1,
+        ProfessionId: Number(st.player.professionId) || 1,
+        VipLevel: 0,
+        SkinList: [],
+        Sex: Number(st.player.sex) === 0 ? 0 : 1,
+        JuLingZhenLevel: (st.radar && st.radar.level) || 1
+      },
+      ExtraVal: Math.max(1, Math.round(score)),
+      Rank: 0
+    });
+  });
+  // Fill the rest with local ladder opponents so a new server still shows a
+  // populated board; bots always sit below the real accounts' own score.
+  for (let i = 0; rows.length < n - 1 && i < n; i++) {
+    const v = Math.max(1, Math.round(selfScore * (1.04 - i * 0.04)));
     rows.push({
       Player: {
         RoleID: 930001 + i,
         Name: "修士·" + (i + 1),
         Icon: "",
-        CombatScore: Math.max(100, Math.round(selfScore * (1.05 - i * 0.05))),
+        CombatScore: Math.max(100, v),
         ClimbingLevel: 1,
         Realm: 1 + (i % 5),
         ProfessionId: 1 + (i % 3),
@@ -4484,22 +4920,22 @@ function activityRankLadder(s, rankId, count) {
         Sex: 1,
         JuLingZhenLevel: 1
       },
-      ExtraVal: Math.max(1, Math.round(selfScore * (1.05 - i * 0.05))),
+      ExtraVal: v,
       Rank: 0
     });
   }
   rows.push({
     Player: {
-      RoleID: s.player.roleId,
+      RoleID: selfId,
       Name: s.player.name,
       Icon: "",
       CombatScore: playerCombatScore(s),
       ClimbingLevel: 1,
-      Realm: 1,
-      ProfessionId: s.player.professionId || 1,
+      Realm: Number(s.player.realm) || 1,
+      ProfessionId: Number(s.player.professionId) || 1,
       VipLevel: 0,
       SkinList: [],
-      Sex: s.player.sex || 1,
+      Sex: Number(s.player.sex) === 0 ? 0 : 1,
       JuLingZhenLevel: (s.radar && s.radar.level) || 1
     },
     ExtraVal: selfScore,
@@ -5842,6 +6278,811 @@ const explicit = {
     }];
   },
 
+  // ---- 限时运营活动：通用领奖入口 CSGetActivityRewardReq ----
+  CSGetActivityRewardReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const rewardId = Number(body && body.RewardId) || 0;
+    const actType = activityTypeOf(activityId);
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    let items = [];
+
+    const grantAndMark = function (key, pairs) {
+      const granted = addRewardPairs(s, pairs, items);
+      if (granted.length && ast.rewarded.indexOf(key) < 0) ast.rewarded.push(key);
+      return granted.length > 0;
+    };
+
+    if (actType === 41) {
+      // 基金：按配置档位领取；需已购买基金礼包并达到进度。
+      const fund = (config.rawTable("act_fund_tbfund") || []).find(function (r) { return Number(r.id) === activityId; });
+      const rows = (config.rawTable("act_fund_tbfundreward") || []).filter(function (r) { return Number(r.group) === activityId; });
+      const bought = activityCommodityIds(s, activityId, actType, ast).indexOf(Number(fund && fund.gift)) >= 0;
+      const progress = fund && Number(fund.type) === 2 ? 1 : buildingLevel(s, 1001);
+      const candidates = rows.filter(function (r) {
+        if (rewardId > 0 && Number(r.id) !== rewardId) return false;
+        if (rewardId === 0 && Number(r.id) !== Number(rows[0] && rows[0].id)) return false;
+        return progress >= (Number(r.progress) || 0) && ast.rewarded.indexOf(Number(r.id)) < 0;
+      });
+      if (bought) {
+        candidates.forEach(function (r) { grantAndMark(Number(r.id), r.reward); });
+      }
+    } else if (actType === 15) {
+      // 累计充值：按充值积分（score_item）解锁，RewardId 为档位配置 id。
+      const ctrl = activityTotalChargeControl(activityId);
+      const scoreItem = ctrl && Array.isArray(ctrl.score_item) && ctrl.score_item.length ? Number(ctrl.score_item[0][0]) : 0;
+      const score = scoreItem > 0 ? (Number(s.items[String(scoreItem)]) || 0) : 0;
+      const rows = (config.rawTable("act_totalcharge_tblccontent") || []).filter(function (r) {
+        return Number(r.group) === activityId;
+      }).sort(function (a, b) { return Number(a.num) - Number(b.num); });
+      rows.forEach(function (r) {
+        if (rewardId > 0 && Number(r.id) !== rewardId) return;
+        if (score >= (Number(r.num) || 0) && ast.rewarded.indexOf(Number(r.id)) < 0) {
+          grantAndMark(Number(r.id), r.reward);
+        }
+      });
+      // 连续充值/累充二期（TbLc2Content，按累计充值金额判断）
+      if (rewardId === 0) {
+        const rows2 = (config.rawTable("act_totalcharge_tblc2content") || []).filter(function (r) {
+          return Number(r.act_id) === activityId;
+        });
+        const rState = rechargeState(s, Date.now());
+        let amount = 0;
+        Object.keys(rState.history).forEach(function (gid) {
+          const g = config.gift(Number(gid));
+          if (g) amount += (Number(g.price) || 0) * (Number(rState.history[gid]) || 0);
+        });
+        rows2.forEach(function (r) {
+          if (amount >= (Number(r.amount) || 0) && ast.rewarded.indexOf(Number(r.id)) < 0) {
+            grantAndMark(Number(r.id), r.reward);
+          }
+        });
+      }
+    } else if (actType === 38) {
+      // 转盘进度奖励：Rewarded 记录进度档位下标。
+      const conf = (config.rawTable("act_turntable_tbturntable") || []).find(function (r) { return Number(r.id) === activityId; });
+      const groups = Array.isArray(conf && conf.progress_group) ? conf.progress_group : [];
+      const idx = Math.max(0, Math.min(groups.length - 1, Number(d.groupIndex) || 0));
+      const pg = Number(groups[idx]) || 0;
+      const rows = (config.rawTable("act_turntable_tbturntableprogressgroup") || []).filter(function (r) {
+        return Number(r.progress_group) === pg;
+      }).sort(function (a, b) { return Number(a.progress_number) - Number(b.progress_number); });
+      const total = Number(d.totalDraws) || 0;
+      rows.forEach(function (r, i) {
+        let hit = false;
+        if (rewardId === i + 1 || rewardId === Number(r.progress_number)) hit = true;
+        if (rewardId === 0 && i === rows.findIndex(function (x) { return total >= (Number(x.progress_number) || 0) && ast.rewarded.indexOf(rows.indexOf(x)) < 0; })) hit = true;
+        if (rewardId === 0) {
+          if (total >= (Number(r.progress_number) || 0) && ast.rewarded.indexOf(i) < 0) {
+            grantAndMark(i, r.progress_rewards);
+          }
+          return;
+        }
+        if (hit && total >= (Number(r.progress_number) || 0) && ast.rewarded.indexOf(i) < 0) {
+          grantAndMark(i, r.progress_rewards);
+        }
+      });
+    } else if (actType === 89) {
+      // 金字塔进度奖励（按累计抽取轮数/次数）：
+      const rows = (config.rawTable("act_pyramid_tbprogressreward") || []).filter(function (r) {
+        return Number(r.activity_id) === activityId;
+      }).sort(function (a, b) { return Number(a.round) - Number(b.round); });
+      const total = Number(d.totalDrawCount) || 0;
+      rows.forEach(function (r) {
+        if (rewardId > 0 && Number(r.task_id) !== rewardId && Number(r.round) !== rewardId) return;
+        if (total >= (Number(r.round) || 0) && ast.rewarded.indexOf(Number(r.task_id)) < 0) {
+          grantAndMark(Number(r.task_id), r.reward_id);
+        }
+      });
+    } else {
+      // 其他活动：若 Rewarded 里记录过对应配置（如通用积分档位），按映射发放。
+      const score = activityScoreValue(s, activityId, actType, ast);
+      if (rewardId > 0 && score >= rewardId && ast.rewarded.indexOf(rewardId) < 0) {
+        const row = (config.rawTable("act_power_target_tbact_power_target") || []).find(function (r) {
+          return Number(r.activity_id) === activityId && (Number(r.target) === rewardId || Number(r.score) === rewardId);
+        });
+        if (row && Array.isArray(row.reward)) grantAndMark(rewardId, row.reward);
+      }
+    }
+
+    if (items.length) store.save();
+    const out = [{ name: "SCGetActivityRewardResp", obj: { Items: items, ActivityId: activityId, RewardId: rewardId } }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  // ---- 活动大奖播报 ----
+  CSQueryActivityGrandPrizeInfoReq: function (ctx, body) {
+    const activityId = Number(body && body.ActivityId) || 0;
+    const beginTime = Number(body && body.BeginTime) || 0;
+    return [{
+      name: "SCQueryActivityGrandPrizeInfoResp",
+      obj: {
+        Infos: [{
+          ActivityId: activityId,
+          BeginTime: beginTime,
+          Items: []
+        }]
+      }
+    }];
+  },
+
+  // ---- 转盘抽奖 ----
+  CSTurnTableSpinReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const cnt = Math.max(1, Math.min(100, Number(body && body.Cnt) || 1));
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const conf = (config.rawTable("act_turntable_tbturntable") || []).find(function (r) { return Number(r.id) === activityId; });
+    const items = [];
+    const rewardIds = [];
+    if (conf) {
+      const drawItem = Number(conf.draw_item) || 0;
+      const cost = drawItem > 0 ? cnt : 0;
+      const costItem = cost > 0 ? consumeItems(s, drawItem, cost) : true;
+      if (costItem) {
+        const groups = Array.isArray(conf.possibility_group) ? conf.possibility_group.map(Number) : [];
+        const slugs = (config.rawTable("act_turntable_tbturntableposssibilitygroup") || []).filter(function (r) {
+          return groups.indexOf(Number(r.possibility_group)) >= 0;
+        });
+        for (let i = 0; i < cnt; i++) {
+          const pick = pickWeighted(slugs, function (r) { return Number(r.possibility_rights) || 0; });
+          if (!pick) continue;
+          const rewards = config.pairsToItems(pick.possibility_item);
+          rewards.forEach(function (it) {
+            addItem(s, it.ItemId, it.ItemNum);
+            items.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+          });
+          rewardIds.push(Number(pick.id) || 0);
+        }
+        d.totalDraws = (Number(d.totalDraws) || 0) + cnt;
+        d.groupIndex = Number(d.groupIndex) || 0;
+        const pg = Array.isArray(conf.progress_group) ? conf.progress_group[Math.min(d.groupIndex, conf.progress_group.length - 1)] : 0;
+        const prows = (config.rawTable("act_turntable_tbturntableprogressgroup") || []).filter(function (r) {
+          return Number(r.progress_group) === Number(pg);
+        });
+        d.maxProgress = Math.max(Number(d.maxProgress) || 0, ...prows.map(function (r) { return Number(r.progress_number) || 0; }));
+        store.save();
+      }
+    }
+    const out = [{ name: "SCTurnTableSpinResp", obj: { ActivityId: activityId, Items: items, RewardIds: rewardIds } }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSTurnTableSwitchReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const idx = Math.max(0, Number(body && body.GroupIndex) || 0);
+    const ast = activityState(s, activityId);
+    astData(ast).groupIndex = idx;
+    store.save();
+    return [
+      { name: "SCTurnTableSwitchResp", obj: { ActivityId: activityId, GroupIndex: idx } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  // ---- 战令（BattlePass）----
+  CSActivityBattlePassBuyCounterReq: function (ctx, body) {
+    const s = store.get();
+    const bpId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, bpId);
+    const d = astData(ast);
+    const row = (config.rawTable("act_battlepass_tbbattlepass") || []).find(function (r) { return Number(r.id) === bpId; });
+    const gifts = row && Array.isArray(row.gift) ? row.gift.map(Number) : [];
+    const bought = gifts.some(function (gid) { return activityCommodityIds(s, bpId, 32, ast).indexOf(gid) >= 0; });
+    if (bought) {
+      d.paid = 1;
+      store.save();
+    }
+    return [
+      { name: "SCActivityBattlePassBuyCounterResp", obj: { ActivityId: bpId } },
+      activityInfoPush(s, bpId)
+    ].filter(Boolean);
+  },
+
+  // ---- 基金/累充等活动的通用购买后刷新（CSBuyGiftRewardReq 已处理发货） ----
+
+  // ---- Corona 转盘 ----
+  CSActCoronaDrawReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.CfgId) || 0;
+    const wheelId = Number(body && body.WheelId) || 0;
+    const isFree = !!(body && body.IsFree);
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const conf = coronaWheelConf(wheelId);
+    let count = Math.max(1, Math.min(10, Number(body && body.Count) || 1));
+    const w = coronaWheelState(activityId, ast, wheelId);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const items = [];
+    const selected = [];
+    let ok = !!conf;
+    if (ok && isFree) {
+      const freeTimes = Number(conf.free_times) || 0;
+      const interval = Number(conf.free_interval_sec) || 0;
+      const last = Number(w.freeDrawTime) || 0;
+      if (freeTimes <= 0 || (last > 0 && interval > 0 && nowSec < last + interval)) ok = false;
+      else count = 1;
+    }
+    if (ok && !isFree) {
+      const costItem = Array.isArray(conf.cost_item) ? Number(conf.cost_item[0]) || 0 : 0;
+      const costNum = Array.isArray(conf.cost_item) ? Math.max(1, Number(conf.cost_item[1]) || 1) : 0;
+      ok = costItem > 0 && consumeItems(s, costItem, costNum * count);
+    }
+    if (ok) {
+      if (isFree) w.freeDrawTime = nowSec;
+      const pools = coronaPools(wheelId);
+      const resetLeft = function () {
+        w.leftItem = coronaDefaultLeft(wheelId);
+        w.rounds = (Number(w.rounds) || 0) + 1;
+        w.totalDrawCount = 0;
+      };
+      for (let i = 0; i < count; i++) {
+        const alive = pools.filter(function (p) { return (Number(w.leftItem[String(p.pool_id)]) || 0) > 0; });
+        if (!alive.length) { resetLeft(); }
+        const pool = pickWeighted(alive.length ? alive : pools, function (p) {
+          return Number(Array.isArray(p.reward_random) && p.reward_random[0]) || 100;
+        });
+        if (!pool) continue;
+        const pid = Number(pool.pool_id);
+        w.leftItem[String(pid)] = Math.max(0, (Number(w.leftItem[String(pid)]) || 0) - 1);
+        w.totalDrawCount = (Number(w.totalDrawCount) || 0) + 1;
+        selected.push(pid);
+        const rewards = config.pairsToItems(pool.reward_id);
+        rewards.forEach(function (it) {
+          addItem(s, it.ItemId, it.ItemNum);
+          w.historyReward[String(it.ItemId)] = (Number(w.historyReward[String(it.ItemId)]) || 0) + it.ItemNum;
+          items.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+        });
+        const remain = pools.reduce(function (a, p) { return a + Math.max(0, Number(w.leftItem[String(p.pool_id)]) || 0); }, 0);
+        if (remain <= 0) resetLeft();
+      }
+      const inc = (Number(conf.point_increase) || 0) * count;
+      d.score = (Number(d.score) || 0) + inc;
+      d.dailyScore = (Number(d.dailyScore) || 0) + inc;
+      d.historyCount = (Number(d.historyCount) || 0) + count;
+      store.save();
+    }
+    const out = [{
+      name: "SCActCoronaDrawResp",
+      obj: { CfgId: activityId, WheelInfo: coronaWheelObj(wheelId, w), Items: items, SelectedPoolId: selected }
+    }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActCoronaSetBigRewardReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.CfgId) || 0;
+    const wheelId = Number(body && body.WheelId) || 0;
+    const ast = activityState(s, activityId);
+    const w = coronaWheelState(activityId, ast, wheelId);
+    const map = (body && body.BigReward) || {};
+    Object.keys(map).forEach(function (k) { w.bigReward[String(Number(k))] = Number(map[k]) || 1; });
+    store.save();
+    return [
+      { name: "SCActCoronaSetBigRewardResp", obj: { CfgId: activityId, WheelInfo: coronaWheelObj(wheelId, w) } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActCoronaResetReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.CfgId) || 0;
+    const wheelId = Number(body && body.WheelId) || 0;
+    const ast = activityState(s, activityId);
+    const w = coronaWheelState(activityId, ast, wheelId);
+    w.leftItem = coronaDefaultLeft(wheelId);
+    w.historyReward = {};
+    w.totalDrawCount = 0;
+    store.save();
+    return [
+      { name: "SCActCoronaResetResp", obj: { CfgId: activityId, WheelInfo: coronaWheelObj(wheelId, w) } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActCoronaDailyRewardV2Req: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || Number(body && body.CfgId) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const rows = (config.rawTable("act_corona_tbcoronadailyreward") || []).filter(function (r) {
+      return Number(r.activity_id) === activityId;
+    });
+    const items = [];
+    const daily = Number(d.dailyScore) || 0;
+    const claimed = Array.isArray(d.dailyClaimed) ? d.dailyClaimed : [];
+    const row = rows[0];
+    if (row && Array.isArray(row.reward_id)) {
+      row.reward_id.forEach(function (p) {
+        const threshold = Number(p[0]) || 0;
+        if (daily >= threshold && claimed.indexOf(threshold) < 0) {
+          addRewardPairs(s, p[1], items);
+          claimed.push(threshold);
+        }
+      });
+    }
+    d.dailyClaimed = claimed;
+    if (claimed.length >= 1) d.dailyRewardTaken = 1;
+    if (items.length) store.save();
+    const out = [{ name: "SCActCoronaDailyRewardV2Resp", obj: { ActivityId: activityId, Items: items } }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActCoronaGetHistoryInfoReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.CfgId) || 0;
+    const ast = activityState(s, activityId);
+    const row = coronaRow(activityId);
+    const hist = [];
+    (row && Array.isArray(row.wheel_ids) ? row.wheel_ids : []).forEach(function (wid) {
+      const w = coronaWheelState(activityId, ast, wid);
+      const rewards = {};
+      Object.keys(w.historyReward || {}).forEach(function (k) { rewards[Number(k)] = Number(w.historyReward[k]) || 0; });
+      hist.push({ WheelId: Number(wid), TotalDrawCount: Number(w.totalDrawCount) || 0, HistoryReward: rewards });
+    });
+    return [{ name: "SCActCoronaGetHistoryInfoResp", obj: { CfgId: activityId, History: hist } }];
+  },
+
+  // ---- 金字塔抽奖 ----
+  CSActPyramidDraw: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const count = Math.max(1, Math.min(10, Number(body && body.Count) || 1));
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const row = pyramidRow(activityId);
+    const results = [];
+    const items = [];
+    if (row) {
+      const costItem = Array.isArray(row.cost_item) ? Number(row.cost_item[0]) : 0;
+      const costNum = Array.isArray(row.cost_item) ? Math.max(1, Number(row.cost_item[1]) || 1) : 0;
+      const canPay = costItem > 0 ? consumeItems(s, costItem, costNum * (d.freeDailyUsed ? count : Math.max(0, count - 1))) : true;
+      if (canPay) {
+        if (!d.freeDailyUsed) d.freeDailyUsed = true;
+        const round = Number(d.currentRound) || 1;
+        const levelRows = (config.rawTable("act_pyramid_tblevelreward") || []).filter(function (r) {
+          return Number(r.activity_id) === activityId && Number(r.round) === round;
+        });
+        for (let i = 0; i < count; i++) {
+          const lv = Number(d.currentLevel) || 1;
+          const lr = levelRows.find(function (r) { return Number(r.level) === lv; }) || levelRows[0];
+          let rewards = [];
+          if (lr) {
+            rewards = addRewardPairs(s, lr.reward_id || [], items);
+          }
+          const lvChange = lr && Array.isArray(lr.level_random)
+            ? (pickWeighted(lr.level_random.map(function (w, idx) { return { w: w, idx: idx }; }), function (x) { return x.w; }) || {}).idx - 1
+            : 0;
+          d.currentLevel = Math.max(1, Math.min(levelRows.length || 1, lv + (Number(lvChange) || 0)));
+          d.totalDrawCount = (Number(d.totalDrawCount) || 0) + 1;
+          d.currentRoundDrawCount = (Number(d.currentRoundDrawCount) || 0) + 1;
+          d.dailyDrawCount = (Number(d.dailyDrawCount) || 0) + 1;
+          if (!d.roundDrawCounts) d.roundDrawCounts = {};
+          d.roundDrawCounts[String(round)] = (Number(d.roundDrawCounts[String(round)]) || 0) + 1;
+          results.push({
+            Rewards: rewards,
+            LevelChange: lvChange,
+            Level: Number(d.currentLevel) || 1,
+            RewardIdx: lr ? Number(lr.box_id) || 0 : 0
+          });
+        }
+        if (!Array.isArray(d.history)) d.history = [];
+        d.history.push({ round: round, rewards: items.slice() });
+        if (d.history.length > 20) d.history = d.history.slice(-20);
+        store.save();
+      }
+    }
+    const out = [{ name: "SCActPyramidDraw", obj: { Results: results } }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActPyramidSelectBigReward: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    d.selectBigRewardId = Number(body && body.BigRewardId) || 0;
+    if (body && Number(body.DefaultBigRewardId) > 0) d.defaultSelectBigRewardId = Number(body.DefaultBigRewardId);
+    store.save();
+    return [
+      { name: "SCActPyramidSelectBigReward", obj: {} },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActPyramidMarkRead: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, activityId);
+    astData(ast).historyRead = true;
+    store.save();
+    return [{ name: "SCActPyramidMarkRead", obj: {} }, activityInfoPush(s, activityId)].filter(Boolean);
+  },
+
+  // ---- 钓鱼 ----
+  CSFishingDrawReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const mapId = Number(body && body.MapId) || 0;
+    const count = Math.max(1, Math.min(10, Number(body && body.Count) || 1));
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const setRow = fishingSetRow(activityId);
+    const useMap = mapId || Number(d.mapId) || 1;
+    const fish = [];
+    const items = [];
+    if (setRow) {
+      const useItem = Number(setRow.use) || 0;
+      const maps = Array.isArray(setRow.map) ? setRow.map(Number) : [];
+      const okMap = !maps.length || maps.indexOf(useMap) >= 0;
+      const paid = useItem > 0 ? consumeItems(s, useItem, count) : true;
+      if (okMap && paid) {
+        const bookRows = (config.rawTable("act_fishing_tbactfishingbook") || []).filter(function (r) {
+          return Number(r.mapid) === useMap;
+        });
+        const mapRow = (config.rawTable("act_fishing_tbactfishingmap") || []).find(function (r) { return Number(r.mapid) === useMap; }) || {};
+        if (!d.book || typeof d.book !== "object") d.book = {};
+        if (!Array.isArray(d.draws)) d.draws = [];
+        const drawFish = [];
+        for (let i = 0; i < count; i++) {
+          const cfg = pickWeighted(bookRows, function (r) {
+            return Array.isArray(r.weight) ? Math.max(1, Number(r.weight[0]) + ((Number(r.weight[1]) - Number(r.weight[0])) / 2)) : 1;
+          });
+          if (!cfg) continue;
+          const fishId = Number(cfg.id);
+          const wArr = Array.isArray(cfg.weight) ? cfg.weight.map(Number) : [1, 1];
+          const weight = Math.max(1, Math.round(wArr[0] + Math.random() * Math.max(0, (wArr[1] || wArr[0]) - wArr[0])));
+          const rewards = addRewardPairs(s, mapRow.reward || [], items);
+          const prev = d.book[String(fishId)] || { maxWeight: 0, rewarded: false };
+          const isNewRecord = weight > (Number(prev.maxWeight) || 0);
+          const isNewFish = !(Number(prev.maxWeight) > 0);
+          d.book[String(fishId)] = { maxWeight: Math.max(Number(prev.maxWeight) || 0, weight), rewarded: !!prev.rewarded };
+          const fr = { FishId: fishId, Weight: weight, Rewards: rewards, IsNewRecord: isNewRecord, IsNewFish: isNewFish };
+          fish.push(fr);
+          drawFish.push({ fishId: fishId, weight: weight, rewards: rewards });
+        }
+        d.draws.push({ time: Date.now(), fish: drawFish });
+        if (d.draws.length > 30) d.draws = d.draws.slice(-30);
+        d.totalDrawCnt = (Number(d.totalDrawCnt) || 0) + fish.length;
+        d.mapId = useMap;
+        store.save();
+      }
+    }
+    const out = [{
+      name: "SCFishingDrawResp",
+      obj: { ActivityId: activityId, MapId: useMap, Count: count, Fish: fish }
+    }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSFishingMapChangeReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const mapId = Number(body && body.MapId) || 1;
+    const ast = activityState(s, activityId);
+    astData(ast).mapId = mapId;
+    store.save();
+    return [
+      { name: "SCFishingMapChangeResp", obj: { ActivityId: activityId, MapId: mapId } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSFishingBookRewardReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const mapId = Number(body && body.MapId) || 1;
+    const fishId = Number(body && body.FishId) || 0;
+    const type = Number(body && body.Type) || 1;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const items = [];
+    const entry = d.book && d.book[String(fishId)];
+    if (entry && Number(entry.maxWeight) > 0 && !entry.rewarded) {
+      const mapRow = (config.rawTable("act_fishing_tbactfishingmap") || []).find(function (r) { return Number(r.mapid) === mapId; }) || {};
+      const pairs = type === 2 ? (mapRow.reward2 || mapRow.reward1 || []) : (mapRow.reward1 || mapRow.reward || []);
+      addRewardPairs(s, pairs, items);
+      entry.rewarded = true;
+      store.save();
+    }
+    const out = [{ name: "SCFishingBookRewardResp", obj: {} }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  // ---- 灵蛋（Eggs） ----
+  CSActEggsChooseEggReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const eggId = Number(body && body.EggId) || 0;
+    const ast = activityState(s, activityId);
+    const row = eggsRow(activityId);
+    const allowed = row && Array.isArray(row.choose_egg) ? row.choose_egg.map(Number) : [];
+    if (eggId > 0 && (!allowed.length || allowed.indexOf(eggId) >= 0)) {
+      astData(ast).chosenBeastId = eggId;
+      store.save();
+    }
+    return [
+      { name: "SCActEggsChooseEggResp", obj: { ActivityId: activityId, EggId: eggId } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActEggsHatchOneReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const row = eggsRow(activityId);
+    const items = [];
+    let record = null;
+    let ok = false;
+    if (row && Number(d.chosenBeastId) > 0) {
+      const costItem = Array.isArray(row.cost_item) ? Number(row.cost_item[0]) : 0;
+      const costNum = Array.isArray(row.cost_item) ? Math.max(1, Number(row.cost_item[1]) || 1) : 1;
+      const freeDay = todayKey(Date.now());
+      let paid = true;
+      if (d.freeDay !== freeDay) { d.freeDay = freeDay; d.freeUsed = 0; }
+      if ((Number(d.freeUsed) || 0) < 1) {
+        d.freeUsed = (Number(d.freeUsed) || 0) + 1;
+      } else {
+        paid = costItem > 0 ? consumeItems(s, costItem, costNum) : true;
+      }
+      if (paid) {
+        ok = true;
+        const rewardRows = (config.rawTable("act_eggs_tbeggsreward") || []).filter(function (r) {
+          return Number(r.activity_id) === activityId;
+        });
+        const hit = pickWeighted(rewardRows, function (r) { return 1; });
+        if (hit) addRewardPairs(s, hit.reward_id || [], items);
+        d.totalHatchCount = (Number(d.totalHatchCount) || 0) + 1;
+        d.points = (Number(d.points) || 0) + 10;
+        d.dailyPoints = (Number(d.dailyPoints) || 0) + 10;
+        d.basketCount = (Number(d.basketCount) || 0) + 1;
+        if (!Array.isArray(d.grid)) d.grid = [];
+        d.grid.push(Number(d.chosenBeastId));
+        record = {
+          FilledEggs: [Number(d.chosenBeastId)],
+          FilledPositions: [Math.max(0, d.grid.length - 1)],
+          DestinyHitCount: 0,
+          DestinyRewards: [],
+          Steps: [],
+          TotalRewards: items,
+          TimestampMs: Date.now()
+        };
+        store.save();
+      }
+    }
+    const out = [{
+      name: "SCActEggsHatchOneResp",
+      obj: { ActivityId: activityId, Record: record || {}, FinalGrid: Array.isArray(d.grid) ? d.grid : [] }
+    }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActEggsCollectBasketReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    d.basketCount = 0;
+    store.save();
+    return [
+      { name: "SCActEggsCollectBasketResp", obj: { ActivityId: activityId, Rewards: [] } },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActEggsOpenBoxReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const boxId = Number(body && body.BoxId) || 0;
+    const reqCount = Math.max(1, Number(body && body.Count) || 0);
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const items = [];
+    if (!d.boxInventory) d.boxInventory = {};
+    const have = Number(d.boxInventory[String(boxId)]) || 0;
+    const openCnt = Math.min(reqCount, have);
+    if (boxId > 0 && openCnt > 0) {
+      d.boxInventory[String(boxId)] = have - openCnt;
+      const rewardRows = (config.rawTable("act_eggs_tbeggsreward") || []).filter(function (r) {
+        return Number(r.activity_id) === activityId;
+      });
+      const hit = rewardRows.find(function (r) { return Number(r.box_id) === boxId; }) || rewardRows[0];
+      for (let i = 0; i < openCnt; i++) {
+        if (hit) addRewardPairs(s, hit.reward_id || [], items);
+      }
+      if (!d.boxOpenedCounts) d.boxOpenedCounts = {};
+      d.boxOpenedCounts[String(boxId)] = (Number(d.boxOpenedCounts[String(boxId)]) || 0) + openCnt;
+      store.save();
+    }
+    const out = [{
+      name: "SCActEggsOpenBoxResp",
+      obj: { ActivityId: activityId, TotalRewards: items }
+    }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActEggsDailyRewardReq: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const day = Number(body && body.Day) || 0;
+    const pointTier = Number(body && body.PointTier) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const items = [];
+    const rows = (config.rawTable("act_eggs_tbeggsdailyreward") || []).filter(function (r) {
+      return Number(r.activity_id) === activityId;
+    });
+    const row = day > 0 ? rows.find(function (r) { return Number(r.day) === day; }) : rows[0];
+    const pts = Number(d.dailyPoints) || 0;
+    if (!Array.isArray(d.dailyClaimed)) d.dailyClaimed = [];
+    if (row && Array.isArray(row.reward_id)) {
+      row.reward_id.forEach(function (p) {
+        const threshold = Number(p[0]) || 0;
+        const key = "d" + (day || row.day || 1) + ":" + threshold;
+        if ((pointTier === 0 || pointTier === threshold) && pts >= threshold && d.dailyClaimed.indexOf(key) < 0) {
+          addRewardPairs(s, p[1], items);
+          d.dailyClaimed.push(key);
+        }
+      });
+      if (items.length) d.dailyRewardClaimed = 1;
+    }
+    if (items.length) store.save();
+    const out = [{ name: "SCActEggsDailyRewardResp", obj: { ActivityId: activityId, Rewards: items } }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  // ---- 探宝（TanBao） ----
+  CSActTanBaoOpenBox1: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const boxIdx = Number(body && body.BoxIdx) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const row = tanbaoRow(activityId);
+    const items = [];
+    let bean = null;
+    if (row) {
+      const openCnt = Number(d.totalOpenCnt) || 0;
+      const needItem = Number(row.need_item) || 0;
+      const needNums = Array.isArray(row.need_item_num) ? row.need_item_num.map(Number) : [1];
+      const costNum = needNums[Math.min(openCnt, needNums.length - 1)] || 1;
+      if (needItem > 0 && consumeItems(s, needItem, costNum)) {
+        d.costItemCnt = (Number(d.costItemCnt) || 0) + costNum;
+        const wish = config.pairsToItems(row.wish_reward || []);
+        if (boxIdx === 0 && wish.length) {
+          const pick = wish[Number(d.selectWishRewardIdx) || 0] || wish[0];
+          addItem(s, pick.ItemId, pick.ItemNum);
+          items.push({ ItemId: pick.ItemId, ItemNum: pick.ItemNum });
+          bean = { Rate: 100, Rewards: items.slice(), TanBaoType: 2, BoxIdx: 0 };
+        } else {
+          const groupRows = (config.rawTable("acttanbao_tbtanbaogroup") || []).filter(function (g) {
+            return Number(g.groupid) === Number(row.normal_reward_group);
+          });
+          const pickRow = pickWeighted(groupRows, function (g) { return Number(g.possibility_rights) || 1; });
+          const grant = pickRow ? config.pairsToItems(pickRow.item) : [];
+          grant.forEach(function (it) {
+            addItem(s, it.ItemId, it.ItemNum);
+            items.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+          });
+          bean = { Rate: 0, Rewards: items.slice(), TanBaoType: 1, BoxIdx: boxIdx };
+        }
+        d.totalOpenCnt = openCnt + 1;
+        if (!Array.isArray(d.openedBoxRewards)) d.openedBoxRewards = [];
+        if (bean) d.openedBoxRewards.push(bean);
+        if (d.openedBoxRewards.length > 100) d.openedBoxRewards = d.openedBoxRewards.slice(-100);
+        store.save();
+      }
+    }
+    const out = [{ name: "SCActTanBaoOpenBox1", obj: {} }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActTanBaoSelectBigReward: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const idx = Math.max(0, Number(body && body.BigRewardIdx) || 0);
+    const ast = activityState(s, activityId);
+    astData(ast).selectWishRewardIdx = idx;
+    store.save();
+    return [
+      { name: "SCActTanBaoSelectBigReward", obj: {} },
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActTanBaoReset1: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const row = tanbaoRow(activityId);
+    const res = row && Array.isArray(row.reset) ? row.reset : [];
+    const resetItem = Number(res[0]) || 0;
+    const resetCost = Number(res[1]) || 0;
+    if (resetItem > 0 && resetCost > 0 && consumeItems(s, resetItem, resetCost)) {
+      d.totalOpenCnt = 0;
+      d.costItemCnt = 0;
+      d.openedBoxRewards = [];
+      store.save();
+    }
+    return [
+      { name: "SCActTanBaoReset1", obj: {} },
+      itemListPush(s),
+      activityInfoPush(s, activityId)
+    ].filter(Boolean);
+  },
+
+  CSActTanBaoTakeTaskReward: function (ctx, body) {
+    const s = store.get();
+    const activityId = Number(body && body.ActivityId) || 0;
+    const ids = Array.isArray(body && body.CfgIds) ? body.CfgIds.map(Number) : [];
+    const ast = activityState(s, activityId);
+    const d = astData(ast);
+    const rows = (config.rawTable("acttanbao_tbtanbaotask") || []).filter(function (r) {
+      return Number(r.act_id) === activityId && ids.indexOf(Number(r.id)) >= 0;
+    });
+    const items = [];
+    rows.forEach(function (r) {
+      if (ast.rewarded.indexOf(Number(r.id)) >= 0) return;
+      if (addRewardPairs(s, r.reward || [], items).length) ast.rewarded.push(Number(r.id));
+    });
+    if (items.length) store.save();
+    const out = [{ name: "SCActTanBaoTakeTaskReward", obj: {} }];
+    if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, activityId);
+    if (infoPush) out.push(infoPush);
+    return out;
+  },
+
+  CSActivityQueryLotteryInfoReq: function (ctx, body) {
+    const activityId = Number(body && body.ActivityId) || 0;
+    return [{
+      name: "SCActivityQueryLotteryInfoResp",
+      obj: {
+        ActivityId: activityId,
+        DailyInfos: [{ TodayZeroTime: Math.floor(new Date().setHours(0, 0, 0, 0) / 1000), LotteryNumber: [], Winners: [] }]
+      }
+    }];
+  },
+
   CSQuerySelfActivityRankInfoReq: function (ctx, body) {
     const s = store.get();
     const rankId = Number(body && (body.RankId || body.rankId)) || 0;
@@ -5859,23 +7100,36 @@ const explicit = {
     const rows = config.battlePassRows(bpId);
     const bp = battlePassState(s);
     const exp = Number(bp.exp) || 0;
+    const ast = activityState(s, bpId);
+    const paid = Number(astData(ast).paid) === 1 ||
+      activityCommodityIds(s, bpId, 32, ast).length > 0;
     const items = [];
     let rewardId = 0;
-    // 领取当前经验已达到、且尚未领取的下一个免费档。
     const next = rows.find(function (r) {
-      return Number(r.exp) <= exp && bp.claimed.indexOf(Number(r.id)) < 0;
+      if (Number(r.exp) > exp || bp.claimed.indexOf(Number(r.id)) >= 0) return false;
+      const fr = config.pairsToItems(r.free_reward || []);
+      const pr = config.pairsToItems(r.pay_reward1 || []);
+      return fr.length > 0 || (paid && pr.length > 0);
     });
     if (next) {
-      config.pairsToItems(next.free_reward).forEach(function (it) {
+      config.pairsToItems(next.free_reward || []).forEach(function (it) {
         addItem(s, it.ItemId, it.ItemNum);
         items.push(it);
       });
+      if (paid) {
+        config.pairsToItems(next.pay_reward1 || []).forEach(function (it) {
+          addItem(s, it.ItemId, it.ItemNum);
+          items.push(it);
+        });
+      }
       bp.claimed.push(Number(next.id));
       rewardId = Number(next.id);
       store.save();
     }
     const out = [{ name: "SCGetBpActivityRewardResp", obj: { BattlePassId: bpId, taskId: 0, RewardId: rewardId, Items: items } }];
     if (items.length) out.push(itemListPush(s));
+    const infoPush = activityInfoPush(s, bpId);
+    if (infoPush) out.push(infoPush);
     return out;
   },
 
@@ -6019,7 +7273,16 @@ const explicit = {
       { name: "SCRechargeCounter", obj: rechargeCounterObj(s) },
       { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } }
     ];
-    if (res.items && res.items.length) out.push(itemListPush(s));
+    if ((res.items && res.items.length) || (res.scoreItems && res.scoreItems.length)) out.push(itemListPush(s));
+    // Push refreshed activity info for activities this gift belongs to.
+    const actRows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
+    const fresh = [];
+    const nowSec = Math.floor(Date.now() / 1000);
+    actRows.forEach(function (a) {
+      const ids = activityGiftIds(Number(a.activy_id), Number(a.act_type));
+      if (ids.indexOf(Number(gift.id)) >= 0) fresh.push(activityInfoObj(s, a, nowSec));
+    });
+    if (fresh.length) out.push({ name: "SCNotifyActivityInfo", obj: { Infos: fresh } });
     return out;
   },
 
