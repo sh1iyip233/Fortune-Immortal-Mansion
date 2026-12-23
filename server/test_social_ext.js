@@ -487,6 +487,59 @@ store.runWithSave(saveKey, function () {
     log("排行榜/高光：主列表/详情/玩家信息/点赞奖励/斗法排行/个人高光/已读/全服高光领奖/年度详情");
   })();
 
+  // ================= 分享 / 阅读分享 / 礼包码 =================
+  (function shareGiftCodeSection() {
+    // 乙点击甲的分享
+    let br2 = asB(function () {
+      return call("CSShareActionReq", { ShareRoleId: userId, ClickRoleId: userIdB, ShareType: 1, Code: "invite123" });
+    });
+    assert(find(br2, "SCShareActionResp"), "share action response");
+    assert(Number(sb.share.clickCount) === 1 && Number(sb.share.invitedBy) === userId, "share click recorded on clicker");
+    assert(Number(s.share.invitedCount) === 1 && s.share.invitees[String(userIdB)], "share invite recorded on sharer");
+    assert(world.data().shareActions.some(function (a) {
+      return Number(a.shareRoleId) === userId && Number(a.clickRoleId) === userIdB && a.code === "invite123";
+    }), "share action stored in world state");
+
+    // 甲 V2 分享自己
+    let r = call("CSShareActionReqV2", { ShareRoleId: userId, ClickRoleId: userId, ShareType: 2, Code: "selfshare", Params: { from: "test" } });
+    assert(find(r, "SCShareActionRespV2"), "share action v2 response");
+    assert(Number(s.share.shareCount) >= 1 && s.share.lastParams && s.share.lastParams.from === "test", "share v2 params recorded");
+
+    // 阅读分享的荒原战争记录
+    sb.pve = sb.pve || {};
+    sb.pve.barrenZoneWar = {
+      selectRegionId: 2,
+      personalEvents: [{ RoundId: 1, EventType: 1, Result: 1, EventTimeMs: Date.now(), Score: 50 }]
+    };
+    const sbClickBefore = Number(sb.share.clickCount);
+    r = call("CSReadShareContentReq", { ShareId: userIdB });
+    let shared = first(r);
+    assert(Number(shared.ShareId) === userIdB, "read share content share id");
+    let bz = shared.BarrenZoneWarPersonalEventRecords || {};
+    assert(Number(bz.RegionId) === 2 && Number(bz.Score) > 0 && (bz.EventInfos || []).length === 1, "read share content barren war record");
+    assert(Number(bz.EventInfos[0].Score) === 50 && Number(bz.EventInfos[0].RoundId) === 1, "read share content event info");
+    assert(Number(sb.share.clickCount) === sbClickBefore + 1, "read share content counts sharer click");
+    // 无效分享 id 返回空结构不崩溃
+    r = call("CSReadShareContentReq", { ShareId: 0 });
+    assert(Number(first(r).ShareId) === 0 && !!first(r).BarrenZoneWarPersonalEventRecords, "read share content fallback");
+
+    // 礼包码
+    const before2 = Number(s.items["2"]) || 0;
+    const before3 = Number(s.items["3"]) || 0;
+    const before13 = Number(s.items["13"]) || 0;
+    r = call("CSGetGiftCodeRewardsReq", { CodeList: ["ZAOHUA666", "bad_code", "fortune888", "ZAOHUA666"] });
+    let codeResp = first(r);
+    assert((codeResp.Items || []).length === 4, "gift code valid rewards returned");
+    assert((codeResp.FailCodeList || []).length === 2, "gift code invalid/duplicate listed as fail");
+    assert(Number(s.items["2"]) === before2 + 300, "gift code rewards item 2");
+    assert(Number(s.items["3"]) === before3 + 1000, "gift code rewards item 3");
+    assert(Number(s.items["13"]) === before13 + 10, "gift code rewards item 13");
+    // 已兑换过的类型/码再次兑换失败
+    r = call("CSGetGiftCodeRewardsReq", { CodeList: ["ZAOHUA666", "FORTUNE888"] });
+    assert((first(r).Items || []).length === 0 && (first(r).FailCodeList || []).length === 2, "gift code type already redeemed rejected");
+    log("分享/阅读分享/礼包码：分享点击统计/参数/荒原记录读取/礼包码类型限制与发奖");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -503,7 +556,8 @@ store.runWithSave(saveKey, function () {
   // ================= 覆盖审计 =================
   const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket",
     "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing",
-    "Leaderboard", "FightRankList", "HighLight"];
+    "Leaderboard", "FightRankList", "HighLight",
+    "ShareActionReq", "ReadShareContent", "GiftCode"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。

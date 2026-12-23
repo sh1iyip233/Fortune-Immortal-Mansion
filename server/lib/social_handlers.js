@@ -10,6 +10,7 @@ const createExchange = require("./social_exchange");
 const createRedPacket = require("./social_redpacket");
 const createShiTu = require("./social_shitu");
 const createRankHighlight = require("./social_rank");
+const createShare = require("./social_share");
 
 function createSocialHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -20,7 +21,8 @@ function createSocialHandlers(api) {
     createExchange(api, C),
     createRedPacket(api, C),
     createShiTu(api, C),
-    createRankHighlight(api, C)
+    createRankHighlight(api, C),
+    createShare(api, C)
   ];
   const handlers = {};
   const responseNames = {};

@@ -68,7 +68,8 @@ function defaults() {
     redPackets: {
       nextId: 100001,
       packets: {}         // redPacketId -> red packet record
-    }
+    },
+    shareActions: []      // recent share / invite click records
   };
 }
 
@@ -125,6 +126,7 @@ function load() {
   if (!cached.redPackets || typeof cached.redPackets !== "object") cached.redPackets = def.redPackets;
   if (!cached.redPackets.packets || typeof cached.redPackets.packets !== "object") cached.redPackets.packets = {};
   if (!(Number(cached.redPackets.nextId) >= 100001)) cached.redPackets.nextId = 100001;
+  if (!Array.isArray(cached.shareActions)) cached.shareActions = [];
   if (!Number.isFinite(Number(cached.nextId))) cached.nextId = 900001;
   return cached;
 }
