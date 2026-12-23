@@ -62,6 +62,11 @@ store.runWithSave(saveKey, function () {
   assert(Number(info.MTreeActInfo.MTreeList[0].Progress) === 1, "money tree progress not persisted");
   assert(Number(info.MTreeActInfo.DailyScore) === 20, "money tree daily score not accumulated");
   assert(info.MTreeActInfo.RewardHistoryUnRead && Object.keys(info.MTreeActInfo.RewardHistoryUnRead).length > 0, "money tree unread reward history missing");
+  // 客户端实际发送的通用历史已读请求 CSActCheckRewardHistoryReq 也接入元宝树。
+  r = call("CSActCheckRewardHistoryReq", { ActivityId: 360 });
+  assert(r[0].name === "SCActCheckRewardHistoryResp", "generic check history response name mismatch");
+  info = pushInfo(r, 360);
+  assert(info && Object.keys(info.MTreeActInfo.RewardHistoryUnRead).length === 0, "generic history request did not clear unread");
   r = call("CSQeuryJuBaoPenReq", { ActivityId: 360 });
   assert(Number(first(r).Points) === 20, "JuBaoPen points mismatch: " + first(r).Points);
   for (let i = 0; i < 4; i++) call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 });
@@ -224,8 +229,6 @@ store.runWithSave(saveKey, function () {
   assert(comb2.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 2, "bomb combine 1001008 failed");
   assert(comb2.every(function (it) { return Number(it.ItemId) === 1001009 || Number(it.ItemId) === 1001010; }), "bomb combine 1001008 wrong output");
   // 无效合成输入不消耗道具。
-  s.items["1001007"] = 5;
-  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001007, ItemCount: 1 }); // 1001007 本身可合成，换不存在的输入测试
   s.items["123456"] = 3;
   r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 123456, ItemCount: 2 });
   assert((first(r).Items || []).length === 0 && Number(s.items["123456"]) === 3, "bomb combine unknown item consumed inventory");
@@ -397,7 +400,6 @@ store.runWithSave(saveKey, function () {
   r = call("CSSpiritPoolAnonymousReq", { RoleId: userId, Anonymous: false });
   assert(first(r).Anonymous === false, "spirit pool old anonymous not cleared");
   // 单个领取（uid6 为 pay 类型），领取后进入付费记录。
-  const beforeTake6 = Number(s.items[(function () { return "x"; })()]) || 0; // noop placeholder keep structure clear
   r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: uid6 });
   resp = first(r);
   assert(Number(resp.BlessingUniqueId) === uid6 && Object.keys(resp.Rewards || {}).length > 0, "blessing take new gave no rewards");
@@ -441,6 +443,37 @@ store.runWithSave(saveKey, function () {
   r = call("CSGetBlessRecordsReq", { RoleId: userId, BlessType: 1, Cnt: 10 });
   assert((first(r).BlessingStructList || []).length > 0, "bless records query empty");
   log("灵池/赐福/莲花：经验与匿名、赐福列表发送/单取/批取、付费记录、转莲花与莲花提取、祝福记录");
+
+  // 目标协议覆盖率审计：所有本次补齐的协议 + 已实现的世界树/天南/精卫入口
+  // 必须显式派发，且本次测试实际调用了所有新增协议。
+  const REQUIRED = [
+    "CSActMoneyTreeCommitReq", "CSActMoneyTreeCheckRewardHistoryReq", "CSActCheckRewardHistoryReq",
+    "CSActTakeMoneyTreeDailyRewardReq", "CSQeuryJuBaoPenReq",
+    "CSActivityCiFuLotteryReq", "CSActivityCifuBuyCifuReq", "CSActivityCifuBuyFuDaiReq",
+    "CSActivityCiFuCancelCiFuReq", "CSActivityCiFuCancelFuDaiReq",
+    "CSActivityOpenBoxOpenReq", "CSActivityOpenBoxRefreshReq",
+    "CSActBombBlockV2Req", "CSActBombCombineChestReq",
+    "CSActivityMonopolyRollDiceReq", "CSActGetBingoTaskReawrdReq",
+    "CSActivityBlockSetBigRewardReq", "CSActivityBlockStartReq", "CSActivityBlockBlockReq",
+    "CSActivityBlockNextLevelReq", "CSActivityBlockGetStoreReward1Req",
+    "CSActivityYunYouFinishReq",
+    "CSSpiritPoolInfoReq", "CSSpiritPoolInfoNewReq", "CSSpiritPoolGetExpReq", "CSSpiritPoolGetExpNewReq",
+    "CSSpiritPoolAnonymousReq", "CSSpiritPoolAnonymousNewReq",
+    "CSSpiritPoolGetBlessingReq", "CSSpiritPoolGetBlessingNewReq", "CSSpiritPoolGetPayRecordReq",
+    "CSSendBlessReq", "CSBlessingTakeNewReq", "CSBlessingTakeBatchNewReq",
+    "CSBlessingToLotusReq", "CSBlessingToLotusBatchReq", "CSGetLotusReq", "CSGetBlessRecordsReq"
+  ];
+  const ALREADY_IMPLEMENTED = [
+    "CSQueryCurrentWorldTreeInfoReq", "CSWorldTreeDonateReq", "CSQueryWorldTreeDonateRankReq",
+    "CSTiannanInfoReq", "CSTiannanStartReq", "CSTiannanOpenCellReq", "CSTiannanFinishReq",
+    "CSTiannanCatchUpReq", "CSTiannanClaimTasksReq", "CSTiannanHistoryReq",
+    "CSQueryJingweiActInfoReq", "CSGenJingweiNodeReq", "CSGetJingweiProcessRewardReq"
+  ];
+  const missingExplicit = REQUIRED.concat(ALREADY_IMPLEMENTED).filter(function (n) { return !handlers.isExplicit(n); });
+  assert(missingExplicit.length === 0, "protocols missing explicit handlers: " + missingExplicit.join(", "));
+  const missingCalled = REQUIRED.filter(function (n) { return !called.has(n); });
+  assert(missingCalled.length === 0, "required protocols not exercised by test: " + missingCalled.join(", "));
+  log("目标协议 " + REQUIRED.length + " 条均显式派发且已覆盖（另有 " + ALREADY_IMPLEMENTED.length + " 条世界树/天南/精卫入口）");
 
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}

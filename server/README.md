@@ -90,7 +90,16 @@
     - **钓鱼**（`act_fishing_*`）：地图切换、鱼种权重抽取与图鉴最大重量、图鉴奖励；
     - **累计充值**（`act_totalcharge_*`）：充值按 `score_item` 发放积分、按档位一次性领奖（含 `Tbc2Content` 连续充值档）；
     - **冲榜**：`CSQueryActivityRankList` / `CSQuerySelfActivityRankInfoReq` 合并本服真实账号与本地榜单对手；`CSQueryActivityGrandPrizeInfoReq` 返回真实结构；
-    - **战令**：`CSActivityBattlePassBuyCounterReq` 识别已购战令、`CSGetBpActivityRewardReq` 按经验领取免费/付费奖励轨道。
+    - **战令**：`CSActivityBattlePassBuyCounterReq` 识别已购战令、`CSGetBpActivityRewardReq` 按经验领取免费/付费奖励轨道；
+    - **元宝树**（`act_fortune_tree_*`，`activity_*.js` 聚合器）：`CSActMoneyTreeCommitReq` 扣 `cost_item × use_times` 按 `tbtreereward` 权重开树、累计 `DailyScore/DrawItemUsedCnt` 与聚宝盆积分（`CSQeuryJuBaoPenReq` 查询，达到 `hard_pity` 触发 `IsJuBaoPenHit/JuBaoPenReward` 并清空）、每满 `use_times` 次在普通/珍稀树形间切换；`CSActMoneyTreeCheckRewardHistoryReq`/`CSActCheckRewardHistoryReq` 将未读奖励历史置为已读；`CSActTakeMoneyTreeDailyRewardReq` 按 `act_fortune_tree_tbdailyreward` 档位一次性发奖；
+    - **赐福/福袋**（`act_ancestor_*`）：`CSActivityCiFuLotteryReq` 校验每日次数/免费次数并扣 `draw_item`，按 `TbAncestorBox.weight` 抽取赐福填入 4 个 `CiFuConfigIds` 槽并概率掉落福袋；`CSActivityCifuBuyCifuReq`/`CSActivityCiFuCancelCiFuReq` 花费赐福币购买或取消槽内赐福；`CSActivityCifuBuyFuDaiReq`/`CSActivityCiFuCancelFuDaiReq` 购买/取消福袋；`CiFuScore` 进度档位走 `CSGetActivityRewardReq`；
+    - **活动开箱/造化莲台**（`openbox_tbopenbox`，act_type 61）：`CSActivityOpenBoxRefreshReq` 按参数权重刷新 9 格并校验免费条件（跨天/已开满）或扣刷新道具，`CSActivityOpenBoxOpenReq` 扣开启道具按 `reward_id/random` 开格发奖、累计 `OpenBoxCount/Count/ConfigCount` 与进度档位奖励；
+    - **炸弹寻宝**（`act_bomb_*`，act_type 100）：`CSActBombBlockV2Req` 6x6 棋盘点击扣 `cost_item`、按 `tbactbombboxshow` 权重揭晓、命中 `bomb_item` 连锁揭格、36 格结算递增 `FinishedCount` 并自动开新盘，Quick 自动寻格；`CSActBombCombineChestReq` 按 `treasure_combine` 权重合成宝箱；进度档位按 `score_award_group` 领奖；
+    - **大富翁**（`monopoly_tbactmonopoly`，act_type 63）：`CSActivityMonopolyRollDiceReq` 支持随机骰与指定点数（分别扣 `cost1`/`cost2`），26 格环形前进、越过起点发 `end_reward`，落在地产/抽奖/随机事件/特殊格分别结算奖励与格子经验 `BlockExp`，累计 `TotalMoved` 领进度档位奖；
+    - **宾果**（`bingo_task_*`，act_type 81）：`CSActGetBingoTaskReawrdReq` 校验 `bingo_task` 完成状态并写入任务 Received、发 task 奖励且拒绝重复/未完成；`CSGetActivityRewardReq` 领取连线/灯笼 `reward_id` 时校验所有 `bingo_count` 格子任务均已 Received；
+    - **方块探宝**（`act_block_*`，act_type 51）：`CSActivityBlockSetBigRewardReq` 自选大奖、`CSActivityBlockStartReq` 开层、`CSActivityBlockBlockReq` 扣 `cost` 点格（pos=1 大奖、pos≥2 当前层普通奖励）并累计到 `StoreItems`、`CSActivityBlockGetStoreReward1Req` 统一领取、`CSActivityBlockNextLevelReq` 揭示大奖后进入下一层，`CurrentLevel` 用于 `goal` 进度奖励；
+    - **云游**：`CSActivityYunYouFinishReq` 显式映射到 `SCActivityYunYouInfoNotify`，落档完成次数与 payload 并安全返回空脚本通知；
+    - **仙门灵池/祝福/莲花**（`guild_lingchi_*`、`alliancegift_*`、`reward_tbnewreward`）：新老协议 `CSSpiritPoolInfo*`/`GetExp*`/`Anonymous*`/`GetBlessing*` 返回真实 `g.spiritPoolExp`、赐福列表与莲花 `Lotus`；`CSSendBlessReq` 按池等级掉落奖励生成赐福并增加灵池经验；`CSBlessingTakeNewReq`/`CSBlessingTakeBatchNewReq` 按单/批量领取并移入记录；`CSSpiritPoolGetPayRecordReq` 按付费类型查询记录；`CSBlessingToLotusReq`/`CSBlessingToLotusBatchReq` 将赐福转为莲花计数（`guild_lingchi_chest` 映射），`CSGetLotusReq` 按莲花计数提取道具并校验余额。
   - **活动大厅**：登录推送 `SCNotifyAllActivityInfo`（取自官方 `activity_control_tbactivityopen`，带开放时间），“超值活动”等页签不再空白。
   - **核心养成 / 主线后段**（`server/lib/growth_*.js`，已接入显式派发与登录推送）：
     - 主角成长：`CSRoleRealmUpReq`、`CSRoleLevelUp`、`CSMainRoleEatPillReq`、`CSAppRealmCdSpeedUpReq`、`CSRoleCombat`，按 `newrolev2_tbrolerealm` / `major_tbmajorlevel` / 丹药道具 `func_type` 推进并解锁神通；
@@ -203,6 +212,7 @@ CSYourReq: function (ctx, body) {
 - `node test_cross.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖斗法台巅峰赛与竞猜（报名/赛程/对阵/战报/排行/奖励/战吼/押注/取消/竞猜榜）、赛季转服（主信息/条件/邀请/申请/审批/确认扣道具/自动审批）、S0 飞升、S2 资源田/势力值/新手探索、终赛季预演排行/抢船/得分来源/初始地/冷抗追赶预览，以及王座 Boss 逐 tick 战斗、守军与占领点驻防、跨服战场多账号实时匹配与镜像补位（输出 `ALL CROSS CHECKS PASSED`）。
 - `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
+- `node test_activity_minigames.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖元宝树、赐福/福袋、活动开箱、炸弹寻宝、大富翁、宾果、方块探宝、云游与仙门灵池/祝福/莲花全部新增协议，并审计目标协议（含既有世界树捐献/天南/精卫入口）均显式派发且已覆盖（输出 `ALL ACTIVITY MINIGAME CHECKS PASSED`）。
 - `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
 - `node test_social_ext.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖拍卖行、物品交换、红包、师徒全套、通用排行榜/斗法排行/高光、分享/阅读分享/礼包码、订阅/问卷/特权卡/每日 VIP 与邮件扩展全部目标协议（多账号跨存档验证，输出 `ALL TRADE / SOCIAL EXT CHECKS PASSED`）。
 - `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
