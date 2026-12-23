@@ -13,7 +13,8 @@
     "test:growth": "node test_growth.js",
     "test:pve": "node test_pve.js",
     "test:guild": "node test_guild.js",
-    "test:social-ext": "node test_social_ext.js"
+    "test:social-ext": "node test_social_ext.js",
+    "test:activity-minigames": "node test_activity_minigames.js"
   },
   "keywords": [],
   "author": "",

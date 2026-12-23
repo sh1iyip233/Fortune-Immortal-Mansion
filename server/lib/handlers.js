@@ -19,6 +19,10 @@ const config = require("./config");
 const chat = require("./chat");
 const world = require("./world_state");
 
+// 限时运营小游戏与灵池祝福子系统；在文件底部 require 后挂载，供活动信息
+// 构建器 / 通用领奖入口在运行时通过闭包调用。
+let activityMinigames = null;
+
 // 8 zero bytes, base64. The client DH-exchange step accepts this (secret 0);
 // BufferXOR in this client build uses fixed constants regardless.
 const NONCE = Buffer.alloc(8).toString("base64");
@@ -1751,6 +1755,10 @@ function activityGiftIds(activityId, actType) {
     const row = raw("act_battlepass_tbbattlepass").find(function (r) { return Number(r.id) === id; });
     return row && Array.isArray(row.gift) ? row.gift.map(Number) : [];
   }
+  if (activityMinigames) {
+    const extraIds = activityMinigames.grantIdsFor(id, t);
+    if (extraIds.length) return extraIds;
+  }
   const openRow = activityRowById(id);
   if (openRow && Array.isArray(openRow.parameter3)) return openRow.parameter3.map(Number).filter(function (n) { return n > 0; });
   return [];
@@ -1787,6 +1795,10 @@ function activityScoreValue(s, activityId, actType, st) {
   if (type === 91) return Number(st.data.points) || 0;
   if (type === 74) return Number(st.data.totalOpenCnt) || 0;
   if (type === 16) return activitySelfScore(s, Number(activityId)) || 0;
+  if (activityMinigames) {
+    const miniScore = activityMinigames.scoreFor(s, activityId, type, st);
+    if (miniScore !== null && miniScore !== undefined) return Number(miniScore) || 0;
+  }
   return Number(st.progress.Score) || 0;
 }
 
@@ -1797,6 +1809,9 @@ function activityProgressDict(s, activityId, actType, st) {
   if (Number(actType) === 38) {
     out.all = Number(st.data.totalDraws) || 0;
     out.index = Number(st.data.groupIndex) || 0;
+  }
+  if (activityMinigames) {
+    activityMinigames.progressExtra(s, activityId, Number(actType), st, out);
   }
   return out;
 }
@@ -2083,13 +2098,14 @@ const ACT_LOCALIZATION = () => config.rawTable("localization_Chinese") || {};
 // Gacha features whose official rows only target server ranges 1001+.
 // Publish one representative row for each with a matching ServerId so the
 // client can bind it locally.
-const EXTRA_ACTIVITY_ROWS = [1080801, 387, 416, 345]; // corona / pyramid / eggs / fishing
+const EXTRA_ACTIVITY_ROWS = [1080801, 387, 416, 345, 360]; // corona / pyramid / eggs / fishing / 元宝树
 const PREFERRED_ACTIVITY_ROWS = {
   15: 9013,   // 累充活动
   32: 10302,  // 吕洞宾法录 (battle pass)
   38: 10203,  // 问卦寻仙 (turntable)
   70: 345,    // 仙府垂钓
   74: 346,    // 龙宫探宝
+  80: 360,    // 元宝树
   89: 387,    // 轮回试炼 (pyramid)
   91: 416,    // 灵兽对对碰 (eggs)
   97: 1080801 // 庆典转盘 (corona wheel)
@@ -2170,6 +2186,10 @@ function activityInfoObj(s, a, nowSec, overrides) {
   if (actType === 89) base.ActPyramidInfo = pyramidInfoObj(s, activityId, ast);
   if (actType === 91) base.ActEggsInfo = eggsInfoObj(s, activityId, ast);
   if (actType === 74) base.ActTanBao = tanbaoInfoObj(s, activityId, ast);
+  if (activityMinigames) {
+    const extra = activityMinigames.infoFor(s, activityId, actType, ast);
+    if (extra) Object.assign(base, extra);
+  }
   return Object.assign(base, overrides || {});
 }
 
@@ -7221,6 +7241,9 @@ const explicit = {
           grantAndMark(Number(r.task_id), r.reward_id);
         }
       });
+    } else if (activityMinigames && activityMinigames.rewardFor(s, activityId, actType, rewardId, ast, grantAndMark)) {
+      // 新限时运营小游戏（元宝树/赐福/开箱/炸弹/大富翁/宾果/方块）的进度档位领奖
+      // 已在子系统内完成校验与发放。
     } else {
       // 其他活动：若 Rewarded 里记录过对应配置（如通用积分档位），按映射发放。
       const score = activityScoreValue(s, activityId, actType, ast);
@@ -16419,6 +16442,35 @@ const social = createSocialHandlers({
 });
 Object.assign(explicit, social.handlers);
 Object.assign(explicitResponseNames, social.responseNames);
+
+// 限时运营小游戏（元宝树 / 赐福 / 开箱 / 炸弹 / 大富翁 / 宾果 / 方块 / 云游）
+// 与仙门灵池祝福子系统统一挂载。
+const createActivityHandlers = require("./activity_handlers");
+activityMinigames = createActivityHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  addItem: addItem,
+  consumeItems: consumeItems,
+  addRewardPairs: addRewardPairs,
+  pickWeighted: pickWeighted,
+  itemListObj: itemListObj,
+  itemListPush: itemListPush,
+  activityState: activityState,
+  astData: astData,
+  activityInfoPush: activityInfoPush,
+  activityRowById: activityRowById,
+  activityTypeOf: activityTypeOf,
+  activityCommodityIds: activityCommodityIds,
+  activityGiftIds: activityGiftIds,
+  taskConditionMet: taskConditionMet,
+  taskChangedPush: taskChangedPush,
+  todayKey: todayKey,
+  nextLocalDayStartMs: nextLocalDayStartMs,
+  guildState: guildState
+});
+Object.assign(explicit, activityMinigames.handlers);
+Object.assign(explicitResponseNames, activityMinigames.responseNames);
 
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {
