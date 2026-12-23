@@ -61,6 +61,16 @@
     - `CSArmyReturn` / `CSArmyRecallReq` 可召回（采集中途召回按已采数量结算），`CSArmySpeedUpReq` / `CSArmySpeedup` 可加速当前阶段，`CSArmyInfoListReq` 返回在途与空闲队列状态。
     - 服务端每秒 tick 推进结算（针对当前已连接且已登录的存档），即使没有请求在途也会完成到达、采集、返程与重生；离线期间在下次请求/登录时按时间补算。
   - **成长任务**：内存档迁移会补入官方主线/支线任务（task_system 2/3，如 20501-20505、300001、303001/303002），成长任务页签显示并可领取。
+  - **世界地图多人/联盟交互（跨存档共享，`data/world_state.json`）**：
+    - **集结（Rally）**：`CSArmyGoToBattleReq` 携带 `RallyParams`（`LeaderArmyId=0` 创建、>0 加入）或 `CSArmySetout` 带 `RallyId` 时，服务端写入共享集结军队并记录成员到达时间；`CSQueryGuildRallyInfosReq` / `CSQueryGuildRallyDetailReq` / `CSBatchQueryGuildRallyDetailReq` 返回真实的 `PbSlgRallySimpleInfo` 与 `PbSlgGuildRallyInfo`（成员行军进度来自各角色存档）；`CSMapNewRallySearch` 按距离找最近可加入集结；`CSSlgRallyHelpSpeedUpReq` 真实缩短到达时间并推送 `SCQueryGuildRallyInfoChangeNtf`；`CSSlgRallyForceCancelReq` / `CSForceKickReq` 取消/踢出并向成员推送提示；收藏角色 `CSSlgRallyFavoriteRoleReq` / `CSQuerySlgRallyFavoriteRolesReq` 持久化；`CSSlgJoinRallyInfoReq` 返回各类型集结人数。
+    - **增援 / 驻防（City Assist）**：`CSArmyGoToBattleReq` 传入目标 `RoleId` 会派兵增援/驻防对方城池（跨账号共享 `assist` 列表）；`CSQueryRoleCityAssistInfoReq` 展示驻防部队（`MapArmyProgress`）、`CSSlgRoleCityAssistKickReq` 遣返、`CSSlgQueryRoleCitySoldiersReq` 查询城防兵力、`CSSlgUseRoleCityShieldReq` 消耗护盾道具延长城池保护。
+    - **仙门互助**：`CSGuildAddMutualAidBuildingReq` / `CSGuildHelpPublishReq` 发布建筑求助并推送 `SCNotifyGuildMutualAidBuildingList`，`CSGuildHelpOtherReduceTimeReq` 帮同门缩短正在升级的建筑时间（每日计数落档），`CSGuildGetMutualAidBuildingListReq/ListReq`、`CSGuildAddMutualAidHealingReq`、`CSGongFaAddMutualAidBuildingReq` 均有真实响应与加速效果。
+    - **GVG 任务 / 挖掘**：`CSGvgTaskList` 按 `gvg_task_tbgvgtaskgroup/maintask` 返回任务，`CSGvgTaskTakeAward` 按 `gvg_task_tbgvgtaskreward` / `task_tbtask` 发奖并累计积分道具 `149`，`CSGvgTaskTakeScoreAward` / `CSGetGvgTaskScoreTaskRewardReq` 按 `gvg_task_tbgvgactivityreward` 校验积分领奖；`CSGvgQueryDigValidReq` / `CSGvgQueryDigRewardInfoReq` / `CSGvgDigGainRewardReq` 提供可领取一次的挖掘点奖励。
+  - **跨服 GVG / 王座 / 赛季地图**：跨服数据由本机 server 1 与 server 2 的真实存档聚合计算（共享 `world_state.json`）：
+    - **跨服王座**：`CSCrossThroneMatchInfoReq` / `CSCrossThroneServerUnitInfo` / `CSCrossThroneScoreDetailReq` / `CSCrossThroneWeekBattleReq` / `CSCrossThroneWeekBattleRankReq` 返回双方服务器冠军、比分、周战况与真实玩家/仙门榜；`CSSlgQueryThroneInfo(AssignVwid)` / `CSSlgQueryThroneNodeInfo` / `CSSlgCrossThroneQueryBattleSummaryInfo` / `CSSlgCrossThroneScoreRankListReq` / `CSSlgCrossThroneRoleScoreRewardTake`（按 `gvg_cross_tbcrosssinglerankreward` 名次发奖，只发一次）/ `CSSlgCrossThroneTakeServerWinReward`（仅胜方服务器领取 `sever_reward`）/ `CSGetThroneNearValidCityPositionReq` 均返回完整结构；
+    - **国王与任命**：`CSSlgQueryThroneKingManagerInfo` 返回占城仙门、公告、在任官员与自动审批；`CSSlgThroneKingApplyOfficeId` / `QueryApplyList` / `ApproveApply` / `RefuseApply` / `SetOfficeId` / `CancelOfficeId` / `CancelPendingOfficeRoleId` / `SetNotice` / `SetAutoApprove` / `SetAutoOfficeTime` / `CancelAutoOffice` / `QueryAutoList` / `QueryRoleCacheList` / `QueryRoleCacheSearch` / `QueryOfficerHistoryList` / `QueryHistroyList` / `SendKingReward` / `QueryKingSendRewardHistory` / `TakeKingReward`（按 `gvg_government_tbgovernmentreward` 发奖）全流程状态化，审批通过会推送 `SCSelfObtainThroneOfficeNtf`；
+    - **GVG 世界**：`CSQueryServerGvgWorldMapper`、`CSQuerySlgGvgGuildInfoReq`、`CSQueryGvgRoleCityInfoReq`（真实目标城池位置/战力/仙门）、`CSQueryGvgAttackedAlertInfosReq`、`CSFetchGvGBubbleInfoReq`；
+    - **赛季地图 / 道统**：`CSSeasonGroupInfoReq`、`CSSeasonDaoInfoReq`（四大道统归属与道祖）、`CSSeasonDaoSelectInfoReq` / `CSSeasonDaoSelectReq`、`CSSeasonDaoHallInfoReq` / `HallSelectReq` / `HallDailyRewardReq`（每日领奖仅一次）、`CSSeasonDaoLawInfoReq` / `UseLawReq` / `UseHistoryReq`；`CSS2SeasonResExchangeQueryInfoReq` / `StartReq` / `RewardReqV2` / `CancelReq` 按 `season_tbs2seasonresourceexchange` 真实扣源道具并产出目标道具；`CSFinalSeasonPreActInfoReq` / `CSFinalSeasonColdResistInfoReq`、以及赛季队伍 `CSSeasonTeam*`（创建/列表/详情/申请/管理/排行/任务/修改/解散）均落档。
   - **宗门悬赏**：`CSDelegationPersonalInfoReq` / `CSRefreshDelegationReq` 返回 3-4 个官方 GVG 悬赏任务（300101-300104，星级/奖励取自配置）；`CSStartDelegationReq` 接取（Status=1、记录队伍与到期时间），`CSCompleteDelegationReq` 完成并按配置发奖、写战报、移除任务、回推 `SCDelegationPersonalInfoResp` + `SCItemListResp`，刷新/接取/完成/领奖/移除全流程可跑通。
   - **七日签到**：登录推送七日登录活动（官方活动 108，`SevenDaySignInfo.RewardedDayNums` 持久化已领天数）；`CSActivitySevenDaySignTakeReward` 按角色创建日解锁天数、从 `seven_reward_tbsevenreward` 发奖并回推 `SCNotifyActivityInfo` + `SCItemListResp`。活动信息带 `ServerId=1240` 以通过客户端的分服校验。
   - **限时运营活动（配置驱动数值）**：
@@ -86,7 +96,7 @@
 >
 > 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
 >
-> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+> 跨服 GVG / 王座 / 赛季地图与世地图联盟交互已按本机多账号（server 1/2 真实存档聚合）做了服务端权威实现（见上）。仍属简化/未覆盖的部分：真正的远端集群跨服通信（这里由本机多账号与共享 `data/world_state.json` 模拟）、王座 Boss/ الملك 等深层副本战斗逐帧演算、部分赛季/活动专属战斗（如跨服战场实时匹配）仍会返回空结构或由客户端本地表现，不会导致连接卡死。
 
 
 ## 目录
@@ -171,6 +181,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
+- `node test_world.js`：三个账号（server 1 x2 + server 2 x1）验证 GVG 任务/挖掘、联盟集结创建/加入/加速/取消、城池增援驻防、仙门互助、跨服王座匹配/榜/战况/国王任命/奖励、赛季道统/S2 交换/赛季队伍（输出 `ALL WORLD / CROSS-SERVER REGRESSION CHECKS PASSED`）。
 - `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
 - `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
