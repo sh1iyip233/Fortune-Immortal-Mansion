@@ -16315,6 +16315,24 @@ const pve = createPveHandlers({
 Object.assign(explicit, pve.handlers);
 Object.assign(explicitResponseNames, pve.responseNames);
 
+// 仙门深度玩法子系统（庆典 / 仙舟出海 / 帮派战斗活动 / 帮派管理）统一挂载。
+const createGuildHandlers = require("./guild_handlers");
+const guild = createGuildHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  addItem: addItem,
+  itemListPush: itemListPush,
+  playerCombatScore: playerCombatScore,
+  guildState: guildState,
+  guildMembers: guildMembers,
+  guildById: guildById,
+  allGuilds: allGuilds,
+  persistGuildRegistry: persistGuildRegistry
+});
+Object.assign(explicit, guild.handlers);
+Object.assign(explicitResponseNames, guild.responseNames);
+
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {
   if (n.startsWith("SC")) lowerToName.set(n.toLowerCase(), n);
