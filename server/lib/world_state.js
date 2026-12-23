@@ -64,6 +64,10 @@ function defaults() {
       nextOrderId: 100001,
       orders: {},         // orderId -> auction order record
       pendingCredit: {}   // roleId -> pending seller proceeds
+    },
+    redPackets: {
+      nextId: 100001,
+      packets: {}         // redPacketId -> red packet record
     }
   };
 }
@@ -118,6 +122,9 @@ function load() {
   if (!cached.bid.orders || typeof cached.bid.orders !== "object") cached.bid.orders = {};
   if (!cached.bid.pendingCredit || typeof cached.bid.pendingCredit !== "object") cached.bid.pendingCredit = {};
   if (!(Number(cached.bid.nextOrderId) >= 100001)) cached.bid.nextOrderId = 100001;
+  if (!cached.redPackets || typeof cached.redPackets !== "object") cached.redPackets = def.redPackets;
+  if (!cached.redPackets.packets || typeof cached.redPackets.packets !== "object") cached.redPackets.packets = {};
+  if (!(Number(cached.redPackets.nextId) >= 100001)) cached.redPackets.nextId = 100001;
   if (!Number.isFinite(Number(cached.nextId))) cached.nextId = 900001;
   return cached;
 }

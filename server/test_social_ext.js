@@ -171,17 +171,113 @@ store.runWithSave(saveKey, function () {
     log("物品交换：配方兑换/扣材料/累加记录/列表查询/非法拒绝");
   })();
 
+  // ================= 红包 =================
+  (function redPacketSection() {
+    const now = Date.now();
+    const w = world.data();
+    w.redPackets = w.redPackets || { nextId: 100001, packets: {} };
+    w.redPackets.packets["777001"] = {
+      redPacketId: 777001,
+      cfgId: 1,
+      sendRoleId: userIdB,
+      sendName: "交易测试乙",
+      sendHeadUrl: "",
+      sendProfessionId: 1,
+      sendRealm: 1,
+      createTime: now,
+      expireTime: now + 3600 * 1000,
+      hideTimeTs: 0,
+      likeRoleIds: [],
+      skinList: [],
+      receivers: []
+    };
+    w.redPackets.packets["777002"] = {
+      redPacketId: 777002,
+      cfgId: 2,
+      sendRoleId: userId,
+      sendName: "交易测试甲",
+      sendHeadUrl: "",
+      sendProfessionId: 1,
+      sendRealm: 1,
+      createTime: now,
+      expireTime: now + 3600 * 1000,
+      hideTimeTs: 0,
+      likeRoleIds: [],
+      skinList: [],
+      receivers: []
+    };
+
+    // 简易列表
+    let r = call("CSRedPacketSimpleListReq", { RoleId: userId, RedPacketIds: [777001] });
+    let list = first(r).RedPackets || [];
+    assert(list.length === 1 && Number(list[0].RedPacketId) === 777001 && Number(list[0].RedPacketCfgId) === 1, "red packet simple list");
+    assert(Array.isArray(list[0].RecvRoleIds) && list[0].RecvRoleIds.length === 0, "red packet simple receivers empty");
+
+    // 详情
+    r = call("CSRedPacketInfoReq", { RoleId: userId, RedPacketIds: [777001] });
+    let packets = first(r).RedPackets || [];
+    assert(packets.length === 1 && Number(packets[0].SendRoleId) === userIdB && packets[0].SendName === "交易测试乙", "red packet info header");
+    assert(Array.isArray(packets[0].Receivers) && packets[0].Receivers.length === 0, "red packet info receivers empty");
+
+    // 甲领取
+    const before101 = Number(s.items["101"]) || 0;
+    const before201 = Number(s.items["201"]) || 0;
+    r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 777001 });
+    let rp = first(r).RedPacket;
+    assert(rp && Number(rp.RedPacketId) === 777001 && rp.Receivers.length === 1, "red packet recv adds receiver");
+    const recv = rp.Receivers[0];
+    assert(Number(recv.RoleId) === userId && recv.IsRecv === true && Number(recv.ItemNum) === 1, "red packet receiver fields");
+    assert(Number(recv.ContentId) === 101 || Number(recv.ContentId) === 201, "red packet content id");
+    assert(Number(recv.ItemId) === Number(recv.ContentId), "red packet item matches content");
+    const gained = Number(recv.ItemId) === 201 ? (Number(s.items["201"]) - before201) : (Number(s.items["101"]) - before101);
+    assert(gained === 1, "red packet grants item");
+    assert(Number(s.redPacket.count) === 1 && Number(s.redPacket.last) > 0, "red packet daily counter");
+
+    // 重复领取不重复发奖
+    const countBefore = Number(s.redPacket.count);
+    const qtyBefore = Number(s.items[String(recv.ItemId)]);
+    r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 777001 });
+    assert(first(r).RedPacket.Receivers.length === 1 && Number(s.redPacket.count) === countBefore, "red packet duplicate claim rejected");
+    assert(Number(s.items[String(recv.ItemId)]) === qtyBefore, "red packet duplicate no double reward");
+
+    // RecvUpdate 回传当前计数（不增加）
+    r = call("CSRedPacketRecvUpdateReq", { RoleId: userId });
+    assert(Number(first(r).TodayRecvCnt) === countBefore && Number(first(r).LastRecvTime) > 0, "red packet recv update reports count");
+
+    // 每日上限 10 次
+    s.redPacket.count = 10;
+    r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 777002 });
+    assert(first(r).RedPacket.Receivers.length === 0, "red packet daily cap enforced");
+    s.redPacket.count = countBefore;
+
+    // 乙领取同一红包
+    let br2 = asB(function () {
+      sb.redPacket = { day: "", count: 0, last: 0 };
+      return call("CSRecvRedPacketReq", { RoleId: userIdB, RedPacketId: 777001 });
+    });
+    assert(first(br2).RedPacket.Receivers.length === 2 && Number(sb.redPacket.count) === 1, "second role can claim packet");
+
+    // 不存在的红包返回空结构
+    r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 999999 });
+    assert(!first(r).RedPacket || !Number(first(r).RedPacket.RedPacketId), "unknown red packet returns empty");
+    log("红包：简易列表/详情/领取发奖/重复与上限校验/多账号领取");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
     if (w.bid && w.bid.orders) {
       createdOrderIds.forEach(function (id) { delete w.bid.orders[String(id)]; });
-      world.saveNow();
     }
+    if (w.redPackets && w.redPackets.packets) {
+      delete w.redPackets.packets["777001"];
+      delete w.redPackets.packets["777002"];
+    }
+    world.saveNow();
   } catch (e) {}
 
   // ================= 覆盖审计 =================
-  const kw = ["Bid", "ItemExchange"];
+  const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
