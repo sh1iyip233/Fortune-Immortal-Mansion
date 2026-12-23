@@ -296,6 +296,62 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length === 0, "bingo lantern reward granted twice");
   log("宾果：格子任务领奖写入 Received、重复/未完成拒绝、连线灯笼奖励前置校验与一次性领奖");
 
+  // ================= 7) 方块探宝（活动 91001，act_type 51）=================
+  s.items["990016"] = 100;
+  const blockBefore63 = Number(s.items["63"]) || 0;
+  const blockBefore64 = Number(s.items["64"]) || 0;
+  r = call("CSActivityBlockSetBigRewardReq", { ActivityId: 91001, LevelReward: 63, DefaultLevelReward: true });
+  info = pushInfo(r, 91001);
+  assert(info && info.BlockInfo && Number(info.BlockInfo.LevelReward) === 63 && info.BlockInfo.DefaultLevelReward === true, "block big reward not stored");
+  assert(Number(info.BlockInfo.CurrentLevel) === 1 && info.BlockInfo.Start === false, "block initial level/start mismatch");
+  r = call("CSActivityBlockSetBigRewardReq", { ActivityId: 91001, LevelReward: 99999, DefaultLevelReward: false });
+  info = pushInfo(r, 91001);
+  assert(Number(info.BlockInfo.LevelReward) === 63, "block accepted invalid big reward id");
+  // 未 Start 时点击方块应被拒绝且不扣道具。
+  r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 1 });
+  assert(Number(first(r).Item.ItemId) === 0 && Number(s.items["990016"]) === 100, "block allowed click before start");
+  r = call("CSActivityBlockStartReq", { ActivityId: 91001 });
+  assert(pushInfo(r, 91001).BlockInfo.Start === true, "block start not persisted");
+  // 未揭出大奖前不能进入下一层。
+  r = call("CSActivityBlockNextLevelReq", { ActivityId: 91001 });
+  assert(Number(pushInfo(r, 91001).BlockInfo.CurrentLevel) === 1, "block advanced level before big reward revealed");
+  r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 1 });
+  resp = first(r);
+  assert(resp.IsBigReward === true && Number(resp.Item.ItemId) === 63 && Number(resp.Item.ItemNum) === 80, "block big reward tile payout mismatch");
+  assert(Number(s.items["990016"]) === 99, "block click did not consume cost item");
+  assert(Number(s.items["63"]) === blockBefore63, "block reward granted before store claim");
+  info = pushInfo(r, 91001);
+  assert(info.BlockInfo.BlockItems.length === 1 && info.BlockInfo.StoreItems.length === 1 && Number(info.BlockInfo.ConsumedItemCount) === 1, "block state after big tile mismatch");
+  r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 2 });
+  resp = first(r);
+  assert(resp.IsBigReward === false && Number(resp.Item.ItemId) === 64 && Number(resp.Item.ItemNum) === 2, "block normal tile reward mismatch");
+  r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 2 });
+  assert(Number(first(r).Item.ItemId) === 0 && Number(s.items["990016"]) === 98, "block allowed clicking same tile twice");
+  // 领取 StoreItems 并清空。
+  r = call("CSActivityBlockGetStoreReward1Req", { ActivityId: 91001 });
+  assert((first(r).Items || []).length === 2, "block store claim items mismatch");
+  assert(Number(s.items["63"]) === blockBefore63 + 80 && Number(s.items["64"]) === blockBefore64 + 2, "block store rewards not added to inventory");
+  info = pushInfo(r, 91001);
+  assert(info.BlockInfo.StoreItems.length === 0 && info.BlockInfo.RewardedItems.length === 2, "block store not cleared after claim");
+  r = call("CSActivityBlockGetStoreReward1Req", { ActivityId: 91001 });
+  assert((first(r).Items || []).length === 0, "block store claimed twice");
+  // 进入下一层并推进到第 5 层领取进度奖励。
+  r = call("CSActivityBlockNextLevelReq", { ActivityId: 91001 });
+  info = pushInfo(r, 91001);
+  assert(Number(info.BlockInfo.CurrentLevel) === 2 && info.BlockInfo.Start === false && info.BlockInfo.BlockItems.length === 0, "block next level failed");
+  for (let lvl = 3; lvl <= 5; lvl++) {
+    call("CSActivityBlockStartReq", { ActivityId: 91001 });
+    call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 1 });
+    r = call("CSActivityBlockNextLevelReq", { ActivityId: 91001 });
+  }
+  info = pushInfo(r, 91001);
+  assert(Number(info.BlockInfo.CurrentLevel) === 5, "block did not advance to level 5: " + info.BlockInfo.CurrentLevel);
+  r = call("CSGetActivityRewardReq", { ActivityId: 91001, RewardId: 5 });
+  assert((first(r).Items || []).length > 0, "block goal progress reward 5 not granted");
+  r = call("CSGetActivityRewardReq", { ActivityId: 91001, RewardId: 5 });
+  assert((first(r).Items || []).length === 0, "block goal progress reward granted twice");
+  log("方块：自选大奖、开始/点格扣道具/重复拒绝、商店奖励领取、下一层推进、进度档位奖励");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });

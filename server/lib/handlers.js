@@ -2098,11 +2098,12 @@ const ACT_LOCALIZATION = () => config.rawTable("localization_Chinese") || {};
 // Gacha features whose official rows only target server ranges 1001+.
 // Publish one representative row for each with a matching ServerId so the
 // client can bind it locally.
-const EXTRA_ACTIVITY_ROWS = [1080801, 387, 416, 345, 360, 1080501, 106031, 1092301, 107011, 389]; // corona / pyramid / eggs / fishing / 元宝树 / 赐福 / 开箱 / 炸弹 / 大富翁 / 宾果
+const EXTRA_ACTIVITY_ROWS = [1080801, 387, 416, 345, 360, 1080501, 106031, 1092301, 107011, 389, 91001]; // corona / pyramid / eggs / fishing / 元宝树 / 赐福 / 开箱 / 炸弹 / 大富翁 / 宾果 / 方块
 const PREFERRED_ACTIVITY_ROWS = {
   15: 9013,   // 累充活动
   32: 10302,  // 吕洞宾法录 (battle pass)
   38: 10203,  // 问卦寻仙 (turntable)
+  51: 91001,  // 方块探宝 (block)
   61: 106031, // 造化莲台 (openbox)
   63: 107011, // 大富翁 (monopoly)
   70: 345,    // 仙府垂钓
