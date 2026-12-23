@@ -97,7 +97,8 @@ function createMoneyTree(api, C) {
     };
   }
 
-  function scoreOf(s, activityId) {
+  function scoreOf(s, activityId, actType) {
+    if (actType !== ACTIVITY_TYPE && actType !== 83) return null;
     const t = treeState(s, activityId);
     return Number(t.st.dailyScore) || 0;
   }

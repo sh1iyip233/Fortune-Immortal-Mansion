@@ -166,6 +166,71 @@ store.runWithSave(saveKey, function () {
   assert(Number(s.items["2"]) === 100, "openbox refresh consumed item without enough cost");
   log("活动开箱：9格初始化、开格发奖与累计进度、重复开格拒绝、刷新扣道具与重置、进度档位奖励");
 
+  // ================= 4) 炸弹寻宝（活动 1092301，act_type 100）=================
+  s.items["1001006"] = 100;
+  r = call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: 1, Quick: false });
+  resp = first(r);
+  assert(resp.RoundResult && resp.RoundResult.length >= 1 && resp.RoundResult[0].Grids.length >= 1, "bomb block yielded no round result");
+  assert(Number(resp.RoundResult[0].Grids[0].Pos) === 1, "bomb block first grid pos mismatch");
+  assert(resp.BombInfo && resp.BombInfo.BlockItems.length >= 1, "bomb board did not record revealed tile");
+  assert(Number(resp.BombInfo.ConsumedItemCount) === 1, "bomb consumed count mismatch");
+  assert(Number(s.items["1001006"]) === 99, "bomb did not consume cost item");
+  assert(Number(pushInfo(r, 1092301).ProgressDict.Score) >= 1, "bomb progress score not incremented");
+  // 重复点击同一格不扣道具。
+  r = call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: 1, Quick: false });
+  assert(first(r).RoundResult.length === 0 && Number(s.items["1001006"]) === 99, "bomb allowed clicking a revealed tile");
+  // 逐格点完整个 36 格棋盘（炸弹连锁会提前揭开额外格子）。
+  let bombGuard = 0;
+  let reachedEnd = false;
+  let lastBlock = r;
+  while (bombGuard++ < 80) {
+    const cur = pushInfo(lastBlock, 1092301);
+    if (!cur || !cur.BombInfo) break;
+    if (cur.BombInfo.BlockItems.length >= 36) { reachedEnd = true; break; }
+    const revealed = {};
+    cur.BombInfo.BlockItems.forEach(function (b) { revealed[Number(b.Pos)] = true; });
+    let pos = 0;
+    for (let p = 1; p <= 36; p++) { if (!revealed[p]) { pos = p; break; } }
+    if (!pos) { reachedEnd = true; break; }
+    lastBlock = call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: pos, Quick: false });
+    if (first(lastBlock).IsEnd) { reachedEnd = true; break; }
+  }
+  assert(reachedEnd, "bomb board did not complete after clicking all tiles");
+  const bombDone = pushInfo(lastBlock, 1092301);
+  assert(bombDone && bombDone.BombInfo.BlockItems.length === 36, "bomb board final tile count mismatch");
+  assert(Number(bombDone.BombInfo.FinishedCount) >= 1, "bomb FinishedCount not incremented");
+  assert(Number(bombDone.ProgressDict.Score) >= 10, "bomb progress score lower than 10 after full board");
+  // 新的一盘在下次点击时自动重置。
+  const beforeNew = Number(s.items["1001006"]);
+  r = call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: 2, Quick: false });
+  assert(first(r).IsEnd === false && Number(first(r).BombInfo.BlockItems.length) < 36, "bomb board did not reset for next round");
+  assert(Number(s.items["1001006"]) === beforeNew - 1, "bomb new round cost not consumed");
+  // 进度档位奖励（score >= 10 档：item 60 x10）。
+  r = call("CSGetActivityRewardReq", { ActivityId: 1092301, RewardId: 10 });
+  assert((first(r).Items || []).length > 0, "bomb progress reward 10 not granted");
+  r = call("CSGetActivityRewardReq", { ActivityId: 1092301, RewardId: 10 });
+  assert((first(r).Items || []).length === 0, "bomb progress reward granted twice");
+  // 宝箱合成：1001007 -> 1001008；1001008 -> 1001009/1001010。
+  s.items["1001007"] = 10;
+  const before1008 = Number(s.items["1001008"]) || 0;
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001007, ItemCount: 3 });
+  const comb3 = first(r).Items || [];
+  assert(comb3.length > 0 && comb3.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 3 && Number(s.items["1001007"]) === 7, "bomb combine 1001007 failed");
+  assert(comb3.every(function (it) { return Number(it.ItemId) === 1001008; }), "bomb combine 1001007 wrong output");
+  assert(Number(s.items["1001008"]) === before1008 + 3, "bomb combine output not added to inventory");
+  s.items["1001008"] = Math.max(2, Number(s.items["1001008"]) || 0);
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001008, ItemCount: 2 });
+  const comb2 = first(r).Items || [];
+  assert(comb2.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 2, "bomb combine 1001008 failed");
+  assert(comb2.every(function (it) { return Number(it.ItemId) === 1001009 || Number(it.ItemId) === 1001010; }), "bomb combine 1001008 wrong output");
+  // 无效合成输入不消耗道具。
+  s.items["1001007"] = 5;
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001007, ItemCount: 1 }); // 1001007 本身可合成，换不存在的输入测试
+  s.items["123456"] = 3;
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 123456, ItemCount: 2 });
+  assert((first(r).Items || []).length === 0 && Number(s.items["123456"]) === 3, "bomb combine unknown item consumed inventory");
+  log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });

@@ -15,6 +15,7 @@ const createCommon = require("./activity_common");
 const createMoneyTree = require("./activity_moneytree");
 const createCiFu = require("./activity_cifu");
 const createOpenBox = require("./activity_openbox");
+const createBomb = require("./activity_bomb");
 
 function createActivityHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -22,7 +23,8 @@ function createActivityHandlers(api) {
   const modules = [
     createMoneyTree(api, C),
     createCiFu(api, C),
-    createOpenBox(api, C)
+    createOpenBox(api, C),
+    createBomb(api, C)
   ];
 
   const handlers = {};
