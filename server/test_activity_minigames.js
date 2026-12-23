@@ -271,6 +271,31 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length === 0, "monopoly progress reward granted twice");
   log("大富翁：随机/固定骰子扣道具、环形前进与过起点奖励、格子经验/抽奖/事件落档、进度档位奖励");
 
+  // ================= 6) 宾果（活动 389，act_type 81）=================
+  // group 35 -> task 8310005 (task_type 9900001 [1]，新号直接满足)。
+  r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [35] });
+  resp = first(r);
+  assert((resp.Items || []).length > 0 && (resp.GroupIds || []).map(Number).indexOf(35) >= 0, "bingo task 35 reward not granted");
+  const bingoTask = (s.tasks || []).find(function (t) { return Number(t.taskId) === 8310005; });
+  assert(bingoTask && Number(bingoTask.status) === 2, "bingo task not marked Received in task list");
+  r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [35] });
+  assert((first(r).Items || []).length === 0 && (first(r).GroupIds || []).length === 0, "bingo task reward granted twice");
+  // 未完成任务（group 31 -> task 8310001 竞技场战斗 20 场）不可领取。
+  r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [31] });
+  assert((first(r).Items || []).length === 0, "bingo incomplete task was granted");
+  // 连线/灯笼奖励：reward_id 19 需要 group 31/32/33 任务都已是 Received。
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  assert((first(r).Items || []).length === 0, "bingo lantern reward granted before line complete");
+  [8310001, 8310002, 8310003].forEach(function (tid) {
+    const t = (s.tasks || []).find(function (x) { return Number(x.taskId) === tid; });
+    if (t) t.status = 2; else s.tasks.push({ taskId: tid, progress: 1, status: 2, createTime: Date.now(), expiredTime: 0, order: 500 });
+  });
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  assert((first(r).Items || []).length > 0, "bingo lantern reward 19 not granted after line complete");
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  assert((first(r).Items || []).length === 0, "bingo lantern reward granted twice");
+  log("宾果：格子任务领奖写入 Received、重复/未完成拒绝、连线灯笼奖励前置校验与一次性领奖");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });
