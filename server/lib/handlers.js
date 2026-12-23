@@ -14114,6 +14114,19 @@ const explicit = {
       DefendCombat: playerCombatScore(s),
       AttackCombat: playerCombatScore(s)
     }];
+    // 天元会武（巅峰赛，doufa_type=3）与普通斗法台共用同一活动窗口，
+    // 这样客户端 PeakArenaData 能从 GVGDouFaList 中发现并打开巅峰赛入口。
+    const peakCfg = (config.doufaArenas() || []).find(function (r) { return Number(r.doufa_type) === 3; }) || null;
+    if (peakCfg) {
+      const peakCfgId = Number(peakCfg.id);
+      list.push({
+        Base: arenaBaseObj(peakCfgId, w.battle),
+        Info: arenaInfoObj(s, peakCfgId),
+        SelfRank: arenaSelfRankObj(s, peakCfgId),
+        DefendCombat: playerCombatScore(s),
+        AttackCombat: playerCombatScore(s)
+      });
+    }
     store.save();
     const out = [{
       name: "SCGVGDouFaListResp",
@@ -16343,6 +16356,36 @@ const guild = createGuildHandlers({
 });
 Object.assign(explicit, guild.handlers);
 Object.assign(explicitResponseNames, guild.responseNames);
+
+// 跨服 / 竞技 / 赛季子系统（巅峰赛与竞猜、转服、S0/S2 资源与终赛季预演）统一挂载。
+const createCrossHandlers = require("./cross_handlers");
+const cross = createCrossHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  world: world,
+  addItem: addItem,
+  consumeItems: consumeItems,
+  itemListPush: itemListPush,
+  itemListObj: itemListObj,
+  roleSimpleStruct: roleSimpleStruct,
+  rolePropsObj: rolePropsObj,
+  playerCombatScore: playerCombatScore,
+  buildingLevel: buildingLevel,
+  evaluateTasks: evaluateTasks,
+  taskChangedPush: taskChangedPush,
+  realRoleEntries: realRoleEntries,
+  realRoleById: realRoleById,
+  serverTotals: serverTotals,
+  guildEntrySimple: guildEntrySimple,
+  couplePlaceholderSimple: couplePlaceholderSimple,
+  allGuilds: allGuilds,
+  guildById: guildById,
+  seasonState: seasonState,
+  todayKey: todayKey
+});
+Object.assign(explicit, cross.handlers);
+Object.assign(explicitResponseNames, cross.responseNames);
 
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {

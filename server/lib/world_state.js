@@ -49,6 +49,9 @@ function defaults() {
       digNodes: {},       // vwid -> { nodeId -> {...} }
       digs: {},           // roleId -> { rewarded: [] }
       alerts: {}
+    },
+    peakArena: {
+      cfgs: {}            // cfgId -> shared registration / records / guess pool
     }
   };
 }
@@ -91,6 +94,8 @@ function load() {
   if (!cached.gvg.digNodes || typeof cached.gvg.digNodes !== "object") cached.gvg.digNodes = {};
   if (!cached.gvg.digs || typeof cached.gvg.digs !== "object") cached.gvg.digs = {};
   if (!cached.gvg.alerts || typeof cached.gvg.alerts !== "object") cached.gvg.alerts = {};
+  if (!cached.peakArena || typeof cached.peakArena !== "object") cached.peakArena = def.peakArena;
+  if (!cached.peakArena.cfgs || typeof cached.peakArena.cfgs !== "object") cached.peakArena.cfgs = {};
   if (!Number.isFinite(Number(cached.nextId))) cached.nextId = 900001;
   return cached;
 }
