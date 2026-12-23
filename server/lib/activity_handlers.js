@@ -20,6 +20,7 @@ const createMonopoly = require("./activity_monopoly");
 const createBingo = require("./activity_bingo");
 const createBlock = require("./activity_block");
 const createYunYou = require("./activity_yunyou");
+const createSpiritPool = require("./guild_spirit_pool");
 
 function createActivityHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -32,7 +33,8 @@ function createActivityHandlers(api) {
     createMonopoly(api, C),
     createBingo(api, C),
     createBlock(api, C),
-    createYunYou(api, C)
+    createYunYou(api, C),
+    createSpiritPool(api, C)
   ];
 
   const handlers = {};

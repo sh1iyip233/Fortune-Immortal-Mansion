@@ -362,6 +362,86 @@ store.runWithSave(saveKey, function () {
   assert(Number(s.yunyou.finishCount) === 2, "yunyou second finish not counted");
   log("云游：完成请求显式派发与响应、payload 落档解析");
 
+  // ================= 9) 仙门灵池 / 赐福 / 莲花 =================
+  s.items["2"] = Math.max(Number(s.items["2"]) || 0, 100000);
+  s.items["3"] = Math.max(Number(s.items["3"]) || 0, 100000);
+  r = call("CSCreateGuildReq", { GuildName: "灵池" + String(userId).slice(-4) });
+  assert(Number(first(r).Result) === 0 && s.guild, "spirit pool test guild creation failed: " + JSON.stringify(first(r)));
+  r = call("CSSpiritPoolInfoNewReq", { RoleId: userId });
+  resp = first(r);
+  assert(resp.Exp === 0 && (resp.BlessingStructList || []).length === 0 && resp.Anonymous === false, "spirit pool initial info mismatch");
+  assert(Number(resp.RewardCfg) === 1, "spirit pool initial reward config should be level 1");
+  // 发送三类赐福（pay/normal），每次增加灵池经验。
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 6 });
+  const uid6 = Number(first(r).BlessingUniqueId);
+  assert(uid6 > 0, "send bless cfg 6 failed");
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 98 });
+  const uid98 = Number(first(r).BlessingUniqueId);
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 10001 });
+  const uidNormal = Number(first(r).BlessingUniqueId);
+  assert(uid98 > uid6 && uidNormal > uid98, "blessing unique ids not increasing");
+  r = call("CSSpiritPoolGetExpNewReq", { RoleId: userId });
+  assert(Number(first(r).Exp) === 260, "spirit pool exp mismatch (expected 50+200+10): " + first(r).Exp);
+  r = call("CSSpiritPoolGetExpReq", { RoleId: userId });
+  assert(Number(first(r).Exp) === 260, "old spirit pool exp request mismatch");
+  r = call("CSSpiritPoolGetBlessingNewReq", { RoleId: userId });
+  assert((first(r).BlessingStructList || []).length === 3 && (first(r).RecordBlessingStructList || []).length === 0, "spirit pool blessing lists mismatch");
+  assert(Number(first(r).BlessingStructList[0].UniqueId) === uid6 && Number(first(r).BlessingStructList[0].CfgId) === 6, "blessing struct fields mismatch");
+  r = call("CSSpiritPoolGetBlessingReq", { RoleId: userId });
+  assert((first(r).BlessingStructList || []).length === 3, "old spirit pool blessing request mismatch");
+  // 匿名开关（新旧协议）。
+  r = call("CSSpiritPoolAnonymousNewReq", { RoleId: userId, Anonymous: true });
+  assert(first(r).Anonymous === true, "spirit pool anonymous new not set");
+  r = call("CSSpiritPoolInfoReq", { RoleId: userId });
+  assert(first(r).Anonymous === true && Number(first(r).Exp) === 260, "spirit pool info not reflecting anonymous/exp");
+  r = call("CSSpiritPoolAnonymousReq", { RoleId: userId, Anonymous: false });
+  assert(first(r).Anonymous === false, "spirit pool old anonymous not cleared");
+  // 单个领取（uid6 为 pay 类型），领取后进入付费记录。
+  const beforeTake6 = Number(s.items[(function () { return "x"; })()]) || 0; // noop placeholder keep structure clear
+  r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: uid6 });
+  resp = first(r);
+  assert(Number(resp.BlessingUniqueId) === uid6 && Object.keys(resp.Rewards || {}).length > 0, "blessing take new gave no rewards");
+  r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: uid6 });
+  assert(Object.keys(first(r).Rewards || {}).length === 0, "blessing taken twice");
+  r = call("CSSpiritPoolGetPayRecordReq", { RoleId: userId, Cnt: 10 });
+  assert((first(r).PayRecordList || []).length === 1 && Number(first(r).PayRecordList[0].CfgId) === 6, "spirit pool pay record mismatch");
+  // 批量领取：先取 pay（只剩 cfg98），再取 normal（cfg10001）。
+  r = call("CSBlessingTakeBatchNewReq", { ChestType: 1 });
+  resp = first(r);
+  assert(Number(resp.GiftCount) === 1 && Object.keys(resp.Rewards || {}).length > 0, "blessing batch take pay failed");
+  r = call("CSBlessingTakeBatchNewReq", { ChestType: 0 });
+  resp = first(r);
+  assert(Number(resp.GiftCount) === 1 && Object.keys(resp.Rewards || {}).length > 0, "blessing batch take normal failed");
+  r = call("CSSpiritPoolGetBlessingNewReq", { RoleId: userId });
+  assert((first(r).BlessingStructList || []).length === 0 && (first(r).RecordBlessingStructList || []).length === 3, "spirit pool active/record counts after batch take mismatch");
+  // 单个赐福转莲花。
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 10001 });
+  const uidLotus = Number(first(r).BlessingUniqueId);
+  r = call("CSBlessingToLotusReq", { RoleId: userId, BlessingUniqueId: uidLotus });
+  resp = first(r);
+  const deltaLotus = resp.DeltaLotus || {};
+  const lotusKeys = Object.keys(deltaLotus);
+  assert(lotusKeys.length > 0 && Number(deltaLotus[lotusKeys[0]]) > 0, "blessing to lotus gave no delta lotus");
+  assert(Number((resp.Lotus || {})[lotusKeys[0]]) > 0, "blessing to lotus did not update lotus map");
+  // 批量赐福转莲花（pay 类型两枚）。
+  call("CSSendBlessReq", { RoleId: userId, CfgId: 6 });
+  call("CSSendBlessReq", { RoleId: userId, CfgId: 98 });
+  r = call("CSBlessingToLotusBatchReq", { BlessingUniqueIds: [], ChestType: 1 });
+  resp = first(r);
+  assert((resp.ReqInfo || []).length === 2, "blessing to lotus batch ReqInfo mismatch");
+  assert(Object.keys(resp.DeltaLotus || {}).length > 0, "blessing to lotus batch delta empty");
+  // 莲花提取：用此前第一个 delta key 提取 1 个，再超额提取应失败。
+  const lotusId = Number(lotusKeys[0]);
+  const lotusBefore = Number(s.items[String(lotusId)]) || 0;
+  r = call("CSGetLotusReq", { RoleId: userId, ItemId: lotusId, Count: 1, Lotus: {} });
+  assert(Number((first(r).DeltaLotus || {})[String(lotusId)]) === -1, "get lotus delta mismatch");
+  assert(Number(s.items[String(lotusId)]) === lotusBefore + 1, "get lotus did not grant item");
+  r = call("CSGetLotusReq", { RoleId: userId, ItemId: lotusId, Count: 99999, Lotus: {} });
+  assert(Object.keys(first(r).DeltaLotus || {}).length === 0, "get lotus allowed overdraw");
+  r = call("CSGetBlessRecordsReq", { RoleId: userId, BlessType: 1, Cnt: 10 });
+  assert((first(r).BlessingStructList || []).length > 0, "bless records query empty");
+  log("灵池/赐福/莲花：经验与匿名、赐福列表发送/单取/批取、付费记录、转莲花与莲花提取、祝福记录");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });
