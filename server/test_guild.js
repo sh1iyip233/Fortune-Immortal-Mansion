@@ -590,6 +590,34 @@ store.runWithSave(saveKey, function () {
     return store.runWithSave(saveKeyC, function () { return fn(sc); });
   }
 
+  asC(function () { store.save(); });
+
+  // 文本安全 / 推荐邀请 / 仙门内榜
+  r = call("CSGuildCheckTextSafeReq", { Text: "仙门公告内容" });
+  assert(first(r).IsSafe === true && first(r).Text === "仙门公告内容", "guild text safe ok");
+  r = call("CSGuildCheckTextSafeReq", { Text: "x".repeat(400) });
+  assert(first(r).IsSafe === false, "guild text too long rejected");
+  r = call("CSGuildFetchSuggestPlayersReq", {});
+  assert(first(r).Result === 0 && first(r).SuggestPlayers.some(function (x) { return Number(x.RoleId) === userIdC; }), "fetch suggest players");
+  r = call("CSGuildInnerRankingQueryReq", { RankingType: 1 });
+  assert(first(r).RankingInfos.length >= 2 && Number(first(r).RankingInfos[0].RoleSimpleInfo.RoleId) > 0, "guild inner ranking");
+  log("文本安全/推荐邀请/仙门内榜");
+
+  // 域外天魔 Boss：战备/移动/历史/世界伤害排行
+  r = call("CSGvgGuildBossPrepareReq", { Vmid: 1, HardLevel: 2, TimeIdx: 1 });
+  assert(find(r, "SCGvgGuildBossPrepareResp") && Number(s.gvgBoss.hardLevel) === 2, "gvg boss prepare");
+  r = call("CSGvgGuildBossMoveReq", { Vmid: 1, PosX: 10, PosY: 20 });
+  assert(Number(first(r).Vmid) === 1 && Number(s.gvgBoss.posX) === 10, "gvg boss move");
+  s.gvgBoss.totalDamage = 1000000000000;
+  s.gvgBoss.records = [{ roleId: userId, damage: 1000000000000 }];
+  r = call("CSGvgGuildBossHistoryInfoReq", {});
+  assert(Number(first(r).HistoryTotalDamage) === 1000000000000, "gvg boss history info");
+  r = call("CSGvgGuildBossClaimHistoryRewardReq", { RewardIds: [] });
+  assert(first(r).ClaimedRewardIds.length > 0 && Number(first(r).HistoryTotalDamage) === 1000000000000, "gvg boss claim history reward");
+  r = call("CSGvgGuildBossWorldDamageRankReq", { Vwid: 1, StartIdx: 0, Count: 10 });
+  assert(first(r).RankRows.length >= 1 && Number(first(r).SelfGuildRow.Damage) === 1000000000000, "gvg boss world damage rank");
+  log("域外天魔 Boss：战备/移动/历史/历史领奖/世界伤害排行");
+
   // 投票
   r = call("CSCreateGuildVotingReq", { Title: "仙门活动时间", Options: { 1: "周六", 2: "周日" }, EndTime: Math.floor(Date.now() / 1000) + 3600, Multi: 0 });
   let voteInfo = first(r).Info;
@@ -722,7 +750,9 @@ store.runWithSave(saveKey, function () {
     "GuildVoting", "GuildVoteReq", "GuildImpeach", "WorldTree", "GuildDisband",
     "ChangeGuildName", "CustomAuth", "PositionCustomName", "ScheduledInnerNotice",
     "GuildInvitePlayerReq", "GuildViewInvite", "GuildAcceptInvite", "RemKickedNotice", "AlterJoinCond",
-    "GuildChangeSect", "GuildSetInitialSect", "HandleApplyPlayerBatch", "GuildShareReq", "SetWechatInfo"
+    "GuildChangeSect", "GuildSetInitialSect", "HandleApplyPlayerBatch", "GuildShareReq", "SetWechatInfo",
+    "FetchSuggestPlayers", "CheckTextSafe", "InnerRankingQuery", "GvgGuildBossPrepare", "GvgGuildBossMove",
+    "GvgGuildBossHistoryInfo", "GvgGuildBossClaimHistoryReward", "GvgGuildBossWorldDamageRank"
   ];
 
   const targets = Object.keys(proto.byName).filter(function (n) {

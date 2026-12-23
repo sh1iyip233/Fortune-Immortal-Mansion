@@ -730,6 +730,196 @@ function createGuildManage(api, C) {
       g.wechatInfo = info;
       saveAll();
       return [{ name: "SCGuildSetWechatInfoResp", obj: { Result: 0 } }];
+    },
+
+    // ---------------- 邀请扩展：推荐玩家 / 文本安全 / 仙门内榜 ----------------
+    CSGuildFetchSuggestPlayersReq: function (ctx, body) {
+      const s = store.get();
+      const g = C.ensureGuild(s);
+      if (!g) return [{ name: "SCGuildFetchSuggestPlayersResp", obj: { Result: 1, SuggestPlayers: [] } }];
+      const selfId = roleIdOf(s);
+      const memberIds = new Set(membersOf(g, s).map(function (m) { return Number(m.roleId); }));
+      const list = [];
+      let keys = [];
+      try { keys = store.listSaveKeys ? store.listSaveKeys() : []; } catch (e) { keys = []; }
+      keys.forEach(function (key) {
+        if (list.length >= 10) return;
+        let st = null;
+        try { st = store.peekSave ? store.peekSave(key) : null; } catch (e) { st = null; }
+        if (!st || !st.player) return;
+        const rid = Number(st.player.roleId) || 0;
+        if (!rid || rid === selfId || memberIds.has(rid)) return;
+        if (list.some(function (x) { return Number(x.RoleId) === rid; })) return;
+        list.push({
+          RoleId: rid,
+          InviteTimestamp: 0,
+          BattleScore: st.player.combatScore || 1,
+          Name: st.player.name || "道友",
+          Icon: "",
+          LastUpdateTime: Date.now(),
+          IsOnline: false,
+          ProfessionId: Number(st.player.professionId) || 1,
+          SkinList: [],
+          Sex: Number(st.player.sex) === 0 ? 0 : 1,
+          FairyCurrentSkin: {},
+          ReturnActivityEndTimeSec: 0
+        });
+      });
+      return [{ name: "SCGuildFetchSuggestPlayersResp", obj: { Result: 0, SuggestPlayers: list } }];
+    },
+
+    CSGuildCheckTextSafeReq: function (ctx, body) {
+      const text = String((body && body.Text) || "");
+      const limit = Math.max(1, Number(api.config.guildConstant().rule_word_limit) || 300);
+      const bad = /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(text) || text.length > limit;
+      return [{ name: "SCGuildCheckTextSafeResp", obj: { IsSafe: !bad, Text: text } }];
+    },
+
+    CSGuildInnerRankingQueryReq: function (ctx, body) {
+      const s = store.get();
+      const g = C.ensureGuild(s);
+      const type = Number(body && body.RankingType) || 0;
+      if (!g) return [{ name: "SCGuildInnerRankingQueryResp", obj: { RankingInfos: [] } }];
+      ensureManage(g);
+      const rows = membersOf(g, s).map(function (m) {
+        const rid = Number(m.roleId) || 0;
+        const simple = C.memberSimple(g, rid, s);
+        let score = 0;
+        if (type === 1) score = Number(simple.CombatScore) || 0;
+        else if (type === 2) {
+          const p = g.mobilize && g.mobilize.players ? g.mobilize.players[String(rid)] : null;
+          score = Number(p && p.score) || 0;
+        } else {
+          score = (Number(m.weekDonate) || 0) + (Number(simple.CombatScore) || 0);
+        }
+        return { RoleSimpleInfo: simple, Score: score };
+      });
+      rows.sort(function (a, b) { return (b.Score - a.Score) || (Number(a.RoleSimpleInfo.RoleId) - Number(b.RoleSimpleInfo.RoleId)); });
+      return [{ name: "SCGuildInnerRankingQueryResp", obj: { RankingInfos: rows.slice(0, 50) } }];
+    },
+
+    // ---------------- 域外天魔 Boss 扩展：战备/移动/历史/世界伤害排行 ----------------
+    CSGvgGuildBossPrepareReq: function (ctx, body) {
+      const s = store.get();
+      if (!s.gvgBoss || typeof s.gvgBoss !== "object") {
+        s.gvgBoss = { day: "", attacks: 0, totalDamage: 0, maxDamage: 0, hardLevel: 1, hardConfId: 10001, bossId: 20001, claimedRewardIds: [], bonusLevel: 1, bonusProgress: 0, donateCount: 0, records: [] };
+      }
+      const hardLevel = Math.max(1, Number(body && body.HardLevel) || Number(s.gvgBoss.hardLevel) || 1);
+      s.gvgBoss.hardLevel = hardLevel;
+      s.gvgBoss.prepared = true;
+      s.gvgBoss.prepareTimeIdx = Number(body && body.TimeIdx) || 0;
+      s.gvgBoss.prepareVmid = Number(body && body.Vmid) || 0;
+      store.save();
+      return [{ name: "SCGvgGuildBossPrepareResp", obj: {} }];
+    },
+
+    CSGvgGuildBossMoveReq: function (ctx, body) {
+      const s = store.get();
+      const vmid = Number(body && body.Vmid) || 0;
+      if (s.gvgBoss && typeof s.gvgBoss === "object") {
+        s.gvgBoss.posX = Number(body && body.PosX) || 0;
+        s.gvgBoss.posY = Number(body && body.PosY) || 0;
+        s.gvgBoss.moveVmid = vmid;
+        store.save();
+      }
+      return [{ name: "SCGvgGuildBossMoveResp", obj: { Vmid: vmid } }];
+    },
+
+    CSGvgGuildBossHistoryInfoReq: function (ctx, body) {
+      const s = store.get();
+      const b = s.gvgBoss && typeof s.gvgBoss === "object" ? s.gvgBoss : {};
+      return [{
+        name: "SCGvgGuildBossHistoryInfoResp",
+        obj: {
+          HistoryTotalDamage: Number(b.totalDamage) || 0,
+          ClaimedRewardIds: Array.isArray(b.claimedRewardIds) ? b.claimedRewardIds.map(Number) : []
+        }
+      }];
+    },
+
+    CSGvgGuildBossClaimHistoryRewardReq: function (ctx, body) {
+      const s = store.get();
+      if (!s.gvgBoss || typeof s.gvgBoss !== "object") {
+        return [{ name: "SCGvgGuildBossClaimHistoryRewardResp", obj: { ClaimedRewardIds: [], HistoryTotalDamage: 0 } }];
+      }
+      const b = s.gvgBoss;
+      if (!Array.isArray(b.claimedRewardIds)) b.claimedRewardIds = [];
+      const totalDamage = Number(b.totalDamage) || 0;
+      const selfDamage = (b.records || []).filter(function (r) { return Number(r.roleId) === roleIdOf(s); })
+        .reduce(function (a, r) { return a + (Number(r.damage) || 0); }, 0);
+      const requested = Array.isArray(body && body.RewardIds) ? body.RewardIds.map(Number).filter(function (n) { return n > 0; }) : [];
+      const rows = api.config.bossRankRows ? api.config.bossRankRows() : [];
+      const items = [];
+      const candidates = requested.length ? requested : rows.map(function (r) { return Number(r.id) || 0; });
+      candidates.forEach(function (rid) {
+        if (!rid || b.claimedRewardIds.indexOf(rid) >= 0) return;
+        const row = rows.find(function (r) { return Number(r.id) === rid; });
+        if (!row) return;
+        const singleMin = Array.isArray(row.single_damage) ? Number(row.single_damage[0]) : 0;
+        const allianceMin = Array.isArray(row.alliance_damage) ? Number(row.alliance_damage[0]) : 0;
+        let granted = false;
+        if (singleMin > 0 && selfDamage >= singleMin) {
+          C.pairsToItems(row.single_damage_reward || []).forEach(function (it) {
+            if (api.addItem) api.addItem(s, it.ItemId, it.ItemNum);
+            items.push(it);
+          });
+          granted = true;
+        }
+        if (allianceMin > 0 && totalDamage >= allianceMin) {
+          C.pairsToItems(row.alliance_damage_reward || []).forEach(function (it) {
+            if (api.addItem) api.addItem(s, it.ItemId, it.ItemNum);
+            items.push(it);
+          });
+          granted = true;
+        }
+        if (granted) b.claimedRewardIds.push(rid);
+      });
+      if (b.claimedRewardIds.length) store.save();
+      const out = [{
+        name: "SCGvgGuildBossClaimHistoryRewardResp",
+        obj: { ClaimedRewardIds: b.claimedRewardIds.map(Number), HistoryTotalDamage: totalDamage }
+      }];
+      if (items.length && api.itemListPush) out.push(api.itemListPush(s));
+      return out;
+    },
+
+    CSGvgGuildBossWorldDamageRankReq: function (ctx, body) {
+      const s = store.get();
+      const b = s.gvgBoss && typeof s.gvgBoss === "object" ? s.gvgBoss : {};
+      const g = C.ensureGuild(s);
+      const rows = [];
+      if (g) {
+        rows.push({
+          GuildSimpleInfo: {
+            GuildId: Number(g.id) || 0,
+            GuildName: g.name || "",
+            GuildFlagId: Number(g.flag) || 1,
+            GuildFlagColor: Number(g.flagColor) || 0,
+            GuildSimpleName: g.simpleName || String(g.name || "").slice(0, 2),
+            ServerId: Number(s.player && s.player.serverId) || 1,
+            OrgServerId: Number(s.player && s.player.serverId) || 1,
+            GuildLevel: Number(g.level) || 1,
+            GuildSect: Number(g.sectId || g.sect) || 0,
+            GuildBannerColor: Number(g.bannerColor) || 0,
+            CombatScore: Number(g.combat) || 0,
+            Score: Number(b.totalDamage) || 0,
+            Rank: 1
+          },
+          Rank: 1,
+          Damage: Number(b.totalDamage) || 0
+        });
+      }
+      const d = new Date();
+      d.setHours(24, 0, 0, 0);
+      return [{
+        name: "SCGvgGuildBossWorldDamageRankResp",
+        obj: {
+          NextResetTimeMs: d.getTime(),
+          Total: rows.length,
+          RankRows: rows,
+          SelfGuildRow: rows[0] || {}
+        }
+      }];
     }
   };
 
