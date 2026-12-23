@@ -140,6 +140,37 @@ store.runWithSave(saveKey, function () {
     assert(Number(first(r).CanceledBidItem.orderId) === orderId3, "seller cleanup cancel");
   })();
 
+  // ================= 物品交换 =================
+  (function itemExchangeSection() {
+    // 配方 1: old_item [[3,10]] -> transform_item [[3,1]]
+    const before3 = Number(s.items["3"]);
+    let r = call("CSItemExchangeReq", { RoleId: userId, ItemExchangeId: 1, Cnt: 2 });
+    let resp = first(r);
+    assert(Number(resp.Cnt) === 2 && Number(resp.ItemExchangeId) === 1, "item exchange count/id");
+    assert(Number(resp.ItemExchange.Num) === 2 && Number(resp.ItemExchange.CreateUpdateTime) > 0, "item exchange record");
+    assert(Number(s.items["3"]) === before3 - 10 * 2 + 1 * 2, "item exchange consumes and grants");
+    // 查询自己的兑换记录
+    r = call("CSItemExchangeListReq", { RoleId: userId });
+    assert(first(r).RoleId === userId && (first(r).ItemExchanges || []).some(function (e) {
+      return Number(e.ItemExchangeId) === 1 && Number(e.Num) === 2;
+    }), "item exchange list contains record");
+    // 再次兑换同配方累加
+    r = call("CSItemExchangeReq", { RoleId: userId, ItemExchangeId: 1, Cnt: 3 });
+    resp = first(r);
+    assert(Number(resp.Cnt) === 3 && Number(resp.ItemExchange.Num) === 5, "item exchange accumulates Num");
+    // 不存在的配方 / 非法次数被拒绝
+    const before3b = Number(s.items["3"]);
+    r = call("CSItemExchangeReq", { RoleId: userId, ItemExchangeId: 999999, Cnt: 1 });
+    assert(Number(first(r).Cnt) === 0, "unknown exchange recipe rejected");
+    r = call("CSItemExchangeReq", { RoleId: userId, ItemExchangeId: 1, Cnt: 0 });
+    assert(Number(first(r).Cnt) === 0, "zero count exchange rejected");
+    assert(Number(s.items["3"]) === before3b, "failed exchange leaves items");
+    // 查询其他角色的列表（乙尚未兑换 -> 空）
+    r = call("CSItemExchangeListReq", { RoleId: userIdB });
+    assert(first(r).RoleId === userIdB && (first(r).ItemExchanges || []).length === 0, "other role exchange list empty");
+    log("物品交换：配方兑换/扣材料/累加记录/列表查询/非法拒绝");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -150,9 +181,12 @@ store.runWithSave(saveKey, function () {
   } catch (e) {}
 
   // ================= 覆盖审计 =================
-  const kw = ["Bid"];
+  const kw = ["Bid", "ItemExchange"];
   const targets = Object.keys(proto.byName).filter(function (n) {
-    return n.startsWith("CS") && kw.some(function (k) { return n.indexOf(k) >= 0; });
+    if (!n.startsWith("CS")) return false;
+    // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
+    if (n === "CSItemExchangeListResp") return false;
+    return kw.some(function (k) { return n.indexOf(k) >= 0; });
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));

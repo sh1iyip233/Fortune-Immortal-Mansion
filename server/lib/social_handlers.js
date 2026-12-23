@@ -6,13 +6,15 @@
 
 const createCommon = require("./social_common");
 const createAuction = require("./social_auction");
+const createExchange = require("./social_exchange");
 
 function createSocialHandlers(api) {
   if (!api.config) api.config = require("./config");
   if (!api.world) api.world = require("./world_state");
   const C = createCommon(api);
   const modules = [
-    createAuction(api, C)
+    createAuction(api, C),
+    createExchange(api, C)
   ];
   const handlers = {};
   const responseNames = {};
