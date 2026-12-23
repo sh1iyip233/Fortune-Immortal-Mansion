@@ -1,0 +1,36 @@
+"use strict";
+/*
+ * 交易 / 社交扩展子系统聚合器。
+ * 各子系统拆分为 social_*.js，统一挂载到 handlers.js 的显式派发表。
+ */
+
+const createCommon = require("./social_common");
+const createAuction = require("./social_auction");
+
+function createSocialHandlers(api) {
+  if (!api.config) api.config = require("./config");
+  if (!api.world) api.world = require("./world_state");
+  const C = createCommon(api);
+  const modules = [
+    createAuction(api, C)
+  ];
+  const handlers = {};
+  const responseNames = {};
+  modules.forEach(function (mod) {
+    if (mod && mod.handlers) {
+      Object.keys(mod.handlers).forEach(function (k) { handlers[k] = mod.handlers[k]; });
+    }
+    if (mod && mod.responseNames) {
+      Object.keys(mod.responseNames).forEach(function (k) { responseNames[k] = mod.responseNames[k]; });
+    }
+  });
+
+  function loginPushes() {
+    const out = [];
+    return out;
+  }
+
+  return { handlers: handlers, responseNames: responseNames, loginPushes: loginPushes, common: C };
+}
+
+module.exports = createSocialHandlers;

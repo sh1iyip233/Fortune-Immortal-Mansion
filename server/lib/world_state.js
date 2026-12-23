@@ -52,6 +52,18 @@ function defaults() {
     },
     peakArena: {
       cfgs: {}            // cfgId -> shared registration / records / guess pool
+    },
+    transfer: {
+      timeline: null,     // { actStartTimeMs, actTransferStartTimeMs, actEndTimeMs }
+      servers: {},        // serverId -> { autoApprove, julingZhenLvLimit, powerLimit, leftHeadCount, headCountFloor }
+      invites: {},        // targetServerId -> roleId -> { roleId, fromServerId, status, updateTimeMs }
+      applies: {},        // targetServerId -> roleId -> { roleId, name, serverId, combat, status, rejected, updateTimeMs, headCountType }
+      transferred: {}     // roleId -> { roleId, fromServerId, toServerId, timeMs, headCountType }
+    },
+    bid: {
+      nextOrderId: 100001,
+      orders: {},         // orderId -> auction order record
+      pendingCredit: {}   // roleId -> pending seller proceeds
     }
   };
 }
@@ -96,6 +108,16 @@ function load() {
   if (!cached.gvg.alerts || typeof cached.gvg.alerts !== "object") cached.gvg.alerts = {};
   if (!cached.peakArena || typeof cached.peakArena !== "object") cached.peakArena = def.peakArena;
   if (!cached.peakArena.cfgs || typeof cached.peakArena.cfgs !== "object") cached.peakArena.cfgs = {};
+  if (!cached.transfer || typeof cached.transfer !== "object") cached.transfer = def.transfer;
+  const tr = cached.transfer;
+  ["servers", "invites", "applies", "transferred"].forEach(function (k) {
+    if (!tr[k] || typeof tr[k] !== "object") tr[k] = {};
+  });
+  if (!tr.timeline || typeof tr.timeline !== "object") tr.timeline = null;
+  if (!cached.bid || typeof cached.bid !== "object") cached.bid = def.bid;
+  if (!cached.bid.orders || typeof cached.bid.orders !== "object") cached.bid.orders = {};
+  if (!cached.bid.pendingCredit || typeof cached.bid.pendingCredit !== "object") cached.bid.pendingCredit = {};
+  if (!(Number(cached.bid.nextOrderId) >= 100001)) cached.bid.nextOrderId = 100001;
   if (!Number.isFinite(Number(cached.nextId))) cached.nextId = 900001;
   return cached;
 }

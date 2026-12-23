@@ -16387,6 +16387,36 @@ const cross = createCrossHandlers({
 Object.assign(explicit, cross.handlers);
 Object.assign(explicitResponseNames, cross.responseNames);
 
+// 交易 / 社交扩展子系统（拍卖行 / 物品交换 / 红包 / 师徒 / 排行榜高光 /
+// 分享礼包码 / 订阅问卷特权卡 / 邮件扩展）统一挂载。
+const createSocialHandlers = require("./social_handlers");
+const social = createSocialHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  world: world,
+  addItem: addItem,
+  consumeItems: consumeItems,
+  itemListPush: itemListPush,
+  itemListObj: itemListObj,
+  playerCombatScore: playerCombatScore,
+  buildingLevel: buildingLevel,
+  roleSimpleStruct: roleSimpleStruct,
+  applyToOtherPlayer: applyToOtherPlayer,
+  withOtherState: withOtherState,
+  offlinePlayerInfo: offlinePlayerInfo,
+  realRoleEntries: realRoleEntries,
+  realRoleById: realRoleById,
+  guildBasicObj: guildBasicObj,
+  allGuilds: allGuilds,
+  mailListObj: mailListObj,
+  mailNxObj: mailNxObj,
+  mailNxResp: mailNxResp,
+  mailNxNotifyObj: mailNxNotifyObj
+});
+Object.assign(explicit, social.handlers);
+Object.assign(explicitResponseNames, social.responseNames);
+
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {
   if (n.startsWith("SC")) lowerToName.set(n.toLowerCase(), n);
