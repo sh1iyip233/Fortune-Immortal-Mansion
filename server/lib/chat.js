@@ -168,7 +168,7 @@ function makeMessageRecord(sess, channelType, channelId, content, opts) {
     channelType: Number(channelType) || DEFAULT_WORLD_TYPE,
     channelId: String(channelId || ""),
     content: String(content === undefined || content === null ? "" : content),
-    type: Number(o.type) || 0,
+    type: Number(o.type) > 0 ? Number(o.type) : (Number(o.gameType) ? 6 : 1),
     sendLocalTime: Number(o.sendLocalTime) || now,
     senderUserId: Number(sess.roleId),
     gameType: Number(o.gameType) || 0,
@@ -195,7 +195,7 @@ function recordCommonPart(rec) {
     channelType: Number(rec.channelType) || 1,
     channelId: rec.channelId,
     content: rec.content,
-    type: Number(rec.type) || 0,
+    type: Number(rec.type) > 0 ? Number(rec.type) : (Number(rec.gameType) ? 6 : 1),
     sendLocalTime: Number(rec.sendLocalTime) || Number(rec.serverTime) || Date.now(),
     senderUserId: Number(rec.senderUserId),
     gameType: Number(rec.gameType) || 0,
@@ -242,9 +242,12 @@ function senderInfoFromRecord(rec) {
 
 function sendNet(socket, msgId, data, reqId) {
   if (!socket || socket.readyState !== 1) return;
+  // NetMsg push frames must carry reqId=-1 (GlobalConst.PushMsgReqId); the
+  // client treats reqId 0 as a request id and drops unmatched callbacks.
+  if (/Push$/.test(msgId) && (!reqId || reqId > 0)) reqId = -1;
   let buf;
   try {
-    buf = imProto.encodeNet(msgId, data || {}, reqId || 0);
+    buf = imProto.encodeNet(msgId, data || {}, reqId === undefined || reqId === null ? 0 : reqId);
   } catch (e) {
     console.log("[chat] encode failed " + msgId + ": " + e.message);
     return;
@@ -279,7 +282,7 @@ function broadcastMessage(senderSess, senderSocket, rec) {
     if (!other || other.socket === senderSocket) return;
     const isPrivTarget = privRoles.length > 0 && privRoles.indexOf(Number(other.roleId)) >= 0;
     if (!isPrivTarget && !sessionJoinedChannel(other, rec.channelType, rec.channelId)) return;
-    sendNet(other.socket, "NewMessagePush", push, 0);
+    sendNet(other.socket, "NewMessagePush", push, -1);
   });
 }
 
@@ -328,7 +331,12 @@ function handleConnection(socket, request) {
     return;
   }
   const q = urlObj.searchParams;
-  const token = q.get("authorization") || q.get("token") || "";
+  // The client passes the login ChatToken as `Authorization=...` (capital A);
+  // URLSearchParams lookups are case-sensitive, so accept any casing/alias.
+  let token = "";
+  q.forEach(function (value, key) {
+    if (!token && /^(authorization|token)$/i.test(key)) token = value;
+  });
   const info = chatTokens.get(String(token));
   const roleId = Number(q.get("roleId")) || 0;
   const appId = Number(q.get("appId")) || 1;
@@ -370,7 +378,7 @@ function handleConnection(socket, request) {
     uid: roleId,
     clientId: "local-" + roleId,
     connSid: sess.connSid
-  }, 0);
+  }, -1);
 
   // InitPush: world channel (+ guild channels when in a guild)
   const channelList = [{ channelType: DEFAULT_WORLD_TYPE, channelId: worldId }];
@@ -414,7 +422,7 @@ function handleConnection(socket, request) {
     sendUserMap: sendUserMap,
     selfServerUser: sess.serverUserInfo,
     channelSettingMap: {}
-  }, 0);
+  }, -1);
 
   console.log("[chat] connected roleId=" + roleId + " server=" + serverId + " world=" + worldId);
 

@@ -2038,6 +2038,63 @@ function tanbaoInfoObj(s, activityId, ast) {
   };
 }
 
+// ---- activity hall roster ----
+// The official table carries every variant/time window for every server
+// range (220 battle-pass rows, 96 cumulative-charge rows, ...).  The local
+// server keeps every feature reachable regardless of the calendar window,
+// but publishes one representative tab per feature so the client does not
+// render dozens of duplicate/expired tabs (previously 53 tabs in 超值活动).
+const ACT_LOCALIZATION = () => config.rawTable("localization_Chinese") || {};
+// Gacha features whose official rows only target server ranges 1001+.
+// Publish one representative row for each with a matching ServerId so the
+// client can bind it locally.
+const EXTRA_ACTIVITY_ROWS = [1080801, 387, 416, 345]; // corona / pyramid / eggs / fishing
+const PREFERRED_ACTIVITY_ROWS = {
+  15: 9013,   // 累充活动
+  32: 10302,  // 吕洞宾法录 (battle pass)
+  38: 10203,  // 问卦寻仙 (turntable)
+  70: 345,    // 仙府垂钓
+  74: 346,    // 龙宫探宝
+  89: 387,    // 轮回试炼 (pyramid)
+  91: 416,    // 灵兽对对碰 (eggs)
+  97: 1080801 // 庆典转盘 (corona wheel)
+};
+
+function actServerListParts(spec) {
+  return String(spec || "").trim().split(/[;,]/).map(function (p) { return p.trim(); }).filter(Boolean);
+}
+function actCoversServer(spec, sid) {
+  const parts = actServerListParts(spec);
+  if (!parts.length) return true;
+  return parts.some(function (part) {
+    const m = /^(\d+)\s*[-~]\s*(\d+)$/.exec(part);
+    if (m) return sid >= Number(m[1]) && sid <= Number(m[2]);
+    const v = Number(part);
+    return Number.isFinite(v) && v === sid;
+  });
+}
+function actFirstServerId(spec, fallback) {
+  const parts = actServerListParts(spec);
+  for (let i = 0; i < parts.length; i++) {
+    const m = /^(\d+)\s*[-~]\s*(\d+)$/.exec(parts[i]);
+    if (m && Number(m[1]) > 0) return Number(m[1]);
+    const v = Number(parts[i]);
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  return fallback;
+}
+function activityServerIdFor(a, playerServerId) {
+  const sid = Number(playerServerId) || 1;
+  if (!a) return sid;
+  if (actCoversServer(a.server_list, sid)) return sid;
+  return actFirstServerId(a.server_list, sid);
+}
+function activityTabLabel(a) {
+  const loc = ACT_LOCALIZATION();
+  const key = String(a && a.name || "");
+  return String(loc[key] || key || (a && a.activy_id) || "");
+}
+
 function activityInfoPush(s, activityId) {
   const a = activityRowById(activityId);
   if (!a) return null;
@@ -2071,7 +2128,7 @@ function activityInfoObj(s, a, nowSec, overrides) {
     NextRefreshTime: nowSec + 86400,
     ExchangeShop: {},
     IsFinalRewarded: false,
-    ServerId: s.player.serverId
+    ServerId: activityServerIdFor(a, s.player && s.player.serverId)
   };
   if (actType === 97) base.ActCoronaInfo = coronaInfoObj(s, activityId, ast);
   if (actType === 70) base.FishingInfo = fishingInfoObj(s, activityId, ast);
@@ -2095,34 +2152,71 @@ function sevenActivityInfoObj(s, nowSec) {
   });
 }
 
-function activityInfosObj(s, limit) {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const serverId = Number(s.player && s.player.serverId) || 1;
-  const coversServer = function (spec, sid) {
-    const str = String(spec || "").trim();
-    if (!str) return true;
-    return str.split(/[;,]/).some(function (part) {
-      const m = /^(\d+)\s*[-~]\s*(\d+)$/.exec(part.trim());
-      if (m) return sid >= Number(m[1]) && sid <= Number(m[2]);
-      const v = Number(part.trim());
-      return Number.isFinite(v) && v === sid;
-    });
-  };
+function selectedActivityRows(s, serverId) {
+  const rows = config.activities(0).filter(function (a) { return !a.delete; });
+  const extraSet = new Set(EXTRA_ACTIVITY_ROWS);
   // The generic table publishes 108 with ServerId=1, which fails the client's
   // original server_list check (108 covers server range 1226-1396). Replace
   // that entry with the dedicated seven-day payload carrying ServerId=1240 and
   // SevenDaySignInfo so BindOriginActivityOpen accepts it.
-  // Other server-range-specific activities (e.g. 1177-1225) are not sent to
-  // server 1 at all: this cuts the login push from 987 entries (~63KB wire /
-  // ~297KB journal JSON) to ~121 applicable entries.
-  const list = config.activities(0).filter(function (a) {
+  //
+  // Local single-player keeps feature tabs reachable outside their original
+  // calendar window (otherwise an account a few days old sees no gacha/rank
+  // pages at all).  Only one representative per feature is published to avoid
+  // dozens of duplicate 超值活动 tabs.
+  const candidates = rows.filter(function (a) {
     const id = Number(a.activy_id);
-    if (id === SEVEN_DAY_ACTIVITY_ID) return true;
-    return coversServer(a.server_list, serverId);
-  }).map(function (a) {
-    if (Number(a.activy_id) === SEVEN_DAY_ACTIVITY_ID) return sevenActivityInfoObj(s, nowSec);
-    return activityInfoObj(s, a, nowSec);
+    if (id === SEVEN_DAY_ACTIVITY_ID) return false;
+    if (extraSet.has(id)) return true;
+    return actCoversServer(a.server_list, serverId);
   });
+  const byEntrance = new Map();
+  candidates.forEach(function (a) {
+    const ent = Number(a.entrance_id) || 0;
+    if (!byEntrance.has(ent)) byEntrance.set(ent, new Map());
+    const byType = byEntrance.get(ent);
+    const type = Number(a.act_type) || 0;
+    if (!byType.has(type)) byType.set(type, []);
+    byType.get(type).push(a);
+  });
+  const selected = [];
+  byEntrance.forEach(function (byType) {
+    byType.forEach(function (group, type) {
+      const preferredId = PREFERRED_ACTIVITY_ROWS[type];
+      if (preferredId) {
+        const pref = group.find(function (a) { return Number(a.activy_id) === preferredId; });
+        if (pref) { selected.push(pref); return; }
+      }
+      const byLabel = new Map();
+      group.forEach(function (a) {
+        const label = activityTabLabel(a);
+        const prev = byLabel.get(label);
+        if (!prev || Number(a.unlock || 0) < Number(prev.unlock || 0) ||
+            (Number(a.unlock || 0) === Number(prev.unlock || 0) && Number(a.activy_id) < Number(prev.activy_id))) {
+          byLabel.set(label, a);
+        }
+      });
+      if (byLabel.size > 2) {
+        // Many themed variants for one feature (e.g. weekly battle-pass /
+        // cumulative-charge skins): keep just the first one.
+        const first = group.slice().sort(function (a, b) {
+          return Number(a.unlock || 0) - Number(b.unlock || 0) || Number(a.activy_id) - Number(b.activy_id);
+        })[0];
+        if (first) selected.push(first);
+      } else {
+        byLabel.forEach(function (a) { selected.push(a); });
+      }
+    });
+  });
+  return selected;
+}
+
+function activityInfosObj(s, limit) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const serverId = Number(s.player && s.player.serverId) || 1;
+  const selected = selectedActivityRows(s, serverId);
+  const list = [sevenActivityInfoObj(s, nowSec)];
+  selected.forEach(function (a) { list.push(activityInfoObj(s, a, nowSec)); });
   if (limit && list.length > limit) list.length = limit;
   if (!list.some(function (x) { return x.ActivityId === SEVEN_DAY_ACTIVITY_ID; })) {
     list.push(sevenActivityInfoObj(s, nowSec));
@@ -4809,6 +4903,7 @@ function buyGift(body, times, respName) {
   const giftId = Number(body && body.GiftId) || 0;
   const gift = giftId ? config.gift(giftId) : null;
   const items = [];
+  let voucherRechargeGranted = false;
   if (gift && !gift.delete) {
     const price = Number(gift.price) || 0;
     const buyType = Number(gift.buy_type) || 0;
@@ -4830,7 +4925,11 @@ function buyGift(body, times, respName) {
         }
         store.save();
       }
-    } else if (isVoucher) {
+    } else if (isVoucher || isPaid) {
+      // Both voucher-cost gifts (buy_type=0,is_voucher=1) and paid gifts can
+      // be settled with the voucher/代金券 currency when the player has enough;
+      // the client only sends CSBuyGiftRewardReq for a paid gift after its
+      // CheckVoucherBuy() passed (otherwise it goes through CSGMRecharge).
       const constRow = config.constant() || {};
       const voucherItem = Number(constRow.voucher_item) || 1;
       const voucherNumber = Number(constRow.voucher_number) || 1;
@@ -4841,18 +4940,34 @@ function buyGift(body, times, respName) {
       if (okLimit && cost > 0 && have >= cost) {
         s.items[String(voucherItem)] = have - cost;
         if (s.items[String(voucherItem)] <= 0) delete s.items[String(voucherItem)];
-        const res = grantRechargeGift(s, gift, timesN, { payType: "VOUCHER" });
+        const res = grantRechargeGift(s, gift, timesN, { payType: isPaid ? "VOUCHER_PAY" : "VOUCHER" });
         if (res.ok) {
           res.items.forEach(function (r) { items.push(r); });
-          if (res.scoreItems && res.scoreItems.length) store.save();
+          voucherRechargeGranted = true;
         }
         store.save();
       }
     }
-    // Paid gifts (buy_type=1) are only delivered through CSGMRecharge / payment callback.
+    // Paid gifts without enough vouchers go through CSGMRecharge (or the
+    // browser runtime's local payment bridge).
   }
   const out = [{ name: respName, obj: { Items: items, GiftId: giftId } }];
-  if (items.length) out.push(itemListPush(s));
+  if (items.length || voucherRechargeGranted) out.push(itemListPush(s));
+  if (voucherRechargeGranted) {
+    out.push({ name: "SCRechargeCounter", obj: rechargeCounterObj(s) });
+    out.push({ name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } });
+    const actRows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
+    const selectedIds = new Set(selectedActivityRows(s, Number(s.player && s.player.serverId) || 1).map(function (a) { return Number(a.activy_id); }));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const fresh = [];
+    actRows.forEach(function (a) {
+      if (!selectedIds.has(Number(a.activy_id))) return;
+      const ids = activityGiftIds(Number(a.activy_id), Number(a.act_type));
+      if (ids.indexOf(Number(giftId)) < 0) return;
+      fresh.push(activityInfoObj(s, a, nowSec));
+    });
+    if (fresh.length) out.push({ name: "SCNotifyActivityInfo", obj: { Infos: fresh } });
+  }
   return out;
 }
 
@@ -6197,6 +6312,9 @@ const explicit = {
         { name: "SCApprenticeInfo", obj: apprenticeInfoObj(state) },
         { name: "SCRoleShenTongInfo", obj: shenTongInfoObj(state) },
         { name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(state) },
+        // Free rename count: chat's first-open flow prompts SettingNickPop
+        // whenever this is 0 (SCChangeRoleNameCountNotify is the only setter).
+        { name: "SCChangeRoleNameCountNotify", obj: { Count: 1 } },
         { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
         { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
         { name: "SCLoginComplete", obj: {} }
@@ -6258,15 +6376,18 @@ const explicit = {
         }
       });
     }
-    return [{
-      name: "SCReLoginResp",
-      obj: {
-        ReLoginToken: newToken,
-        Nonce: NONCE,
-        RoleId: roleId,
-        ServerId: Number(rec.serverId) || 1
-      }
-    }];
+    return [
+      {
+        name: "SCReLoginResp",
+        obj: {
+          ReLoginToken: newToken,
+          Nonce: NONCE,
+          RoleId: roleId,
+          ServerId: Number(rec.serverId) || 1
+        }
+      },
+      { name: "SCChangeRoleNameCountNotify", obj: { Count: 1 } }
+    ];
   },
 
   CSPrestigeQueryInfoReq: function (ctx, body) {
@@ -6907,6 +7028,7 @@ const explicit = {
     const build = function (st) {
       const p = st.player;
       const g = st.guild || null;
+      const couple = st.couple || {};
       return {
         RoleId: p.roleId,
         Name: p.name,
@@ -6917,11 +7039,19 @@ const explicit = {
         CombatScore: playerCombatScore(st),
         ProfessionId: Number(p.professionId) || 0,
         ServerId: p.serverId,
+        OrgServerId: p.serverId,
         GuildId: g ? g.id : 0,
         GuildName: g ? g.name : "",
         GuildPosition: g ? 1 : 0,
         GuildSimpleName: g ? (g.simpleName || g.name) : "",
-        UserId: p.userId
+        UserId: p.userId,
+        JuLingZhenLevel: buildingLevel(st, 1001),
+        CreateTime: Number(p.createTime) || Number(st.createdAt) || Date.now(),
+        ServerCreateTime: Number(st.createdAt) || Number(p.createTime) || Date.now(),
+        SeasonCreateTimeSec: Math.floor((Number(st.createdAt) || Date.now()) / 1000),
+        CoupleRoleId: Number(couple.partnerRoleId) || 0,
+        LikeCount: Number(st.social && st.social.likeCount) || 0,
+        VipLevel: 0
       };
     };
     const wanted = [];
@@ -7945,11 +8075,14 @@ const explicit = {
     if ((res.items && res.items.length) || (res.scoreItems && res.scoreItems.length)) out.push(itemListPush(s));
     // Push refreshed activity info for activities this gift belongs to.
     const actRows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
+    const selectedIds = new Set(selectedActivityRows(s, Number(s.player && s.player.serverId) || 1).map(function (a) { return Number(a.activy_id); }));
     const fresh = [];
     const nowSec = Math.floor(Date.now() / 1000);
     actRows.forEach(function (a) {
+      if (!selectedIds.has(Number(a.activy_id))) return;
       const ids = activityGiftIds(Number(a.activy_id), Number(a.act_type));
-      if (ids.indexOf(Number(gift.id)) >= 0) fresh.push(activityInfoObj(s, a, nowSec));
+      if (ids.indexOf(Number(gift.id)) < 0) return;
+      fresh.push(activityInfoObj(s, a, nowSec));
     });
     if (fresh.length) out.push({ name: "SCNotifyActivityInfo", obj: { Infos: fresh } });
     return out;

@@ -3905,6 +3905,54 @@
     }, delayMs || 3500);
   }
 
+  // Browser runtime has no WeChat/Tuyoo native pay bridge: the SDK's pay()
+  // never calls back, so paid gifts silently do nothing.  Simulate a local
+  // payment success by sending the same CSGMRecharge the client itself sends
+  // in its GM-pay mode, then invoke the client's pay callback.
+  function patchLocalPay() {
+    if (window.__zhLocalPayPatched || window.__zhLocalPayPending) return;
+    if (typeof System === "undefined" || !System || typeof System.import !== "function") return;
+    window.__zhLocalPayPending = true;
+    System.import("chunks:///_virtual/PlatformInstance.ts").then(function (m) {
+      window.__zhLocalPayPending = false;
+      var pl = m && m.PlatformInstance && m.PlatformInstance.ins();
+      if (!pl || typeof pl.pay !== "function" || pl.__zhLocalPayPatched) return;
+      var orig = pl.pay;
+      pl.pay = function (payType, prodId, prodPrice, prodName, prodCount, prodOrderId, appInfo, extraParams, cb) {
+        try {
+          var info = null;
+          try { info = JSON.parse(String(appInfo || "")); } catch (e) {}
+          var commodityId = info && Number(info.rechargeId) > 0 ? Number(info.rechargeId) : 0;
+          System.import("chunks:///_virtual/GameNet.ts").then(function (gm) {
+            var GN = gm && (gm.GameNet || gm.default);
+            var inst = GN && (GN.Instance || GN.instance || (GN.ins && GN.ins()));
+            var pb = window.pb;
+            if (inst && typeof inst.Send === "function" && pb && pb.CSGMRecharge) {
+              inst.Send(pb.CSGMRecharge.create({
+                GoodsID: String(prodId || ""),
+                Args: String(appInfo || ""),
+                CommodityId: commodityId
+              }));
+            }
+          }).catch(function (e) {
+            console.log("@@ local pay reject fail " + ((e && e.message) || e));
+          });
+          nativeSetTimeout(function () {
+            try { if (typeof cb === "function") cb({ event: "SDK_WX_PAY_SUCCESS" }); } catch (e) {}
+          }, 250);
+        } catch (e) {
+          console.log("@@ local pay bridge failed " + ((e && e.message) || e));
+          try { orig.call(pl, payType, prodId, prodPrice, prodName, prodCount, prodOrderId, appInfo, extraParams, cb); } catch (e2) {}
+        }
+      };
+      pl.__zhLocalPayPatched = true;
+      window.__zhLocalPayPatched = true;
+      console.log("@@ patched PlatformInstance.pay (local simulated recharge)");
+    }).catch(function () {
+      window.__zhLocalPayPending = false;
+    });
+  }
+
   function isLobbyBlockInputBlocking(blkLobby) {
     if (!blkLobby || !blkLobby.activeInHierarchy) return false;
     var comp = null;
@@ -3945,6 +3993,7 @@
           patchRewardItemIcons();
           patchCommonRewardPop();
           patchLoginPanelServerLabel();
+          patchLocalPay();
           dismissStaleDisconnect();
           cleanupLingeringAlertScreen();
 
