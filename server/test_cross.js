@@ -10,6 +10,7 @@
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
+const world = require("./lib/world_state");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -346,11 +347,189 @@ store.runWithSave(saveKey, function () {
   assert(applyD && Number(applyD.ApplyStatus) === 2, "auto approve -> joining immediately");
   log("转服自动审批");
 
+  // ================= S0 飞升 =================
+  r = accA.call("CSS0AscensionRecordReq", { Offset: 0, Limit: 10 });
+  let s0r = first(r);
+  assert(Number(s0r.SelfRank) === 0, "not ascended before free ascension");
+  assert(Array.isArray(s0r.Players), "ascension record players list");
+  r = accA.call("CSS0FreeAscensionReq", {});
+  let asc = first(r);
+  assert(Number(asc.X) > 0 && Number(asc.Y) > 0, "free ascension returns move target");
+  const ascX = Number(asc.X);
+  const ascY = Number(asc.Y);
+  r = accA.call("CSS0FreeAscensionReq", {});
+  assert(Number(first(r).X) === ascX && Number(first(r).Y) === ascY, "free ascension position is stable");
+  r = accA.call("CSS0AscensionRecordReq", { Offset: 0, Limit: 100 });
+  s0r = first(r);
+  assert(Number(s0r.SelfRank) > 0 && Number(s0r.Total) >= 1, "ascension record self rank after ascension");
+  assert((s0r.Players || []).some(function (p) { return Number(p.RoleId) === userId; }), "ascension record includes self");
+  log("S0 飞升记录与免费迁城");
+
+  // ================= S2 资源田 / 势力值 =================
+  const s2w = world.data().s2;
+  const nodeA = 880000000 + (userId % 1000000);
+  const nodeB = nodeA + 100;
+  s2w.occupy = s2w.occupy || {};
+  const seedFields = [2037, 2038, 2039, 2040, 2033, 2034];
+  seedFields.forEach(function (cfgId, i) {
+    const nid = nodeA + i;
+    s2w.occupy[String(nid)] = {
+      persistId: nid,
+      cfgId: cfgId,
+      ownerRoleId: userId,
+      serverId: 1,
+      state: 2,
+      pos: { X: 1184 + i, Y: 914 + i, Vwid: 1 },
+      occupyStartMs: Date.now() - 3600000,
+      occupySuccessTimeMs: Date.now() - 3540000,
+      abandonStartMs: 0,
+      abandonSuccessTimeMs: 0
+    };
+  });
+  s2w.occupy[String(nodeB)] = {
+    persistId: nodeB,
+    cfgId: 2017,
+    ownerRoleId: accB.roleId,
+    serverId: 2,
+    state: 2,
+    pos: { X: 1100, Y: 810, Vwid: 2 },
+    occupyStartMs: Date.now() - 3600000,
+    occupySuccessTimeMs: Date.now() - 3540000,
+    abandonStartMs: 0,
+    abandonSuccessTimeMs: 0
+  };
+  world.save();
+
+  r = accA.call("CSS2ResourceOverviewReq", {});
+  let ov = first(r);
+  assert(Array.isArray(ov.OccupyResList) && ov.OccupyResList.length >= seedFields.length, "resource overview list");
+  let nodeEntry = ov.OccupyResList.find(function (x) { return Number(x.PersistId) === nodeA; });
+  assert(nodeEntry && Number(nodeEntry.State) === 2 && Number(nodeEntry.CfgId) === 2037, "resource overview entry");
+  assert(nodeEntry.Position && Number(nodeEntry.Position.X) > 0 && Number(nodeEntry.Position.Y) > 0, "resource position");
+
+  r = accA.call("CSS2OccupyResAbandonReq", { NodeId: nodeA });
+  r = accA.call("CSS2ResourceOverviewReq", {});
+  ov = first(r);
+  nodeEntry = ov.OccupyResList.find(function (x) { return Number(x.PersistId) === nodeA; });
+  assert(nodeEntry && Number(nodeEntry.State) === 3 && Number(nodeEntry.LastAbandonStartTimeMs) > 0 && Number(nodeEntry.AbandonSuccessTimeMs) > Number(nodeEntry.LastAbandonStartTimeMs), "abandon starts countdown");
+  r = accA.call("CSS2OccupyResCancelAbandonReq", { NodeId: nodeA });
+  r = accA.call("CSS2ResourceOverviewReq", {});
+  ov = first(r);
+  nodeEntry = ov.OccupyResList.find(function (x) { return Number(x.PersistId) === nodeA; });
+  assert(nodeEntry && Number(nodeEntry.State) === 2 && Number(nodeEntry.LastAbandonStartTimeMs) === 0 && Number(nodeEntry.AbandonSuccessTimeMs) === 0, "cancel abandon restores occupied");
+  log("S2 资源田总览/放弃/取消放弃");
+
+  r = accA.call("CSS2GetNearestResourceZoneReq", {});
+  let near = first(r).Pos;
+  assert(near && Number(near.X) > 0 && Number(near.Y) > 0 && Number(near.Vwid) === 1, "nearest resource zone position");
+  log("S2 最近资源区");
+
+  r = accA.call("CSS2ResourcePowerActivityReq", {});
+  let pa = first(r);
+  const expectedPower = 400 * 4 + 350 * 2;
+  assert(Number(pa.Power) === expectedPower, "resource power from occupied fields");
+  assert(Number(pa.PeriodId) >= 1 && Number(pa.EndTimeMs) > Number(pa.StartTimeMs), "resource power period window");
+  assert(Number(pa.NextPeriodId) > 0 && Number(pa.NextEndTimeMs) > Number(pa.NextStartTimeMs), "next resource power period");
+  assert(Array.isArray(pa.RewardedIds) && pa.RewardedIds.length === 0, "no rewards claimed initially");
+
+  r = accA.call("CSS2ResourcePowerRankReq", { Limit: 10 });
+  let pr = first(r);
+  assert(Array.isArray(pr.RankList) && pr.RankList.length >= 1, "resource power rank list");
+  assert(pr.SelfRank && Number(pr.SelfRank.Power) === expectedPower && Number(pr.SelfRank.Rank) >= 1, "resource power self rank");
+  assert(pr.RankList.some(function (x) { return Number(x.RoleId) === userId && Number(x.Power) === expectedPower; }), "self in resource power rank");
+  log("S2 势力值活动与排行");
+
+  r = accA.call("CSS2ResourcePowerRewardReq", { RewardIds: [4] });
+  let pwr = first(r);
+  assert(pwr.Rewards && Object.keys(pwr.Rewards).length > 0, "resource power reward granted");
+  assert((pwr.RewardedIds || []).indexOf(4) >= 0, "rewarded ids updated");
+  assert(find(r, "SCItemListResp"), "item push after power reward");
+  r = accA.call("CSS2ResourcePowerRewardReq", { RewardIds: [4] });
+  pwr = first(r);
+  assert(pwr.Rewards && Object.keys(pwr.Rewards).length === 0, "duplicate power reward rejected");
+  assert((pwr.RewardedIds || []).indexOf(4) >= 0, "rewarded id persists");
+  r = accA.call("CSS2ResourcePowerRewardReq", { RewardIds: [10] });
+  pwr = first(r);
+  assert(Object.keys(pwr.Rewards || {}).length === 0, "power reward below threshold rejected");
+  r = accA.call("CSS2ResourcePowerActivityReq", {});
+  assert((first(r).RewardedIds || []).indexOf(4) >= 0, "activity reflects rewarded ids");
+  log("S2 势力值奖励领取与幂等");
+
+  r = accA.call("CSS2NoviceExploreInfoReq", {});
+  let nv = first(r);
+  assert(nv.IsActive === true && Number(nv.EndTimeSec) > Number(nv.ServerTimeSec), "novice explore active window");
+  assert(Number(nv.FreeMoveCap) >= 1 && Number(nv.FreeMoveRemaining) >= 0, "novice explore free moves");
+  assert(Number(nv.RefundDailyLimit) >= 0 && Number(nv.RefundRemainingToday) >= 0, "novice explore refund info");
+  assert(Number(nv.InstanceStartTimeSec) > 0 && Number(nv.RefundNextResetTimeSec) > 0, "novice explore timestamps");
+  log("S2 新手探索信息");
+
+  // ================= 终赛季预演 =================
+  r = accA.call("CSFinalSeasonPreActInfoReq", {});
+  let pre = first(r);
+  assert(pre.PartServerIds.length === 2 && pre.ServerRankList.length === 2, "pre-act info server list");
+  assert(Number(pre.ActStartTime) < Number(pre.EndTime) && Number(pre.MigrateEndTime) > 0, "pre-act info times");
+  assert(pre.ServerRankList[0].Rank === 1 && pre.ServerRankList[0].Score >= pre.ServerRankList[1].Score, "pre-act server rank ordered");
+
+  r = accA.call("CSFinalSeasonPreActRankListReq", { Type: 3 });
+  let rl = first(r);
+  assert(Number(rl.Type) === 3 && rl.ServerRankList.length === 2 && rl.PlayerRankList.length >= 1, "pre-act rank list server/player");
+  assert(Array.isArray(rl.GuildRankList), "pre-act rank list guild array");
+  assert(rl.PlayerRankList[0].Rank === 1 && rl.PlayerRankList[0].PlayerInfo, "pre-act player rank entry");
+  if (rl.GuildRankList.length) assert(rl.GuildRankList[0].GuildInfo && Number(rl.GuildRankList[0].Rank) === 1, "pre-act guild rank entry");
+
+  r = accA.call("CSFinalSeasonPreActRobBoatRankListReq", { ServerId: 1 });
+  let rob = first(r);
+  assert(Array.isArray(rob.PlayerRankList) && rob.PlayerRankList.length >= 1, "rob boat rank list");
+  assert(rob.SelfScore && rob.SelfScore.PlayerInfo, "rob boat self score");
+  assert(rob.PlayerRankList[0].Rank === 1 && Number(rob.PlayerRankList[0].Score) >= Number(rob.PlayerRankList[rob.PlayerRankList.length - 1].Score), "rob boat rank ordered");
+
+  r = accA.call("CSFinalSeasonPreActScoreBriefListReq", { ServerId: 1 });
+  let br = first(r);
+  assert(br.ServerInfoList.length === 1 && Number(br.ServerInfoList[0].ServerId) === 1, "score brief server container");
+  let briefs = br.ServerInfoList[0].ScoreBriefList;
+  assert(Array.isArray(briefs) && briefs.length >= 1, "score brief list non-empty");
+  assert(briefs.some(function (x) { return Number(x.RankType) === 1 && x.ServerInfo; }), "server score brief");
+  assert(briefs.some(function (x) { return Number(x.RankType) === 3 && x.PlayerInfo && x.PlayerInfo.Attacker; }), "player score brief");
+
+  r = accA.call("CSFinalSeasonPreActScoreDetailsReq", { ServerId: 1 });
+  let det = first(r);
+  assert(Number(det.ServerId) === 1 && Number(det.Score) > 0 && Number(det.Rank) >= 1, "score details server");
+  assert(det.TopPlayer && det.SelfPlayer && det.SelfPlayer.PlayerInfo, "score details top/self player");
+  assert(Array.isArray(det.TopGuild || []) || det.TopGuild === null || !!det.TopGuild, "score details top guild");
+  log("终赛季预演信息/排行/抢船/得分来源/详情");
+
+  r = accA.call("CSFinalSeasonPreActServerVolReq", {});
+  let vol = first(r);
+  assert(vol.ServerVolList.length === 2, "server vol list");
+  assert(Array.isArray(vol.ServerVolList[0].Vol) && vol.ServerVolList[0].Vol.length >= 1, "default initial area ids");
+  r = accA.call("CSFinalSeasonPreActServerVolUpdateReq", { Vol: [101, 102] });
+  assert(r[0].name === "SCFinalSeasonPreActServerVolResp", "vol update response");
+  let selfVol = (first(r).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
+  assert(selfVol && selfVol.Vol.length === 2 && Number(selfVol.Vol[0]) === 101 && Number(selfVol.Vol[1]) === 102 && Number(selfVol.VolResult) === 1, "server vol updated");
+  r = accA.call("CSFinalSeasonPreActServerVolReq", {});
+  selfVol = (first(r).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
+  assert(selfVol && selfVol.Vol.length === 2 && Number(selfVol.VolResult) === 1, "server vol persisted");
+  log("终赛季初始地选择/更新");
+
+  r = accA.call("CSFinalSeasonColdResistInfoReq", {});
+  let cold = first(r);
+  assert(Number(cold.TotalExp) >= 10 && Number(cold.Level) >= 1 && Number(cold.ColdResist) > 0, "cold resist info");
+  r = accA.call("CSFinalSeasonColdResistCatchupPillPreviewReq", { ItemId: 1601 });
+  let pill = first(r);
+  assert(Number(pill.ItemId) === 1601 && pill.CanUse === true && Number(pill.GainExp) === 100, "catchup pill preview");
+  assert(Number(pill.TargetTotalExp) === Number(pill.CurrentTotalExp) + 100, "catchup target exp");
+  assert(Number(pill.TargetLevel) >= Number(pill.CurrentLevel), "catchup target level");
+  assert(Number(pill.CurrentLevel) >= 1 && Number(pill.TargetLevel) >= 1, "catchup levels");
+  log("终赛季冷抗信息与追赶丹药预览");
+
   // ================= 覆盖审计 =================
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     return (/PeakArena|Guess/.test(n)) ||
-      /SeasonServerTransfer|CSSeaonServerTransferConfirm/.test(n);
+      /SeasonServerTransfer|CSSeaonServerTransferConfirm/.test(n) ||
+      /^CSS0/.test(n) ||
+      /^CSS2(OccupyRes|ResourcePower|ResourceOverview|GetNearestResourceZone|NoviceExplore)/.test(n) ||
+      /^CSFinalSeason/.test(n);
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));

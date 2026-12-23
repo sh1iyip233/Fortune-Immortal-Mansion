@@ -7,6 +7,7 @@
 const createCrossCommon = require("./cross_common");
 const createPeakArena = require("./cross_peak_arena");
 const createTransfer = require("./cross_transfer");
+const createSeason = require("./cross_season");
 
 function createCrossHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -14,7 +15,8 @@ function createCrossHandlers(api) {
   const C = createCrossCommon(api);
   const modules = [
     createPeakArena(api, C),
-    createTransfer(api, C)
+    createTransfer(api, C),
+    createSeason(api, C)
   ];
   const handlers = {};
   const responseNames = {};

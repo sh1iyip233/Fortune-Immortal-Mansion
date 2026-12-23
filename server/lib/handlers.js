@@ -3765,7 +3765,7 @@ function selfGuildInfoObj(s) {
     CustomAuthInfo: { IsCustomEdit: false, EnableAuthIds: [] },
     SlgFightMonsterLevel: 0,
     S2ExtraNpcFightMonsterLevel: 0,
-    HasUsedS0FreeAscension: false
+    HasUsedS0FreeAscension: !!(s.cross && s.cross.s0 && (s.cross.s0.freeAscensionUsed || s.cross.s0.ascended))
   };
 }
 
