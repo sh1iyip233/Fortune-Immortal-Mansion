@@ -3912,6 +3912,13 @@
   function patchLocalPay() {
     if (window.__zhLocalPayPatched || window.__zhLocalPayPending) return;
     if (typeof System === "undefined" || !System || typeof System.import !== "function") return;
+    // Wait for the lobby: importing PlatformInstance.ts before the framework
+    // subpackage has finished registering it poisons the module for the Start
+    // scene and breaks the whole boot ("Unable to instantiate PlatformInstance").
+    try {
+      var cc0 = window.cc;
+      if (!cc0 || !cc0.find || !cc0.find("Canvas/Groups/Group-Panel/LobbyPanel")) return;
+    } catch (e) { return; }
     window.__zhLocalPayPending = true;
     System.import("chunks:///_virtual/PlatformInstance.ts").then(function (m) {
       window.__zhLocalPayPending = false;
