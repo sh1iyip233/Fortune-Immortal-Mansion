@@ -14,13 +14,15 @@
 const createCommon = require("./activity_common");
 const createMoneyTree = require("./activity_moneytree");
 const createCiFu = require("./activity_cifu");
+const createOpenBox = require("./activity_openbox");
 
 function createActivityHandlers(api) {
   if (!api.config) api.config = require("./config");
   const C = createCommon(api);
   const modules = [
     createMoneyTree(api, C),
-    createCiFu(api, C)
+    createCiFu(api, C),
+    createOpenBox(api, C)
   ];
 
   const handlers = {};

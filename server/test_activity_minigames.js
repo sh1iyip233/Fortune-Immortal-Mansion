@@ -129,6 +129,43 @@ store.runWithSave(saveKey, function () {
   assert(Number(pushInfo(r, 1080501).CiFuInfo.FuDaiConfigId) === 0, "cifu lucky bag not cleared after cancel");
   log("赐福：免费/付费抽奖、赐福槽购买取消、福袋购买取消、进度档位奖励");
 
+  // ================= 3) 活动开箱/造化莲台（活动 106031，act_type 61）=================
+  s.items["122"] = 10;
+  s.items["2"] = 1000;
+  r = call("CSActivityOpenBoxRefreshReq", { ActivityId: 106031 });
+  assert(Number(s.items["2"]) === 700, "openbox initial refresh should consume 300 refresh item (left=" + s.items["2"] + ")");
+  info = pushInfo(r, 106031);
+  assert(info && info.OpenBoxInfo && (info.OpenBoxInfo.Items || []).length === 9, "openbox info did not seed 9 lotus slots");
+  assert(info.OpenBoxInfo.Items.every(function (it) { return Number(it.ItemId) === 0 && Number(it.RewardConfigId) > 0; }), "openbox slots should be unopened with configured box");
+  let openCount = 0;
+  for (let i = 0; i < 5; i++) {
+    const idx = Number(info.OpenBoxInfo.Items[i].Index);
+    r = call("CSActivityOpenBoxOpenReq", { ActivityId: 106031, Index: idx });
+    assert((first(r).Items || []).length > 0, "openbox open slot " + idx + " gave no reward");
+    info = pushInfo(r, 106031);
+    assert(Number(info.OpenBoxInfo.Items[i].ItemId) > 0, "openbox slot not marked opened");
+    openCount = Number(info.OpenBoxInfo.OpenBoxCount);
+  }
+  assert(openCount === 5, "openbox OpenBoxCount mismatch: " + openCount);
+  // 重复打开同一格不加奖励。
+  r = call("CSActivityOpenBoxOpenReq", { ActivityId: 106031, Index: Number(info.OpenBoxInfo.Items[0].Index) });
+  assert((first(r).Items || []).length === 0, "openbox allowed reopening an opened slot");
+  r = call("CSGetActivityRewardReq", { ActivityId: 106031, RewardId: 5 });
+  assert((first(r).Items || []).length > 0, "openbox progress reward 5 not granted");
+  r = call("CSGetActivityRewardReq", { ActivityId: 106031, RewardId: 5 });
+  assert((first(r).Items || []).length === 0, "openbox progress reward granted twice");
+  // 未开启满 9 格仍需消耗刷新道具；刷新后重置 9 格但保留累计进度。
+  r = call("CSActivityOpenBoxRefreshReq", { ActivityId: 106031 });
+  assert(Number(s.items["2"]) === 400, "openbox second refresh cost mismatch: " + s.items["2"]);
+  info = pushInfo(r, 106031);
+  assert(info.OpenBoxInfo.Items.every(function (it) { return Number(it.ItemId) === 0; }), "openbox refresh did not reset slots");
+  assert(Number(info.OpenBoxInfo.OpenBoxCount) === 5, "openbox refresh lost cumulative open count");
+  // 刷新道具不足时拒绝。
+  s.items["2"] = 100;
+  r = call("CSActivityOpenBoxRefreshReq", { ActivityId: 106031 });
+  assert(Number(s.items["2"]) === 100, "openbox refresh consumed item without enough cost");
+  log("活动开箱：9格初始化、开格发奖与累计进度、重复开格拒绝、刷新扣道具与重置、进度档位奖励");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });
