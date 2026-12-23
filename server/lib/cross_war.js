@@ -768,6 +768,51 @@ function createCrossWar(api, C) {
       return out;
     },
 
+    CSQueryHdBossDefenderDetailReq: function (ctx, body) {
+      const s = store.get();
+      const now = C.nowMs();
+      advanceThroneBoss(now);
+      const w = warWorld();
+      if (!w.throneBoss.hdBossDefends || typeof w.throneBoss.hdBossDefends !== "object") {
+        w.throneBoss.hdBossDefends = {};
+      }
+      const id = C.num(body && body.NodeId) || (880601 + C.serverIdOf(s));
+      const key = String(id);
+      let node = w.throneBoss.hdBossDefends[key];
+      if (!node || typeof node !== "object") {
+        const constRow = C.table("slg_mapgameplay_s0_tbmgs0constant")[0] || {};
+        const positions = String(constRow.final_boss_battle_position || "12;12|22;12|22;22|12;22")
+          .split("|").map(function (p) { return p.split(";").map(C.num); });
+        const idx = Math.abs(id) % Math.max(1, positions.length);
+        const pos = positions[idx] || [12, 12];
+        node = {
+          nodeId: id,
+          serverId: C.serverIdOf(s),
+          posX: C.num(pos[0], 12),
+          posY: C.num(pos[1], 12),
+          nodeType: 41,
+          garrisonRoleIds: [],
+          updateMs: now
+        };
+        w.throneBoss.hdBossDefends[key] = node;
+      }
+      if (!Array.isArray(node.garrisonRoleIds)) node.garrisonRoleIds = [];
+      const roleIds = roleIdsForGarrison(node, s, false);
+      const armies = armyEntriesForRoles(roleIds, node.posX, node.posY);
+      const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
+      if (!players.length) players.push(C.roleSimple(s));
+      node.updateMs = now;
+      C.saveWorld();
+      return [C.buildResponse("SCQueryHdBossDefenderDetailResp", {
+        NodeId: node.nodeId,
+        PosX: node.posX,
+        PosY: node.posY,
+        NodeType: node.nodeType,
+        ArmyInfos: armies,
+        PlayerInfos: players
+      })];
+    },
+
     CSQueryThroneBossEvilDefendDetailReq: function (ctx, body) {
       const s = store.get();
       const now = C.nowMs();

@@ -555,6 +555,12 @@ store.runWithSave(saveKey, function () {
   assert(ed.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "evil defend includes self");
   assert(Number(ed.ArmyInfos[0].OwnerId) > 0 && Number(ed.ArmyInfos[0].EndX) > 0, "evil defend army progress fields");
 
+  r = accA.call("CSQueryHdBossDefenderDetailReq", { NodeId: 880601 });
+  let hdd = first(r);
+  assert(Number(hdd.NodeId) === 880601 && Number(hdd.PosX) > 0 && Number(hdd.PosY) > 0 && Number(hdd.NodeType) === 41, "hd boss defender header");
+  assert(Array.isArray(hdd.ArmyInfos) && hdd.ArmyInfos.length >= 1, "hd boss defender armies");
+  assert(Array.isArray(hdd.PlayerInfos) && hdd.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "hd boss defender players");
+
   r = accA.call("CSQueryCapturePointGarrisonDetailReq", { NodeId: 980001 });
   let cg = first(r);
   assert(Number(cg.NodeId) === 980001 && Number(cg.PosX) > 0 && Number(cg.PosY) > 0 && Number(cg.NodeType) === 35, "capture point detail header");
@@ -623,7 +629,7 @@ store.runWithSave(saveKey, function () {
       /^CSS0/.test(n) ||
       /^CSS2(OccupyRes|ResourcePower|ResourceOverview|GetNearestResourceZone|NoviceExplore)/.test(n) ||
       /^CSFinalSeason/.test(n) ||
-      /ThroneBoss|CapturePointGarrison|FetchGvGBubbleInfo/.test(n);
+      /ThroneBoss|HdBossDefender|CapturePointGarrison|FetchGvGBubbleInfo/.test(n);
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
