@@ -3002,6 +3002,9 @@ function advanceArmies(s, now) {
 }
 
 function tick() {
+  try {
+    if (typeof cross !== "undefined" && cross && typeof cross.tickWorld === "function") cross.tickWorld();
+  } catch (e) {}
   const s = store.get();
   if (!s || !s.slg) return [];
   return advanceArmies(s, Date.now());

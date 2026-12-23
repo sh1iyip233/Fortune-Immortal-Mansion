@@ -522,6 +522,99 @@ store.runWithSave(saveKey, function () {
   assert(Number(pill.CurrentLevel) >= 1 && Number(pill.TargetLevel) >= 1, "catchup levels");
   log("终赛季冷抗信息与追赶丹药预览");
 
+  // ================= 跨服通信：王座 Boss / 守军服务端权威模拟 =================
+  delete world.data().throneBoss;
+  r = accA.call("CSHdThroneBossGameDataReq", {});
+  let hd = first(r);
+  assert(Number(hd.Vwid) === 1, "hd boss data vwid");
+  assert(hd.EvilLayerInfo && hd.EvilLayerInfo.ArmyEvilLayers && Object.keys(hd.EvilLayerInfo.ArmyEvilLayers).length >= 1, "evil layers populated");
+  assert(hd.ArmyEvilLayers && Object.keys(hd.ArmyEvilLayers).length >= 1, "top-level evil layers");
+  assert(Number(hd.LastReduceEvilTimeMs) > 0 && hd.EvilLayerInfo.ArmyLastRefreshMs && Object.keys(hd.EvilLayerInfo.ArmyLastRefreshMs).length >= 1, "evil layer timestamps");
+  let bossStatusFrame = find(r, "SCThroneBossStatusNtf");
+  assert(bossStatusFrame && typeof bossStatusFrame.obj.IsAlive === "boolean", "throne boss status frame");
+  assert(Number(bossStatusFrame.obj.BattleStartTimeMs) > 0 && Number(bossStatusFrame.obj.ParticipateCount) >= 1, "throne boss status counters");
+  const boss1 = world.data().throneBoss.bosses["1"];
+  assert(boss1 && boss1.frames.length >= 1 && boss1.currentHp < boss1.maxHp && boss1.totalSoldierLoss > 0, "boss simulation advanced");
+  assert(Number(boss1.phaseId) >= 1 && Number(boss1.phaseId) <= 3 && Number(boss1.metaId) > 0, "boss phase/meta");
+  assert(find(r, "SCThroneBossBatchDamageNtf") !== undefined, "boss batch damage frame");
+
+  const framesBefore = boss1.frames.length;
+  const hpBefore = boss1.currentHp;
+  boss1.lastUpdateMs = Date.now() - 3000;
+  r = accA.call("CSHdThroneBossGameDataReq", {});
+  const bossAfter = world.data().throneBoss.bosses["1"];
+  assert(bossAfter.frames.length > framesBefore || bossAfter.alive === false, "boss advances on tick");
+  assert(bossAfter.currentHp < hpBefore || bossAfter.alive === false, "boss hp drops on tick");
+  log("王座 Boss 战况/邪恶能量层/逐 tick 掉血");
+
+  r = accA.call("CSQueryThroneBossEvilDefendDetailReq", { NodeId: 880502 });
+  let ed = first(r);
+  assert(Number(ed.NodeId) === 880502 && Number(ed.PosX) > 0 && Number(ed.PosY) > 0 && Number(ed.NodeType) === 43, "evil defend detail header");
+  assert(Array.isArray(ed.ArmyInfos) && ed.ArmyInfos.length >= 1, "evil defend armies");
+  assert(Array.isArray(ed.PlayerInfos) && ed.PlayerInfos.length >= 1, "evil defend players");
+  assert(ed.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "evil defend includes self");
+  assert(Number(ed.ArmyInfos[0].OwnerId) > 0 && Number(ed.ArmyInfos[0].EndX) > 0, "evil defend army progress fields");
+
+  r = accA.call("CSQueryCapturePointGarrisonDetailReq", { NodeId: 980001 });
+  let cg = first(r);
+  assert(Number(cg.NodeId) === 980001 && Number(cg.PosX) > 0 && Number(cg.PosY) > 0 && Number(cg.NodeType) === 35, "capture point detail header");
+  assert(Array.isArray(cg.ArmyInfos) && cg.ArmyInfos.length >= 1, "capture point armies");
+  assert(Array.isArray(cg.PlayerInfos) && cg.PlayerInfos.length >= 1, "capture point players");
+  assert(cg.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "capture point includes self");
+
+  r = accA.call("CSFetchGvGBubbleInfoReq", {});
+  let bubble = first(r);
+  assert(bubble.ThroneBossInfo && Number(bubble.ThroneBossInfo.TotalLineCount) >= 1, "throne boss bubble line count");
+  assert(Array.isArray(bubble.MingxiaoInfos) && bubble.MingxiaoInfos.length >= 2, "mingxiao bubble infos");
+  assert(bubble.MingxiaoInfos.every(function (x) { return Number(x.RegionId) > 0 && Number(x.TotalDefendCount) >= 1; }), "mingxiao defend counts");
+  log("王座守军/占领点驻防/跨服气泡");
+
+  // ================= 跨服通信：跨服战场多账号实时匹配 =================
+  const bw = world.data().battlefield;
+  if (bw && bw.groups) { delete bw.groups["2"]; delete bw.groups["3"]; }
+  const BFG = 2;
+  r = accA.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: BFG });
+  assert(first(r).SelfInfo && Number(first(r).SelfInfo.SignupStatus) === 1, "battlefield A signup");
+  r = accB.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: BFG });
+  assert(first(r).SelfInfo && Number(first(r).SelfInfo.SignupStatus) === 1, "battlefield B signup");
+  const bfGroup = world.data().battlefield.groups[String(BFG)];
+  const bfMatch = bfGroup.matches.find(function (m) {
+    return (Number(m.leftRoleId) === userId && Number(m.rightRoleId) === accB.roleId) ||
+      (Number(m.leftRoleId) === accB.roleId && Number(m.rightRoleId) === userId);
+  });
+  assert(bfMatch && Number(bfMatch.status) === 1, "two local accounts matched in real time");
+  assert(Array.isArray(bfMatch.frames) && bfMatch.frames.length === 5, "match simulated frames");
+  assert(bfGroup.logs.some(function (l) { return l.Args && l.Args.indexOf("跨服匹配成功") >= 0; }), "match success log");
+
+  r = accA.call("CSQueryBattleFieldRecordDetailReq", { RecordId: bfMatch.id });
+  let bfDetail = first(r);
+  assert(bfDetail.RecordSimple && Number(bfDetail.RecordSimple.RecordId) === Number(bfMatch.id), "battlefield record detail match");
+  assert(bfDetail.SelfRankList.some(function (x) { return Number(x.RoleSimple.RoleId) === userId; }), "record detail self account");
+  assert(bfDetail.SelfRankList.some(function (x) { return Number(x.RoleSimple.RoleId) === accB.roleId; }), "record detail opponent account");
+  assert(bfDetail.EnemyRankList.length >= 1, "record detail enemy list");
+
+  r = accA.call("CSQueryBattleFieldHistoryRecordReq", {});
+  assert(first(r).RecordList.some(function (x) { return Number(x.RecordId) === Number(bfMatch.id); }), "battlefield history includes match");
+
+  bfMatch.endMs = Date.now() - 1;
+  store.runWithSave(saveKey, function () { handlers.tick(); });
+  assert(Number(bfMatch.status) === 2 && Number(bfMatch.winnerRoleId) > 0, "tick resolves battlefield match");
+  assert(bfGroup.logs.some(function (l) { return l.Args && l.Args.indexOf("战斗结束") >= 0; }), "match end log");
+  const winnerSn = bfGroup.signups[String(bfMatch.winnerRoleId)];
+  assert(winnerSn && Number(winnerSn.score) > Number(winnerSn.combat), "winner gains battlefield score");
+
+  // 单人匹配超时后镜像补位，保证单机也能完成战斗
+  const accE = makeAccount("u_" + (979000000 + Math.floor(Math.random() * 1000000)) + "_s_2", 2, "战场戊");
+  r = accE.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: 3 });
+  const bfGroup3 = world.data().battlefield.groups["3"];
+  let eMatch = bfGroup3.matches[bfGroup3.matches.length - 1];
+  assert(eMatch && Number(eMatch.status) === 0, "single player enters matching queue");
+  store.runWithSave(accE.key, function () { eMatch.endMs = Date.now() - 1; handlers.tick(); });
+  assert(Number(eMatch.status) === 1 && Number(eMatch.rightRoleId) < 0 && eMatch.frames.length === 5, "timeout fills mirror opponent");
+  store.runWithSave(accE.key, function () { eMatch.endMs = Date.now() - 1; handlers.tick(); });
+  assert(Number(eMatch.status) === 2 && Number(eMatch.winnerRoleId) !== 0, "mirror match resolves");
+  log("跨服战场多账号实时匹配/镜像补位/结算");
+
   // ================= 覆盖审计 =================
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
@@ -529,7 +622,8 @@ store.runWithSave(saveKey, function () {
       /SeasonServerTransfer|CSSeaonServerTransferConfirm/.test(n) ||
       /^CSS0/.test(n) ||
       /^CSS2(OccupyRes|ResourcePower|ResourceOverview|GetNearestResourceZone|NoviceExplore)/.test(n) ||
-      /^CSFinalSeason/.test(n);
+      /^CSFinalSeason/.test(n) ||
+      /ThroneBoss|CapturePointGarrison|FetchGvGBubbleInfo/.test(n);
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));

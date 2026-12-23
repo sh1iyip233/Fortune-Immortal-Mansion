@@ -8,6 +8,7 @@ const createCrossCommon = require("./cross_common");
 const createPeakArena = require("./cross_peak_arena");
 const createTransfer = require("./cross_transfer");
 const createSeason = require("./cross_season");
+const createWar = require("./cross_war");
 
 function createCrossHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -16,7 +17,8 @@ function createCrossHandlers(api) {
   const modules = [
     createPeakArena(api, C),
     createTransfer(api, C),
-    createSeason(api, C)
+    createSeason(api, C),
+    createWar(api, C)
   ];
   const handlers = {};
   const responseNames = {};
@@ -28,7 +30,11 @@ function createCrossHandlers(api) {
       Object.keys(mod.responseNames).forEach(function (k) { responseNames[k] = mod.responseNames[k]; });
     }
   });
-  return { handlers: handlers, responseNames: responseNames, common: C };
+  const war = modules[3];
+  function tickWorld() {
+    try { if (war && typeof war.tickWorld === "function") war.tickWorld(); } catch (e) {}
+  }
+  return { handlers: handlers, responseNames: responseNames, common: C, tickWorld: tickWorld };
 }
 
 module.exports = createCrossHandlers;
