@@ -16,6 +16,7 @@ const createMoneyTree = require("./activity_moneytree");
 const createCiFu = require("./activity_cifu");
 const createOpenBox = require("./activity_openbox");
 const createBomb = require("./activity_bomb");
+const createMonopoly = require("./activity_monopoly");
 
 function createActivityHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -24,7 +25,8 @@ function createActivityHandlers(api) {
     createMoneyTree(api, C),
     createCiFu(api, C),
     createOpenBox(api, C),
-    createBomb(api, C)
+    createBomb(api, C),
+    createMonopoly(api, C)
   ];
 
   const handlers = {};

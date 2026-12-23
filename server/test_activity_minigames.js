@@ -231,6 +231,46 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length === 0 && Number(s.items["123456"]) === 3, "bomb combine unknown item consumed inventory");
   log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成");
 
+  // ================= 5) 大富翁（活动 107011，act_type 63）=================
+  s.items["990033"] = 100;
+  s.items["990034"] = 100;
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 0 });
+  resp = first(r);
+  assert((resp.Logs || []).length === 1, "monopoly roll returned no logs");
+  let log0 = resp.Logs[0];
+  assert(Number(log0.FromPos) === 1 && Number(log0.FinalPos) >= 2 && Number(log0.FinalPos) <= 7, "monopoly first roll position mismatch");
+  assert(Number(log0.DicePoint) >= 1 && Number(log0.DicePoint) <= 6, "monopoly dice out of range");
+  assert(Number(log0.TotalMoved) === Number(log0.DicePoint), "monopoly TotalMoved mismatch");
+  assert(Number(s.items["990033"]) === 99, "monopoly did not consume cost1 dice item");
+  info = pushInfo(r, 107011);
+  assert(info && info.MonopolyInfo && Number(info.MonopolyInfo.CurrentPos) === Number(log0.FinalPos), "monopoly info CurrentPos mismatch");
+  assert((info.MonopolyInfo.BlockExp || []).length === 27, "monopoly BlockExp array length should be 27");
+  assert(Number(info.MonopolyInfo.TotalDiceCount) === 1 && Number(info.MonopolyInfo.TotalMoved) === Number(log0.TotalMoved), "monopoly total dice/moved mismatch");
+  // 使用固定点数骰子（cost2）走 6 点。
+  const posBeforeFixed = Number(info.MonopolyInfo.CurrentPos);
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 6 });
+  log0 = first(r).Logs[0];
+  assert(Number(log0.DicePoint) === 6, "monopoly fixed dice point not honored");
+  assert(Number(log0.FinalPos) === ((posBeforeFixed - 1 + 6) % 26) + 1, "monopoly fixed roll position mismatch");
+  assert(Number(s.items["990034"]) === 99, "monopoly did not consume cost2 fixed dice item");
+  // 越过起点（从 25 掷 5 点 -> 过起点回到 4 并触发 PassingGo）。
+  s.activities["107011"].data.monopoly.currentPos = 25;
+  const beforeEndReward = Number(s.items["2"]) || 0;
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 5 });
+  log0 = first(r).Logs[0];
+  assert(Number(log0.FinalPos) === 4, "monopoly wrap final pos mismatch: " + log0.FinalPos);
+  assert((log0.Rewards || []).some(function (rw) { return rw.PassingGo === true && (rw.Items || []).length > 0; }), "monopoly passing-go reward missing");
+  assert(Number(s.items["2"]) > beforeEndReward, "monopoly passing-go end_reward not granted");
+  // 多次掷骰累积 TotalMoved 并领取进度档位奖励（100 步 -> 80007 x10）。
+  for (let i = 0; i < 20; i++) r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 6 });
+  info = pushInfo(r, 107011);
+  assert(info && Number(info.MonopolyInfo.TotalMoved) >= 100, "monopoly TotalMoved below 100: " + (info && info.MonopolyInfo.TotalMoved));
+  r = call("CSGetActivityRewardReq", { ActivityId: 107011, RewardId: 100 });
+  assert((first(r).Items || []).length > 0, "monopoly progress reward 100 not granted");
+  r = call("CSGetActivityRewardReq", { ActivityId: 107011, RewardId: 100 });
+  assert((first(r).Items || []).length === 0, "monopoly progress reward granted twice");
+  log("大富翁：随机/固定骰子扣道具、环形前进与过起点奖励、格子经验/抽奖/事件落档、进度档位奖励");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });
