@@ -9,7 +9,8 @@
     "test:social": "node test_social.js",
     "test:activities": "node test_activities.js",
     "test:chat": "node test_chat.js",
-    "test:world": "node test_world.js"
+    "test:world": "node test_world.js",
+    "test:growth": "node test_growth.js"
   },
   "keywords": [],
   "author": "",

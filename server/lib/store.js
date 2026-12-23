@@ -41,9 +41,28 @@ function sandboxMode() {
 
 function atomicWriteJson(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = filePath + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), "utf8");
-  fs.renameSync(tmp, filePath);
+  const tmp = filePath + "." + process.pid + "." + Date.now() + ".tmp";
+  const payload = JSON.stringify(obj, null, 2);
+  fs.writeFileSync(tmp, payload, "utf8");
+  // Windows 上目标文件偶尔被安全软件/索引器短暂占用导致 rename EPERM；
+  // 重试几次并回退到覆盖写入，避免一次失败就丢失整轮进度。
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch (e) {
+      if (attempt === 3) {
+        try {
+          fs.writeFileSync(filePath, payload, "utf8");
+          try { fs.unlinkSync(tmp); } catch (e2) {}
+          return;
+        } catch (e3) {
+          try { fs.unlinkSync(tmp); } catch (e4) {}
+          throw e3;
+        }
+      }
+    }
+  }
 }
 
 function parseSaveKey(saveKey) {

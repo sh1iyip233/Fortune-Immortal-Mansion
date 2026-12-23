@@ -1377,6 +1377,41 @@ function fairyListObj(s) {
       Gears3: (s.gears || []).filter(function (g) {
         return Number(g.fairyCfgId) === Number(f.cfgId);
       }).map(function (g) { return gear3ListObj({ gears: [g] })[0]; }),
+      HonorLvl: Number(f.honorLvl) || 0,
+      FairyRealm: {
+        Id: Number(f.realm) || 1,
+        Exp: Number(f.realmExp) || 0,
+        TuPoPillCnt: Number(f.tuPoPillCnt) || 0,
+        PillBonusRate: Number(f.pillBonusRate) || 0,
+        FailBonusRate: Number(f.failBonusRate) || 0,
+        FailCnt: Number(f.failCnt) || 0
+      },
+      FairyTalent: {
+        TreeType: Number(f.talentTree) || 1,
+        UsedTokens: Number(f.talentUsedTokens) || 0,
+        LeftTokens: Number(f.talentLeftTokens) || 0,
+        TalentNodes: (function () {
+          const m = {};
+          Object.keys(f.talentNodes || {}).forEach(function (k) {
+            const v = f.talentNodes[k];
+            m[Number(k)] = (v && typeof v === "object")
+              ? { Lv: Number(v.lv) || 0, SkillId: Number(v.skillId) || 0 }
+              : { Lv: Number(v) || 0, SkillId: 0 };
+          });
+          return m;
+        })(),
+        TalentCp: (Number(f.talentUsedTokens) || 0) * 1000
+      },
+      FairyWeapon: Number(f.weaponCfgId) > 0 ? {
+        CfgId: Number(f.weaponCfgId),
+        EnhLevel: Number(f.weaponEnhLevel) || 1,
+        Combat: 0,
+        Skill: f.weaponSkill || {},
+        BattleSkill: f.weaponBattleSkill || {}
+      } : {},
+      CurrentSkinId: Number(f.currentSkinId) || 0,
+      SkinIds: Array.isArray(f.skinIds) ? f.skinIds.map(Number) : [],
+      CurrentCamp: Number(f.camp) || 0,
       Combat: playerCombatScore(s)
     };
   });
@@ -2335,9 +2370,13 @@ function marchTravelMs(fromX, fromY, toX, toY) {
 // Army strength is derived from the player's real progression (fairies, gear,
 // artifacts, pets), so world-map fights settle against what the player owns.
 function playerCombatScore(s) {
-  let score = 1500 + (Number(s.player.level) || 1) * 200;
+  let score = 1500 + (Number(s.player.level) || 1) * 200 + Math.max(0, (Number(s.player.realm) || 1) - 1) * 150;
   (s.fairies || []).forEach(function (f) {
     score += (Number(f.level) || 1) * 150 + (Number(f.star) || 1) * 40;
+    score += Math.max(0, (Number(f.realm) || 1) - 1) * 80;
+    score += (Number(f.honorLvl) || 0) * 50;
+    score += (Number(f.talentUsedTokens) || 0) * 30;
+    if (Number(f.weaponCfgId) > 0) score += (Number(f.weaponEnhLevel) || 1) * 40;
   });
   (s.gears || []).forEach(function (g) {
     // Only equipped gear contributes to combat power, so putting gear on / off
@@ -3603,6 +3642,9 @@ function petListObj(s) {
       Level: p.level || 1,
       Realm: p.realm || 1,
       RefineAttrs: p.refine || {},
+      PendingRefineAttrs: p.pendingRefine || {},
+      SkillCooldownEndAt: Number(p.skillCooldownEndAt) || 0,
+      SkillBuffEndAt: Number(p.skillBuffEndAt) || 0,
       Power: p.power || 0
     };
   });
@@ -6317,6 +6359,7 @@ const explicit = {
         { name: "SCChangeRoleNameCountNotify", obj: { Count: 1 } },
         { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
         { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
+        ...growth.loginPushes(state),
         { name: "SCLoginComplete", obj: {} }
       ];
     });
@@ -16208,6 +16251,49 @@ const explicitResponseNames = {
   CSMail2ReadReq: "SCMail2OperateResp",
   CSTaskSubmitItemsReq: "SCTaskTaskSubmitItemsResp"
 };
+
+// 核心养成 / 主线后段子系统（主角/弟子成长、天赋神通天书法宝、丹房、渡劫、
+// 编队与战斗队列、装备与至宝、仙友养成、宠物与弟子社交）统一挂载到显式派发表。
+const createGrowthHandlers = require("./growth_handlers");
+const growth = createGrowthHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  addItem: addItem,
+  consumeItems: consumeItems,
+  itemListObj: itemListObj,
+  itemListPush: itemListPush,
+  roleInfo: roleInfo,
+  rolePropsObj: rolePropsObj,
+  playerCombatScore: playerCombatScore,
+  buildingInfoObj: buildingInfoObj,
+  buildingLevel: buildingLevel,
+  evaluateTasks: evaluateTasks,
+  taskChangedPush: taskChangedPush,
+  ensureShentong: ensureShentong,
+  shenTongInfoObj: shenTongInfoObj,
+  apprenticeInfoObj: apprenticeInfoObj,
+  apprenticeObj: apprenticeObj,
+  repairApprentices: repairApprentices,
+  buildDiscipleFromConfig: buildDiscipleFromConfig,
+  discipleConfigById: discipleConfigById,
+  fairyListObj: fairyListObj,
+  fairyCfgById: fairyCfgById,
+  gearObj: gearObj,
+  gearListObj: gearListObj,
+  gear3ListObj: gear3ListObj,
+  gearCfgById: gearCfgById,
+  gearAttrsFor: gearAttrsFor,
+  artifactListObj: artifactListObj,
+  petListObj: petListObj,
+  itemConfigById: itemConfigById,
+  firstNumeric: firstNumeric,
+  bumpCounter: bumpCounter,
+  pveStageBattleBundle: pveStageBattleBundle,
+  battleStageObj: battleStageObj
+});
+Object.assign(explicit, growth.handlers);
+Object.assign(explicitResponseNames, growth.responseNames);
 
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {

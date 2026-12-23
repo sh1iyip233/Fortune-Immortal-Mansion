@@ -86,6 +86,16 @@
     - **冲榜**：`CSQueryActivityRankList` / `CSQuerySelfActivityRankInfoReq` 合并本服真实账号与本地榜单对手；`CSQueryActivityGrandPrizeInfoReq` 返回真实结构；
     - **战令**：`CSActivityBattlePassBuyCounterReq` 识别已购战令、`CSGetBpActivityRewardReq` 按经验领取免费/付费奖励轨道。
   - **活动大厅**：登录推送 `SCNotifyAllActivityInfo`（取自官方 `activity_control_tbactivityopen`，带开放时间），“超值活动”等页签不再空白。
+  - **核心养成 / 主线后段**（`server/lib/growth_*.js`，已接入显式派发与登录推送）：
+    - 主角成长：`CSRoleRealmUpReq`、`CSRoleLevelUp`、`CSMainRoleEatPillReq`、`CSAppRealmCdSpeedUpReq`、`CSRoleCombat`，按 `newrolev2_tbrolerealm` / `major_tbmajorlevel` / 丹药道具 `func_type` 推进并解锁神通；
+    - 弟子养成：`CSApprenticeEatPillReq`、`CSApprenticeEatPillOneKeyReq`、`CSApprenticeBatchRealmUpReq`、`CSApprenticeExtendLifeReq`、`CSApprenticeGetLvUpItemReq`、`CSApprenticeLotteryReq`；
+    - 仙途天赋/神通/天书/羁绊：`CSPlayerPath*`（天赋树加点/重置/重选/灵药宴/送丹）、`CSRoleShenTong*`（初始化/升级/装备/卸下）、`CSSutra*` 与 `CSRoleSutra*`（槽位/升级/抽取/经书/碎片合成）、`CSVinculo*`（激活/加经验）；
+    - 丹房/炼丹：`CSQueryAlchimiaInfoReq(V2)`、`CSStartAlchimiaReq`、`CSAlchimiaSpeedUpReq`、`CSRecieveAlchimiaRewardReq`、`CSAlchimiaExecReq`、`CSAlchimiaPreviewReq`、`CSCancelAlchimiaReq`、`CSFixAlchimiaReq`、`CSUseFormulationItemReq`；
+    - 渡劫：`CSDuJieWorldStartReq`、`CSDuJieFinishedReq`、`CSQuerySelfBuildingDuJieReq`、`CSHelpBuidlingDuJieReq`、`CSGetBuildingDuJieReward`、`CSGuildBuildingDuJieListReq`；
+    - 编队/战前布阵/战斗队列：`CSBattleFormation*`（含 SLG/多编队与同步）、`CSFightQueue*`（查询/出击/加速/召回/重算/编辑）、`CSBattlePVPStartReq`、`CSBattleStageSimulateBattleReq`、`CSGetBattleStageChapterRewardReq`、`CSBattleStageGetPassedBattleRewardReq`；
+    - 装备与法宝深化：`CSGearEnhanceReq`、`CSGearForgeReq`、`CSGearReforgeReq`、`CSGearLockReq`、`CSFaBao*`（信息/升级/宝石/皮肤精炼与切换）、`CSZhiBao*`（信息/升级/充能/使用/抽取）；
+    - 仙友后续养成：`CSFairyTalent*`、`CSFairyWeaponQuery`、`CSInitFairyWeapon`、`CSEnhFairyWeapon`、`CSFairySkillUp`、`CSFairyRealm*`、`CSFairyHonorLvlUpgradeReq`、`CSFairyChangeCampReq`、`CSFairySleepwalk*`、`CSResetFairyReq` 及皮肤/碎片/一键穿脱装备；
+    - 宠物与弟子社交：`CSPetSkillUseReq`、`CSPetPatrol*`、`CSPetGuildTreasure*`、`CSPetReplaceRefineReq`、`CSDiscipleLettersReq`、`CSDiscipleReadLetterReq`、`CSDiscipleFriend*`、`CSDiscipleLoyaltyInfoReq`、`CSDiscipleCollection*`、`CSDiscipleHelpsReq` / `CSDiscipleAnswerHelpReq`。
   - **杂项**：`CSUpdateKVStorageReq`（客户端设置持久化）、`CSFightQueueEnergyRecoverReq`（体力随时间恢复）、`CSLatency`、`CSGetRecentRechargeOrderReq`、`CSCPSQueryRewardInfo`、`CSZcdsRewardTake` 等均有明确处理。
 - 对其余 `CS*` 请求：按命名规则自动匹配对应的 `SC*` 响应，返回**类型正确的空响应**，避免客户端回调超时；无对应响应的（GM/通知类）记录日志不回复。所有请求/响应写入 `server/logs/requests.jsonl`，可用于核对客户端实际调用面。
 - 所有响应逐帧串行发送（等待上一帧刷出）；支持延迟推送（世界地图节点必须等客户端切换场景后才能被接收）。
@@ -181,6 +191,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
+- `node test_growth.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖主角/弟子成长、仙途天赋、神通/天书/羁绊、丹房炼丹、渡劫、布阵/战斗队列/PVP/模拟战/章节奖励、装备/法宝/至宝、仙友后续养成、宠物扩展与弟子社交全部目标协议（输出 `ALL GROWTH / PROGRESSION CHECKS PASSED`）。
 - `node test_world.js`：三个账号（server 1 x2 + server 2 x1）验证 GVG 任务/挖掘、联盟集结创建/加入/加速/取消、城池增援驻防、仙门互助、跨服王座匹配/榜/战况/国王任命/奖励、赛季道统/S2 交换/赛季队伍（输出 `ALL WORLD / CROSS-SERVER REGRESSION CHECKS PASSED`）。
 - `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
