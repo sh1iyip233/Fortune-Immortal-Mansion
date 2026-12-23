@@ -6,13 +6,15 @@
 
 const createCrossCommon = require("./cross_common");
 const createPeakArena = require("./cross_peak_arena");
+const createTransfer = require("./cross_transfer");
 
 function createCrossHandlers(api) {
   if (!api.config) api.config = require("./config");
   if (!api.world) api.world = require("./world_state");
   const C = createCrossCommon(api);
   const modules = [
-    createPeakArena(api, C)
+    createPeakArena(api, C),
+    createTransfer(api, C)
   ];
   const handlers = {};
   const responseNames = {};

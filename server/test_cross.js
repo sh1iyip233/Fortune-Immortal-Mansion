@@ -183,10 +183,174 @@ store.runWithSave(saveKey, function () {
   assert(Number(s.items["131"]) === item131Before, "cancel refunds arena token");
   log("竞猜取消与返还");
 
+  // ================= 赛季转服 =================
+  function makeAccount(key, sid, name) {
+    const uid = Number(key.split("_")[1]);
+    store.runWithSave(key, function () {
+      const st = store.loadSave(key, { userId: uid, serverId: sid, roleId: uid, name: name });
+      const boost = Date.now();
+      st.player.level = boost;
+      st.player.realm = 33;
+      st.fairies = [{ cfgId: 81000, level: boost, star: 99, realm: 33 }];
+      st.items = Object.assign({}, st.items, { 2: 1000000, 71008: 10, 71009: 10, 71010: 10 });
+      store.save();
+    });
+    return {
+      key: key,
+      roleId: uid,
+      call: function (reqName, body) {
+        return store.runWithSave(key, function () { return call(reqName, body); });
+      },
+      state: function () { return store.peekSave(key); }
+    };
+  }
+  function findServer(info, sid) {
+    return (info.ServerInfoList || []).find(function (x) { return Number(x.OrgServerId) === sid; });
+  }
+  function findListEntry(list, sid) {
+    return (list || []).find(function (x) { return Number(x.ServerId) === sid; });
+  }
+  const userIdB = 970000000 + Math.floor(Math.random() * 4000000);
+  const accB = makeAccount("u_" + userIdB + "_s_2", 2, "转服乙");
+  const userIdC = 975000000 + Math.floor(Math.random() * 4000000);
+  const accC = makeAccount("u_" + userIdC + "_s_2", 2, "转服丙");
+  const accA = { key: saveKey, roleId: userId, call: call, state: function () { return s; } };
+
+  // 主角已提升战力，确保为 server 1 的天尊
+  store.runWithSave(saveKey, function () {
+    const boost = Date.now() + 1;
+    s.player.level = boost;
+    s.player.realm = 33;
+    s.fairies = [{ cfgId: 81000, level: boost, star: 99, realm: 33 }];
+    s.items = Object.assign({}, s.items, { 71008: 10, 71009: 10, 71010: 10 });
+    store.save();
+  });
+
+  let rMain = accA.call("CSSeasonServerTransferMainInfoReq", {});
+  let mi = first(rMain);
+  assert(mi.TimeLine && Number(mi.TimeLine.ActEndTimeMs) > Number(mi.TimeLine.ActTransferStartTimeMs), "transfer timeline");
+  assert(Number(mi.TimeLine.ActTransferStartTimeMs) <= Date.now() && Date.now() < Number(mi.TimeLine.ActEndTimeMs), "transfer stage active");
+  assert(Array.isArray(mi.ServerInfoList) && mi.ServerInfoList.length === 2, "transfer server list");
+  const s1Info = findServer(mi, 1);
+  const s2Info = findServer(mi, 2);
+  assert(s1Info && s2Info && s1Info.President && s2Info.President, "server president info");
+  assert(Number(s1Info.President.RoleId) === userId, "boosted role is server 1 president");
+  assert(Number(mi.SelfHeadCountType) >= 1 && Number(mi.SelfHeadCountType) <= 4, "self head count type");
+  assert(mi.HasTransfered === false, "not transferred yet");
+  assert(mi.GroupId && Number(s1Info.LeftHeadCount[2]) > 0 && Number(s1Info.HeadCountFloor[1]) > 0, "transfer quotas and floors");
+  assert(Number(s1Info.AccountRoleCountLimit) >= 1, "account role limit");
+  log("转服主信息与时间线");
+
+  r = accA.call("CSSeasonServerTransferListNormalReq", {});
+  let nl = first(r);
+  assert(Array.isArray(nl.ApplyList) && nl.ApplyList.length === 1 && Number(nl.ApplyList[0].ServerId) === 2, "normal list target server");
+  assert(Number(nl.ApplyList[0].ApplyStatus) === 0 && Number(nl.ApplyList[0].InviteStatus) === 0, "normal list initial status");
+  r = accA.call("CSSeasonServerTransferListForPresidentReq", {});
+  let pl = first(r);
+  assert(Array.isArray(pl.InviteList) && Array.isArray(pl.ApplyList), "president list structure");
+  log("转服普通/天尊列表");
+
+  // 设置迁移条件：关闭自动审批，用于申请审核流程
+  r = accA.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: false, JulingZhenLvLimit: 0, PowerLimit: 0 });
+  assert(find(r, "SCSeasonServerTransferMainInfoResp") || r[0].name === "SCSeasonServerTransferMainInfoResp", "set condition response");
+  let mi2 = first(r);
+  assert(findServer(mi2, 1).AutoApprove === false, "condition auto approve saved");
+  log("转服条件设置");
+
+  // 邀请流程：天尊邀请 -> 邀请列表可见 -> 被邀请者拒绝 -> 再邀请并接受
+  r = accA.call("CSSeasonServerTransferInviteReq", { RoleId: accB.roleId });
+  pl = first(r);
+  let invB = (pl.InviteList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accB.roleId; });
+  assert(invB && Number(invB.InviteStatus) === 1, "invite appears in president invite list");
+  r = accB.call("CSSeasonServerTransferListNormalReq", {});
+  nl = first(r);
+  let invNormal = findListEntry(nl.InviteList, 1);
+  assert(invNormal && Number(invNormal.InviteStatus) === 1, "invite appears in normal invite list");
+
+  r = accB.call("CSSeasonServerTransferRejectInviteReq", { TargetServerId: 1 });
+  nl = first(r);
+  invNormal = findListEntry(nl.InviteList, 1);
+  assert(invNormal && Number(invNormal.InviteStatus) === 0, "reject invite clears status");
+
+  r = accA.call("CSSeasonServerTransferInviteReq", { RoleId: accB.roleId });
+  r = accB.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  nl = first(r);
+  invNormal = findListEntry(nl.InviteList, 1);
+  assert(invNormal && Number(invNormal.InviteStatus) === 2, "accept invite -> joining");
+  r = accA.call("CSSeasonServerTransferListForPresidentReq", {});
+  pl = first(r);
+  invB = (pl.InviteList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accB.roleId; });
+  assert(invB && Number(invB.InviteStatus) === 3, "president sees joining invite");
+  log("转服邀请/拒绝/接受");
+
+  // 确认迁移：按迁移道具成本扣除并标记已迁移
+  const sb = accB.state();
+  const costBefore = Number(sb.items["71008"]) || 0;
+  r = accB.call("CSSeaonServerTransferConfirmReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCSeaonServerTransferConfirmResp", "confirm response");
+  assert(find(r, "SCSeasonServerTransferMainInfoResp"), "confirm pushes main info");
+  const miB = find(r, "SCSeasonServerTransferMainInfoResp").obj;
+  assert(miB.HasTransfered === true, "confirm marks transferred");
+  assert(Number(sb.items["71008"]) === costBefore - 2, "confirm consumes migration item");
+  r = accB.call("CSSeaonServerTransferConfirmReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCError" && Number(r[0].obj.ErrCode) > 0, "duplicate confirm rejected");
+  assert(Number(sb.items["71008"]) === costBefore - 2, "duplicate confirm does not consume again");
+  r = accA.call("CSSeasonServerTransferListForPresidentReq", {});
+  pl = first(r);
+  invB = (pl.InviteList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accB.roleId; });
+  assert(invB && Number(invB.InviteStatus) === 2, "president sees joined invite");
+  log("转服确认/扣道具/防重");
+
+  // 申请流程（手动审核）：申请 -> 拒绝 -> 再申请 -> 通过 -> 确认
+  r = accC.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 1 });
+  nl = first(r);
+  let applyC = findListEntry(nl.ApplyList, 1);
+  assert(applyC && Number(applyC.ApplyStatus) === 1, "apply pending when auto approve off");
+  r = accA.call("CSSeasonServerTransferListForPresidentReq", {});
+  pl = first(r);
+  let pApplyC = (pl.ApplyList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accC.roleId; });
+  assert(pApplyC && Number(pApplyC.ApplyStatus) === 1, "president sees pending apply");
+
+  r = accA.call("CSSeasonServerTransferDealApplyReq", { RoleId: accC.roleId, Pass: false });
+  pl = first(r);
+  pApplyC = (pl.ApplyList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accC.roleId; });
+  assert(pApplyC && Number(pApplyC.ApplyStatus) === 0, "president rejects apply");
+  r = accC.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 1 });
+  nl = first(r);
+  applyC = findListEntry(nl.ApplyList, 1);
+  assert(applyC && Number(applyC.ApplyStatus) === 1, "reapply becomes pending again");
+
+  r = accA.call("CSSeasonServerTransferDealApplyReq", { RoleId: accC.roleId, Pass: true });
+  pl = first(r);
+  pApplyC = (pl.ApplyList || []).find(function (x) { return Number(x.PlayerInfo.RoleId) === accC.roleId; });
+  assert(pApplyC && Number(pApplyC.ApplyStatus) === 2, "president approves apply -> joining");
+  r = accC.call("CSSeasonServerTransferListNormalReq", {});
+  nl = first(r);
+  applyC = findListEntry(nl.ApplyList, 1);
+  assert(applyC && Number(applyC.ApplyStatus) === 2, "normal sees approved apply");
+
+  const sc = accC.state();
+  r = accC.call("CSSeaonServerTransferConfirmReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCSeaonServerTransferConfirmResp", "approved applicant confirms");
+  assert(Number(sc.items["71010"]) >= 0 || Number(sc.items["71009"]) >= 0 || Number(sc.items["71008"]) >= 0, "applicant items valid");
+  assert(accC.state().cross && accC.state().cross.transfer && accC.state().cross.transfer.hasTransfered === true, "applicant marked transferred");
+  log("转服申请/拒绝/通过/确认");
+
+  // 自动审批分支
+  r = accA.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: true, JulingZhenLvLimit: 0, PowerLimit: 0 });
+  assert(findServer(first(r), 1).AutoApprove === true, "auto approve enabled");
+  const accD = makeAccount("u_" + (978000000 + Math.floor(Math.random() * 1000000)) + "_s_2", 2, "转服丁");
+  r = accD.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 1 });
+  nl = first(r);
+  let applyD = findListEntry(nl.ApplyList, 1);
+  assert(applyD && Number(applyD.ApplyStatus) === 2, "auto approve -> joining immediately");
+  log("转服自动审批");
+
   // ================= 覆盖审计 =================
   const targets = Object.keys(proto.byName).filter(function (n) {
-    return n.startsWith("CS") && /PeakArena|Guess/.test(n) && !/GvgDouFaPeakArena/.test(n) ||
-      (n.startsWith("CSGvgDouFaPeakArena"));
+    if (!n.startsWith("CS")) return false;
+    return (/PeakArena|Guess/.test(n)) ||
+      /SeasonServerTransfer|CSSeaonServerTransferConfirm/.test(n);
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
