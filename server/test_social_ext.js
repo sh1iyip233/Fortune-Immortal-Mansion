@@ -391,9 +391,9 @@ store.runWithSave(saveKey, function () {
     s.player.realm = 31;
     sb.player.realm = 11;
     s.arena = s.arena || {};
-    s.arena.score = 12345;
+    s.arena.score = 900000001;
     sb.arena = sb.arena || {};
-    sb.arena.score = 54321;
+    sb.arena.score = 900000002;
 
     // 排行榜主列表
     let r = call("CSLeaderboardListReq", {});
@@ -442,7 +442,7 @@ store.runWithSave(saveKey, function () {
     assert(Number(first(r).RoleId) === userId && fightList.length >= 2, "fight rank list entries");
     const fA = fightList.find(function (e) { return Number(e.RoleSimple && e.RoleSimple.RoleId) === userId; });
     const fB = fightList.find(function (e) { return Number(e.RoleSimple && e.RoleSimple.RoleId) === userIdB; });
-    assert(fA && fB && Number(fA.CurScore) === 12345 && Number(fB.CurScore) === 54321, "fight rank scores");
+    assert(fA && fB && Number(fA.CurScore) === 900000001 && Number(fB.CurScore) === 900000002, "fight rank scores");
     assert(Number(fB.CurRank) < Number(fA.CurRank), "fight rank higher score ranks first");
     for (let i = 1; i < fightList.length; i++) {
       assert(Number(fightList[i].CurRank) === Number(fightList[i - 1].CurRank) + 1, "fight rank contiguous");
@@ -621,6 +621,132 @@ store.runWithSave(saveKey, function () {
     log("订阅/问卷/特权卡/每日VIP：订阅与奖励记录/开关/信息流订阅/问卷领奖/特权卡试用与每日奖励/VIP每日礼包");
   })();
 
+  // ================= 邮件扩展 =================
+  (function mailExtensionSection() {
+    const now = Date.now();
+    function seedMail(uid, channel, mailType, cfgId, attachments, createOffset, readStatus, extra) {
+      return Object.assign({
+        mailUid: uid,
+        mailId: uid,
+        channel: channel,
+        mailType: mailType,
+        cfgId: cfgId,
+        senderId: 0,
+        senderName: channel === 1 ? "系统" : (channel === 2 ? "公告" : "战报"),
+        readStatus: readStatus || 0,
+        attachStatus: 0,
+        delStatus: 0,
+        title: "邮件" + uid,
+        content: "内容" + uid,
+        attachments: attachments || {},
+        createTime: now + createOffset,
+        expireTime: now + 86400 * 1000 + createOffset,
+        contentArgs: "{}"
+      }, extra || {});
+    }
+    s.mails = [
+      seedMail(5001, 1, 1, 4001, { "3": 50 }, 1),
+      seedMail(5002, 2, 2, 4001, {}, 2),
+      seedMail(5003, 3, 3, 4001, { "4": 20 }, 3),
+      seedMail(5004, 1, 1, 4001, {}, 4),
+      seedMail(5006, 3, 3, 4001, {}, 5),
+      seedMail(5007, 2, 2, 4001, {}, 6),
+      seedMail(5008, 1, 1, 4001, { "3": 5 }, 7)
+    ];
+
+    // Mail2 查询列表 / 内容
+    let r = call("CSMail2QueryMailIds", { Mail2Type: 1 });
+    let ids = first(r).MailIds || [];
+    assert(Number(first(r).Mail2Type) === 1 && ids.indexOf(5001) >= 0 && ids.indexOf(5004) >= 0 && ids.indexOf(5008) >= 0, "mail2 query ids type 1");
+    assert(ids.indexOf(5002) < 0 && ids.indexOf(5003) < 0 && ids.indexOf(5006) < 0, "mail2 query ids filters channel/type");
+    r = call("CSMail2QueryMailContent", { Mail2Type: 1, MailIds: [5001] });
+    let contents = first(r).Mails || [];
+    assert(Number(first(r).Mail2Type) === 1 && contents.length === 1, "mail2 query content count");
+    assert(Number(contents[0].MailId) === 5001 && contents[0].Title === "邮件5001" && Number(contents[0].Attachments["3"]) === 50, "mail2 query content fields");
+    assert(typeof contents[0].ContentArgs === "string" && !!JSON.parse(contents[0].ContentArgs), "mail2 content args valid json");
+
+    // 旧版邮件已读 + Mail2 一键已读
+    r = call("CSMailReadReq", { RoleId: userId, MailIds: [5001] });
+    assert((first(r).MailIds || []).indexOf(5001) >= 0, "legacy mail read response");
+    assert(Number(s.mails.find(function (m) { return m.mailUid === 5001; }).readStatus) === 1, "legacy mail marked read");
+    r = call("CSMail2ReadReq", { Mail2Type: 1, IsOneKey: true });
+    let readIds = first(r).OpRespMailIds || [];
+    assert(readIds.indexOf(5004) >= 0 && readIds.indexOf(5001) < 0, "mail2 read reports changed ids");
+    assert(Number(s.mails.find(function (m) { return m.mailUid === 5004; }).readStatus) === 1, "mail2 one-key read applied");
+
+    // 旧版领取附件（不自动删除）
+    const item3Before = Number(s.items["3"]) || 0;
+    r = call("CSReceiveMailAttachmentReq", { RoleId: userId, MailIds: [5001], AutoDelete: false });
+    let claimed = first(r).Mails || [];
+    assert(claimed.some(function (m) { return Number(m.MailId) === 5001; }), "receive attachment returns updated mail");
+    assert(Number(s.items["3"]) === item3Before + 50, "receive attachment grants items");
+    let m5001 = s.mails.find(function (m) { return m.mailUid === 5001; });
+    assert(Number(m5001.attachStatus) === 1 && Number(m5001.delStatus) === 0, "receive attachment marks claimed");
+    r = call("CSReceiveMailAttachmentReq", { RoleId: userId, MailIds: [5001], AutoDelete: false });
+    assert(Number(s.items["3"]) === item3Before + 50, "receive attachment duplicate grants nothing");
+
+    // 旧版删除：有未领取附件的邮件不可删
+    r = call("CSMailDeleteReq", { RoleId: userId, MailIds: [5002, 5003] });
+    let delIds = first(r).MailIds || [];
+    assert(delIds.indexOf(5002) >= 0 && delIds.indexOf(5003) < 0, "legacy mail delete skips unclaimed attachment");
+    assert(Number(s.mails.find(function (m) { return m.mailUid === 5002; }).delStatus) === 1, "legacy mail delete applied");
+    assert(Number(s.mails.find(function (m) { return m.mailUid === 5003; }).delStatus) === 0, "unclaimed mail kept");
+
+    // Mail2 一键删除（跳过未领取附件） + 一键领取附件
+    r = call("CSMail2DeleteReq", { Mail2Type: 1, IsOneKey: true });
+    delIds = first(r).OpRespMailIds || [];
+    assert(delIds.indexOf(5001) >= 0 && delIds.indexOf(5004) >= 0 && delIds.indexOf(5008) < 0, "mail2 delete skips unclaimed");
+    r = call("CSMail2TakeAttachReq", { Mail2Type: 1, IsOneKey: true });
+    let tookIds = first(r).OpRespMailIds || [];
+    assert(tookIds.indexOf(5008) >= 0, "mail2 take attach claims remaining");
+    assert(Number(s.items["3"]) === item3Before + 55, "mail2 take attach adds attachment items");
+    // 全频道一键领取（含战报 5003 的附件）
+    const item4Before = Number(s.items["4"]) || 0;
+    r = call("CSMail2TakeAttachReq", { Mail2Type: 0, IsOneKey: true });
+    assert((first(r).OpRespMailIds || []).indexOf(5003) >= 0, "mail2 take all channels");
+    assert(Number(s.items["4"]) === item4Before + 20, "mail2 take attach battle items");
+
+    // 客户端标记
+    r = call("CSSetMailClientFlagReq", { RoleId: userId, MailFlags: { "4001": 7 } });
+    let flagged = first(r).Mails || [];
+    assert(flagged.some(function (m) { return Number(m.MailId) === 5006 && Number(m.ClientFlag) === 7; }), "mail client flag set");
+
+    // NX 分享邮件 + 他人邮件查询（含荒原战争分享数据）
+    s.pve = s.pve || {};
+    s.pve.barrenZoneWar = {
+      selectRegionId: 3,
+      personalEvents: [{ RoundId: 2, EventType: 1, Result: 1, EventTimeMs: now, Score: 70 }]
+    };
+    call("CSMailNxShareMail", { ShareMailUids: [5006] });
+    let br2 = asB(function () {
+      return call("CSMailNxQueryOtherMail", { QueryRoleId: userId, QueryMailUids: [5006] });
+    });
+    let otherMails = first(br2).Mails || [];
+    assert(otherMails.length === 1 && Number(otherMails[0].MailUId) === 5006 && otherMails[0].IsShared === true, "nx other mail share info");
+    let sharedBytes = otherMails[0].ComplextLoadBytes;
+    assert(sharedBytes && sharedBytes.length > 0, "nx other mail complex bytes present");
+    let decodedShare = proto.decodeMessage("SCBarrenZoneWarPersonalEventRecordResp", Buffer.from(sharedBytes));
+    assert(Number(decodedShare.RegionId) === 3 && (decodedShare.EventInfos || []).length === 1 && Number(decodedShare.EventInfos[0].Score) === 70, "nx shared barren war record decodes");
+
+    // NX 战报按标记查询
+    r = call("CSMailNxQueryWarReportByFlags", { SubType: 1 });
+    let wr = first(r);
+    assert(Number(wr.SubType) === 1 && (wr.MailIds || []).indexOf(5006) >= 0 && wr.Mails["5006"], "nx war report subtype 1 includes mail");
+    assert((wr.MailCfgIds || []).indexOf(4001) >= 0, "nx war report cfg ids");
+    r = call("CSMailNxQueryWarReportByFlags", { SubType: 99 });
+    assert((first(r).MailIds || []).length === 0, "nx war report unmatched subtype empty");
+
+    // 公告邮件投票
+    r = call("CSMailNoticeVoteReq", { MailId: 5007, VoteType: 1 });
+    let vote = first(r);
+    assert(Number(vote.MailId) === 5007 && Number(vote.UpvoteCount) === 1 && Number(vote.Voted) === 1, "notice mail upvote");
+    r = call("CSMailNoticeVoteReq", { MailId: 5007, VoteType: 2 });
+    assert(Number(first(r).UpvoteCount) === 1 && Number(first(r).DownvoteCount) === 0 && Number(first(r).Voted) === 1, "notice mail duplicate vote ignored");
+    r = call("CSMailNoticeVoteReq", { MailId: 5007, VoteType: 0 });
+    assert(Number(first(r).UpvoteCount) === 1 && Number(first(r).Voted) === 1, "notice mail vote query");
+    log("邮件扩展：Mail2查询/已读/删除/领附件、旧邮件已读删除领附件、客户端标记、NX分享与战报查询、公告投票");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -640,12 +766,17 @@ store.runWithSave(saveKey, function () {
     "Leaderboard", "FightRankList", "HighLight",
     "ShareActionReq", "ReadShareContent", "GiftCode",
     "Subscribe", "Survey", "PrivilegeCard", "DailyVip"];
-  const targets = Object.keys(proto.byName).filter(function (n) {
+  const mailTargets = [
+    "CSMail2QueryMailIds", "CSMail2QueryMailContent", "CSMail2ReadReq", "CSMail2DeleteReq", "CSMail2TakeAttachReq",
+    "CSReceiveMailAttachmentReq", "CSMailDeleteReq", "CSMailReadReq", "CSSetMailClientFlagReq",
+    "CSMailNxQueryOtherMail", "CSMailNxQueryWarReportByFlags", "CSMailNxShareMail", "CSMailNoticeVoteReq"
+  ];
+  const targets = Array.from(new Set(Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
     if (n === "CSItemExchangeListResp") return false;
     return kw.some(function (k) { return n.indexOf(k) >= 0; });
-  });
+  }).concat(mailTargets)));
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
   const untested = targets.filter(function (n) { return !called.has(n); });
