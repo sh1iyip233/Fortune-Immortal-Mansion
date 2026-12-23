@@ -28,7 +28,12 @@
   - **灵根试炼（灵根碑 8001）**：建成 8001 后候补池 `BuildingApprentices` 自动产生 2 名候选弟子；`CSApprenticeRecruitReq` 招募入职、`CSApprenticeDismissReq`/`CSApprenticeBatchDismissReq` 拒绝，均推送增量 `SCApprenticeUpdate` 并计入任务 30014“招募或拒绝弟子”次数，候补池自动补充。
   - **仙友唤灵与养成**：`CSFairyLotteryV2`/`CSFairyLotteryV3` 从 `character_tbfairy` 奖池真实抽取仙友（重复转碎片），`SCFairyQuery` 下发 `BattleSkillIds/BattleSkillLvs`、`Attrs`；`CSFairyLevelUp` 按 `character_tbfairylevel` 扣除修为 80001 升级。
   - **PVE 讨伐战斗**：`CSBattleStageStartReq` 构造完整 `BattleStructV2`（我方出阵仙友含 BattleSkillIds/Attrs、怪物组/场景来自 `barrier_tbbarrier`），客户端本地战斗后 `CSFightCheckReq` 结算，服务端回 `SCFightResultRespV2` + `SCBattleStagePassResp`、推进 `battle.stage/pass` 并按 `barrier.rewards` 发奖（含修为 80001），任务 6001 随之推进。
-  - **聊天**：IM 握手与发送确认（原版聊天由外部 IM 承载，这里本地应答保证流程可用）。
+  - **聊天（本地 IM 服务器）**：服务端在 `ws://<host>:5300/chat/` 复刻客户端内置聊天 SDK 的 NetMsg 协议（`lib/im_proto_module.js` 为客户端 ChatPB 协议定义，`lib/chat.js` 为聊天服务）：
+    - 登录下发 `ChatAppId=1`、`ChatBaseUrl`（随访问 Host 自动生成，可用 `ZH_CHAT_URL` 覆盖）与一次性 `ChatToken`；连接时校验 token 与 roleId，非法连接以 4001 关闭；
+    - 连接成功即推送 `LoginResultPush` 与 `InitPush`（世界频道 `C{appId}_serverId_{serverId}`；加入仙门后自动带仙门频道与公告频道），支持 `ConfigReq/ConfigRet`、`JoinChannelReq/ExitChannelReq`、`WSPingReq`、`TextCheckReq`、`UserInfoReq`、`UserChannelSettingReq`、Emoji/设置/已读等初始化请求；
+    - `SendMessageReq` 服务端权威生成 `messageId/serverTime` 并回 `SendMessageRet`，向同频道其他在线客户端广播 `NewMessagePush`（私聊频道 `P{appId}_{a}_{b}` 直达双方，发送者不收到回声）；`BatchSendMessageReq` 支持批量/群发；
+    - 历史消息：`HistoryMsgIdReq` 返回频道最近消息 ID，`HistoryMsgReq` 返回消息与 `userMap/sendUserMap`；消息按频道落盘 `server/data/chat.json`（每频道最多 200 条）；
+    - 游戏协议 `CSSendChatMessageReq` 改为真实落档并桥接到 IM 频道广播（不再只是空回执）。
   - **角色**：改名、性别切换，变更后推送 `SCRoleInfoUpdate`；个人资料 `CSPersonalInfoReq`。
   - **道侣 / 双修 / 离婚（跨账号）**：读取官方 `shuangxiu_tbshuangxiu*` 配置并跨存档操作另一真实角色：
     - 邀请 `CSInviteToBeCoupleReq` / 分享邀请 `CSInviteToBeCoupleFromShareReq` → 对方 `IntivedList/ShareIntivedList`；同意 `CSAgreeToBeCoupleReq`、拒绝 `CSRejectToBeCoupleReq`、取消 `CSCancelCoupleInvitationReq`（返还 `shuangxiu_refresh_item`）；
@@ -81,7 +86,7 @@
 >
 > 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
 >
-> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
 
 
 ## 目录
@@ -166,6 +171,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
+- `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
 - `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
 - `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。

@@ -16,6 +16,7 @@ const store = require("./store");
 const accounts = require("./accounts");
 const DAILY_TASK_IDS = store.DAILY_TASK_IDS;
 const config = require("./config");
+const chat = require("./chat");
 
 // 8 zero bytes, base64. The client DH-exchange step accepts this (secret 0);
 // BufferXOR in this client build uses fixed constants regardless.
@@ -5324,6 +5325,12 @@ function socialState(s) {
   return st;
 }
 
+function chatBaseUrlFor(ctx) {
+  if (process.env.ZH_CHAT_URL) return process.env.ZH_CHAT_URL;
+  const host = (ctx && ctx.ws && ctx.ws._httpHost) || "127.0.0.1:5300";
+  return "ws://" + host + "/chat";
+}
+
 const explicit = {
   CSServerListLS: function (ctx, body) {
     const session = getSession(ctx);
@@ -5372,8 +5379,8 @@ const explicit = {
         ServerMaintain: 0,
         ConfigDetailStr: "",
         FeatureSetting: [],
-        ChatAppId: 0,
-        ChatBaseUrl: "",
+        ChatAppId: 1,
+        ChatBaseUrl: chatBaseUrlFor(ctx),
         ChatSign: "",
         PersonalInfos: {},
         ABTest: {}
@@ -5438,6 +5445,8 @@ const explicit = {
       syncPlayerGuild(state);
       const p = state.player;
       const reLoginToken = crypto.randomBytes(32).toString("hex");
+      const chatToken = crypto.randomBytes(16).toString("hex");
+      chat.registerChatToken(chatToken, { userId: userId, roleId: p.roleId, serverId: serverId, appId: 1 });
       session.serverId = serverId;
       session.roleId = p.roleId;
       session.saveKey = saveKey;
@@ -5488,7 +5497,7 @@ const explicit = {
             ServerCreateTime: state.createdAt || now,
             ServerId: serverId,
             NeedCalcLatency: false,
-            ChatToken: "",
+            ChatToken: chatToken,
             ABTest: {},
             PayLevel: 0,
             NeedHotspot: false,
@@ -9405,6 +9414,31 @@ const explicit = {
   },
 
   CSSendChatMessageReq: function (ctx, body) {
+    const s = store.get();
+    const b = body || {};
+    const cp = b.CommonPart || {};
+    const content = String(cp.content || "");
+    if (content.length > 2000) {
+      return [{ name: "SCSendChatMessageResp", obj: { ErrCode: 2 } }];
+    }
+    if (s && content.length > 0) {
+      if (!s.chat || typeof s.chat !== "object") s.chat = { messages: [], nextId: 1 };
+      if (!Array.isArray(s.chat.messages)) s.chat.messages = [];
+      if (!Number.isFinite(Number(s.chat.nextId)) || Number(s.chat.nextId) < 1) s.chat.nextId = 1;
+      s.chat.messages.push({
+        id: s.chat.nextId++,
+        msgType: Number(b.MsgType) || 0,
+        channelType: Number(cp.channelType) || 0,
+        channelId: String(cp.channelId || ""),
+        content: content,
+        senderUserId: Number(s.player.roleId),
+        senderName: s.player.name || "",
+        ts: Date.now()
+      });
+      if (s.chat.messages.length > 100) s.chat.messages = s.chat.messages.slice(-100);
+      store.save();
+      try { chat.publishGameMessage(ctx, b, cp); } catch (e) { /* chat push failure must not block ack */ }
+    }
     return [{ name: "SCSendChatMessageResp", obj: { ErrCode: 0 } }];
   },
 

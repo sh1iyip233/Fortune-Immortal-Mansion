@@ -17,6 +17,7 @@ const proto = require("./lib/proto");
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const accounts = require("./lib/accounts");
+const chat = require("./lib/chat");
 
 // Request journal: set ZH_LOG=0 to disable. Every decoded request and every
 // emitted response is appended as one JSON line, so client UI coverage can be
@@ -557,7 +558,13 @@ setInterval(function () {
 }, 1000);
 
 wss.on("connection", function (socket, request) {
+  const reqUrl = (request && request.url) || "";
+  if (reqUrl.startsWith("/chat")) {
+    chat.handleConnection(socket, request);
+    return;
+  }
   const remote = request && request.socket ? request.socket.remoteAddress : "unknown";
+  socket._httpHost = (request && request.headers && request.headers.host) || "";
   console.log("[" + ts() + "] 客户端连接: " + remote);
   socket.session = {
     authed: false,
