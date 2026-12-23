@@ -5,7 +5,11 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node test_client.js"
+    "test": "node test_client.js",
+    "test:social": "node test_social.js",
+    "test:activities": "node test_activities.js",
+    "test:chat": "node test_chat.js",
+    "test:world": "node test_world.js"
   },
   "keywords": [],
   "author": "",
