@@ -14,6 +14,12 @@
   - **任务**：第 101 章主线任务 + 每日任务（官方每日任务 ID：1201/1204/1216/1206/1219）；任务列表、主线领奖、每日领奖；每日任务按日期自动重置。奖励严格按 `task_tbtask.reward` 发放；章节领奖 `CSTaskGetChapterRewardReq` 按 `task_tbtaskchapter` 校验并推进章节（回包含 `ChapterId/Tasks/CurChapterId`，不再空包）。
   - **邮件**：同时实现旧版 `CSMailListReq` 与现行邮件面板使用的 **NX 邮件频道**（`CSMailNxQueryChannel`、`CSMailNxQueryMailReq`、`CSMailNxChangeStatus`、收藏/查询收藏）。系统/公告/战报三个频道都有真实邮件；领取会真正加物品并持久化，`ContentArgs` 使用合法 JSON，邮件列表可正常渲染。
   - **坊市/商店**：读取官方 `fangshi` 配置，登录推送 13 个商店及商品；购买扣货币发货、刷新重置限购。
+  - **充值 / 支付 / 首充**：读取官方 `common_gift_tbcommongift` / `common_gift_tbfirstcharge` / `channel_pay_info_tbchannelpayinfo`：
+    - `CSGMRecharge` 按 `CommodityId`（礼包 ID）或 `GoodsID`（`buy_type_param`）模拟支付成功，按 `rewards` 发奖并回推 `SCGMRecharge`、`SCRechargeResp`、`SCRechargeCounter`、`SCGetFirstRechargeStatus`；
+    - `CSGetRechargeCounter` / 登录推送 `SCRechargeCounter` 返回 `History/Daily/Weekly/Monthly/Activity` 五套计数，按日/周/月自动重置，礼包限购（`buy_limit` 0~5）按对应周期校验并持久化；
+    - `CSGetFirstRechargeStatus` / `CSGetFirstRechargeReward` 管理首充状态与额外奖励（`extra_rewards1/2`、月卡、战令），重复领取会被拒绝；
+    - 代金券礼包（`buy_type=0,is_voucher=1`）按 `constant.voucher_item/voucher_number` 真实扣代金券并计入充值计数；免费礼包仍走 `gift_bought` 限购；
+    - `CSGetRecentRechargeOrderReq` / `CSRemoveRecentRechargeOrderReq` 返回并清理本地模拟订单。
   - **精灵**：主角精灵 81000；查询、升级（等级决定角色境界显示）、抽卡（V2/V3，消耗灵玉发奖）。
   - **精灵装备**：4 件初始装备；列表（`Gears` / `GearList`）、穿脱、强化、锻造升星、按配置打造，均持久化。
   - **法宝**：初始法宝；登录推送 `SCArtifactQuery`，支持初始化与升星。
@@ -56,7 +62,7 @@
 >
 > 原版是完整 MMO 后端（2686 条消息）。本单机服务端覆盖的是**单机可见的主循环**：登录、主城、建筑、背包、坊市、任务、邮件、精灵/装备/法宝/宠物/弟子、帮派、竞技场、塔防、关卡、世界地图场景与活动大厅。
 >
-> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、充值/支付、结婚/社交关系、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
+> 仍然**没有**做服务端权威复刻的系统：跨服 GVG / 王座 / 赛季地图、限时运营活动的具体数值逻辑（抽奖、冲榜、基金等）、结婚/社交关系、完整聊天服务器。这些请求会得到空结构或客户端本地表现，不会导致连接卡死。世界地图的“出征/采集/战斗/返程”已做完整的服务端结算；尚未做的是多玩家/联盟层面的世界地图交互（集结、增援、驻防、跨服王座、赛季地图），这些节点仍是可浏览的本地表现。
 
 
 ## 目录
@@ -141,7 +147,7 @@ CSYourReq: function (ctx, body) {
 
 ## 自动化测试
 
-- `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
+- `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
 - 服务端每个请求/响应都会追加到 `server/logs/requests.jsonl`；`ZH_LOG=0` 可关闭。日志超过 `ZH_LOG_MAX_MB`（默认 32MB）自动轮转到 `requests.jsonl.1`，启动时若发现遗留的超大日志会移到 `logs/archive/`；同一请求每秒只记录前 20 次（之后每 100 次记一条），避免异常轮询把日志刷爆。
 - `server/cdp_*.js` 是本地 Edge 无头浏览器调试脚本（打开网页版、截图、读取场景、`cdp_tap.js` 模拟点击），不参与运行。
 - 解包/提取工具（离线，仅在需要重新从 wxapkg 生成协议时使用）：

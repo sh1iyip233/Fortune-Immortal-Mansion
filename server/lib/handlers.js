@@ -4064,28 +4064,246 @@ function bossAttackLimit() {
   return 5;
 }
 
+// ---- recharge / payment / first recharge (official common_gift + firstcharge tables) ----
+function isoWeekKey(ms) {
+  const d = new Date(ms);
+  const day = (d.getDay() + 6) % 7; // Monday = 0
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - day + 3);
+  const firstThu = new Date(d.getFullYear(), 0, 4);
+  const week = 1 + Math.round(((d - firstThu) / 86400000 - 3 + ((firstThu.getDay() + 6) % 7)) / 7);
+  return d.getFullYear() + "-W" + String(week).padStart(2, "0");
+}
+
+function monthKey(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0");
+}
+
+function rechargeState(s, now) {
+  const n = now || Date.now();
+  if (!s.recharge || typeof s.recharge !== "object") s.recharge = {};
+  const r = s.recharge;
+  ["history", "daily", "weekly", "monthly", "activity", "firstRewards", "recentOrders"].forEach(function (k) {
+    if (!r[k] || typeof r[k] !== "object") r[k] = {};
+  });
+  const day = todayKey(n);
+  const week = isoWeekKey(n);
+  const month = monthKey(n);
+  if (r.day !== day) { r.day = day; r.daily = {}; }
+  if (r.week !== week) { r.week = week; r.weekly = {}; }
+  if (r.month !== month) { r.month = month; r.monthly = {}; }
+  if (!Number.isFinite(Number(r.lastUpdate))) r.lastUpdate = 0;
+  return r;
+}
+
+function giftBuyLimitBucket(gift) {
+  const limit = Number(gift && gift.buy_limit) || 0;
+  switch (limit) {
+    case 1: return "history";
+    case 2: return "daily";
+    case 3: return "weekly";
+    case 4: return "monthly";
+    case 5: return "activity";
+    default: return "history";
+  }
+}
+
+function giftBuyLimitMax(gift) {
+  const limit = Number(gift && gift.buy_limit) || 0;
+  if (limit === 0) return Number.MAX_SAFE_INTEGER;
+  return Math.max(0, Number(gift.buy_limit_param) || 0) || 1;
+}
+
+function rechargeGiftCount(s, gift) {
+  const r = rechargeState(s, Date.now());
+  const bucket = giftBuyLimitBucket(gift);
+  return Number(r[bucket][String(gift.id)]) || 0;
+}
+
+function rechargeCounterObj(s) {
+  const r = rechargeState(s, Date.now());
+  const copy = function (o) {
+    const out = {};
+    Object.keys(o || {}).forEach(function (k) {
+      const v = Number(o[k]) || 0;
+      if (v > 0) out[String(k)] = v;
+    });
+    return out;
+  };
+  return {
+    LastUpdateTime: Number(r.lastUpdate) || 0,
+    History: copy(r.history),
+    Daily: copy(r.daily),
+    Weekly: copy(r.weekly),
+    Monthly: copy(r.monthly),
+    Activity: copy(r.activity)
+  };
+}
+
+function firstChargeRows() {
+  return config.rawTable("common_gift_tbfirstcharge") || [];
+}
+
+function firstChargeRowByProdId(prodId) {
+  const key = String(prodId);
+  return firstChargeRows().find(function (r) { return String(r.common_gift_id) === key; }) || null;
+}
+
+function firstRewardRec(s, prodId) {
+  const r = rechargeState(s, Date.now());
+  const key = String(prodId);
+  if (!r.firstRewards[key] || typeof r.firstRewards[key] !== "object") {
+    r.firstRewards[key] = { status: [0, 0], commonGift: 0, monthCard: 0, bp: 0 };
+  }
+  const rec = r.firstRewards[key];
+  if (!Array.isArray(rec.status)) rec.status = [0, 0];
+  if (rec.status.length < 2) rec.status = [Number(rec.status[0]) || 0, Number(rec.status[1]) || 0];
+  return rec;
+}
+
+function firstRechargeStatusList(s) {
+  return firstChargeRows().map(function (row) {
+    const prodId = String(row.common_gift_id);
+    const rec = firstRewardRec(s, prodId);
+    return {
+      ProdId: prodId,
+      Status: [Number(rec.status[0]) || 0, Number(rec.status[1]) || 0],
+      CommonGiftRewardStatus: Number(rec.commonGift) || 0,
+      MonthCardRewardStatus: Number(rec.monthCard) || 0,
+      BpRewardStatus: Number(rec.bp) || 0
+    };
+  });
+}
+
+function giftByBuyTypeParam(param) {
+  const key = String(param || "");
+  if (!key) return null;
+  const gifts = config.rawTable("common_gift_tbcommongift") || [];
+  return gifts.find(function (g) { return String(g.buy_type_param) === key; }) || null;
+}
+
+function grantRechargeGift(s, gift, times, opts) {
+  const out = [];
+  const o = opts || {};
+  const count = Math.max(1, Number(times) || 1);
+  const r = rechargeState(s, Date.now());
+  const idKey = String(gift.id);
+  const limit = Number(gift.buy_limit) || 0;
+  if (limit > 0 && o.respectLimit !== false) {
+    const have = rechargeGiftCount(s, gift);
+    if (have + count > giftBuyLimitMax(gift)) return { ok: false, err: 2, items: [] };
+  }
+  const rewards = config.pairsToItems(gift.rewards);
+  for (let t = 0; t < count; t++) {
+    rewards.forEach(function (it) {
+      addItem(s, it.ItemId, it.ItemNum);
+      out.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+    });
+  }
+  const now = Date.now();
+  r.history[idKey] = (Number(r.history[idKey]) || 0) + count;
+  r.daily[idKey] = (Number(r.daily[idKey]) || 0) + count;
+  r.weekly[idKey] = (Number(r.weekly[idKey]) || 0) + count;
+  r.monthly[idKey] = (Number(r.monthly[idKey]) || 0) + count;
+  r.activity[idKey] = (Number(r.activity[idKey]) || 0) + count;
+  r.lastUpdate = now;
+  if (firstChargeRowByProdId(idKey)) {
+    const rec = firstRewardRec(s, idKey);
+    rec.commonGift = 1;
+  }
+  const orderId = o.orderId || ("local_" + now + "_" + (Object.keys(r.recentOrders).length + 1));
+  r.recentOrders[orderId] = {
+    ProdId: idKey,
+    PayNumber: Math.max(1, Number(gift.price) || 0),
+    PayType: String(o.payType || "LOCAL"),
+    ts: now
+  };
+  return { ok: true, err: 0, items: out, orderId: orderId };
+}
+
+function firstRechargeClaim(s, prodId, rewardType, rewardId) {
+  const key = String(prodId || "");
+  const row = firstChargeRowByProdId(key);
+  if (!row) return { ok: false, items: [] };
+  const r = rechargeState(s, Date.now());
+  if (!(Number(r.history[key]) > 0)) return { ok: false, items: [] };
+  const rec = firstRewardRec(s, key);
+  const type = Number(rewardType) || 0;
+  const idx = Number(rewardId) || 0;
+  let pairs = null;
+  if (type === 2) {
+    if (Number(rec.monthCard) === 1) return { ok: false, items: [] };
+    pairs = row.month_card_rewards || [];
+    rec.monthCard = 1;
+  } else if (type === 3) {
+    if (Number(rec.bp) === 1) return { ok: false, items: [] };
+    pairs = row.battlepass_rewards || [];
+    rec.bp = 1;
+  } else if (idx === 0) {
+    if (Number(rec.commonGift) === 1) return { ok: false, items: [] };
+    rec.commonGift = 1;
+    return { ok: true, items: [] };
+  } else if (idx === 1) {
+    if (Number(rec.status[0]) === 1) return { ok: false, items: [] };
+    pairs = row.extra_rewards1 || [];
+    rec.status[0] = 1;
+  } else if (idx === 2) {
+    if (Number(rec.status[1]) === 1) return { ok: false, items: [] };
+    pairs = row.extra_rewards2 || [];
+    rec.status[1] = 1;
+  }
+  if (!pairs) return { ok: false, items: [] };
+  const items = config.pairsToItems(pairs);
+  items.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
+  return { ok: true, items: items };
+}
+
 function buyGift(body, times, respName) {
   const s = store.get();
   const giftId = Number(body && body.GiftId) || 0;
   const gift = giftId ? config.gift(giftId) : null;
   const items = [];
   if (gift && !gift.delete) {
-    const limit = Number(gift.buy_limit) || 0;
-    if (!s.giftBought || typeof s.giftBought !== "object") s.giftBought = {};
-    const bought = Number(s.giftBought[giftId]) || 0;
     const price = Number(gift.price) || 0;
-    // 只有免费礼包能直接领取；付费礼包需要支付回调（本单机服无支付）。
-    if (price === 0 && (limit === 0 || bought + times <= limit)) {
-      const rewards = config.pairsToItems(gift.rewards);
-      for (let i = 0; i < times; i++) {
-        rewards.forEach(function (r) {
-          addItem(s, r.ItemId, r.ItemNum);
-          items.push({ ItemId: r.ItemId, ItemNum: r.ItemNum });
-        });
-        s.giftBought[giftId] = (Number(s.giftBought[giftId]) || 0) + 1;
+    const buyType = Number(gift.buy_type) || 0;
+    const isPaid = buyType === 1;
+    const isVoucher = buyType === 0 && Number(gift.is_voucher) === 1;
+    const timesN = Math.max(1, Number(times) || 1);
+    if (!isPaid && !isVoucher) {
+      if (!s.giftBought || typeof s.giftBought !== "object") s.giftBought = {};
+      const bought = Number(s.giftBought[giftId]) || 0;
+      const limit = Number(gift.buy_limit) || 0;
+      if (limit === 0 || bought + timesN <= giftBuyLimitMax(gift)) {
+        const rewards = config.pairsToItems(gift.rewards);
+        for (let i = 0; i < timesN; i++) {
+          rewards.forEach(function (r) {
+            addItem(s, r.ItemId, r.ItemNum);
+            items.push({ ItemId: r.ItemId, ItemNum: r.ItemNum });
+          });
+          s.giftBought[giftId] = (Number(s.giftBought[giftId]) || 0) + 1;
+        }
+        store.save();
       }
-      store.save();
+    } else if (isVoucher) {
+      const constRow = config.constant() || {};
+      const voucherItem = Number(constRow.voucher_item) || 1;
+      const voucherNumber = Number(constRow.voucher_number) || 1;
+      const cost = Math.max(0, price * voucherNumber * timesN);
+      const have = Number(s.items[String(voucherItem)]) || 0;
+      const limit = Number(gift.buy_limit) || 0;
+      const okLimit = limit === 0 || rechargeGiftCount(s, gift) + timesN <= giftBuyLimitMax(gift);
+      if (okLimit && cost > 0 && have >= cost) {
+        s.items[String(voucherItem)] = have - cost;
+        if (s.items[String(voucherItem)] <= 0) delete s.items[String(voucherItem)];
+        const res = grantRechargeGift(s, gift, timesN, { payType: "VOUCHER" });
+        if (res.ok) {
+          res.items.forEach(function (r) { items.push(r); });
+        }
+        store.save();
+      }
     }
+    // Paid gifts (buy_type=1) are only delivered through CSGMRecharge / payment callback.
   }
   const out = [{ name: respName, obj: { Items: items, GiftId: giftId } }];
   if (items.length) out.push(itemListPush(s));
@@ -4690,6 +4908,8 @@ const explicit = {
         { name: "SCApprenticeInfo", obj: apprenticeInfoObj(state) },
         { name: "SCRoleShenTongInfo", obj: shenTongInfoObj(state) },
         { name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(state) },
+        { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
+        { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
         { name: "SCLoginComplete", obj: {} }
       ];
     });
@@ -5545,7 +5765,78 @@ const explicit = {
   },
 
   CSGetRecentRechargeOrderReq: function (ctx, body) {
-    return [{ name: "SCGetRecentRechargeOrderResp", obj: { PlatformOrderIds: {}, PlatformOrderIdsV2: {} } }];
+    const s = store.get();
+    const r = rechargeState(s, Date.now());
+    const ids = {};
+    const v2 = {};
+    Object.keys(r.recentOrders || {}).forEach(function (oid) {
+      const rec = r.recentOrders[oid] || {};
+      const pay = Number(rec.PayNumber) || 1;
+      ids[oid] = pay;
+      v2[oid] = { PayNumber: pay, PayType: String(rec.PayType || "LOCAL") };
+    });
+    return [{ name: "SCGetRecentRechargeOrderResp", obj: { PlatformOrderIds: ids, PlatformOrderIdsV2: v2 } }];
+  },
+
+  CSRemoveRecentRechargeOrderReq: function (ctx, body) {
+    const s = store.get();
+    const r = rechargeState(s, Date.now());
+    const list = Array.isArray(body && body.PlatformOrderIds) ? body.PlatformOrderIds.map(String) : [];
+    list.forEach(function (oid) { delete r.recentOrders[oid]; });
+    if (list.length) store.save();
+    return [{ name: "SCRemoveRecentRechargeOrderResp", obj: { PlatformOrderIds: list } }];
+  },
+
+  CSGetRechargeCounter: function (ctx, body) {
+    const s = store.get();
+    return [{ name: "SCRechargeCounter", obj: rechargeCounterObj(s) }];
+  },
+
+  CSGetFirstRechargeStatus: function (ctx, body) {
+    const s = store.get();
+    return [{ name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } }];
+  },
+
+  CSGetFirstRechargeReward: function (ctx, body) {
+    const s = store.get();
+    const b = body || {};
+    const prodId = String(b.ProdId || "");
+    const res = firstRechargeClaim(s, prodId, Number(b.RewardType) || 0, Number(b.RewardId) || 0);
+    if (res.ok) store.save();
+    const out = [{
+      name: "SCGetFirstRechargeReward",
+      obj: {
+        ProdId: prodId,
+        RewardId: Number(b.RewardId) || 0,
+        Items: res.items || [],
+        FirstRecharge: firstRechargeStatusList(s),
+        RewardType: Number(b.RewardType) || 0
+      }
+    }];
+    if (res.items && res.items.length) out.push(itemListPush(s));
+    return out;
+  },
+
+  CSGMRecharge: function (ctx, body) {
+    const s = store.get();
+    const b = body || {};
+    const commodityId = Number(b.CommodityId) || 0;
+    let gift = commodityId > 0 ? config.gift(commodityId) : null;
+    if (!gift) gift = giftByBuyTypeParam(b.GoodsID);
+    if (!gift || Number(gift.buy_type) !== 1) {
+      return [{ name: "SCGMRecharge", obj: { ErrCode: 1 } }];
+    }
+    const res = grantRechargeGift(s, gift, 1, { respectLimit: true, payType: "LOCAL" });
+    if (!res.ok) return [{ name: "SCGMRecharge", obj: { ErrCode: res.err || 2 } }];
+    store.save();
+    const out = [
+      { name: "SCGMRecharge", obj: { ErrCode: 0 } },
+      { name: "SCRechargeResp", obj: { ProdId: String(gift.id), Items: res.items || [], CommodityId: Number(gift.id) } },
+      { name: "SCRechargeCounter", obj: rechargeCounterObj(s) },
+      { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } }
+    ];
+    if (res.items && res.items.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSBuildingInit: function (ctx, body) {

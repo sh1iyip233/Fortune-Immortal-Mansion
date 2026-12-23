@@ -343,6 +343,46 @@ async function main() {
   assert(rank.obj !== undefined, "arena rank info missing");
   log("arena ok (opponents=" + opp.obj.Members.length + ")");
 
+  // 15) Recharge / payment / first-charge extra rewards.
+  const rc0 = await call("CSGetRechargeCounter", {}, "SCRechargeCounter");
+  assert(rc0.obj && rc0.obj.History && !Number(rc0.obj.History["100801"]), "fresh recharge counter should be empty");
+  const fs0 = await call("CSGetFirstRechargeStatus", {}, "SCGetFirstRechargeStatus");
+  assert((fs0.obj.FirstRecharge || []).length >= 16, "first recharge status rows missing");
+  const f100801 = (fs0.obj.FirstRecharge || []).find(function (x) { return String(x.ProdId) === "100801"; });
+  assert(f100801 && Number(f100801.CommonGiftRewardStatus) === 0, "first charge 100801 should start unclaimed");
+  const pay = await call("CSGMRecharge", { GoodsID: "SZTY206060006", CommodityId: 100801 }, "SCGMRecharge");
+  assert(Number(pay.obj.ErrCode) === 0, "CSGMRecharge failed: " + JSON.stringify(pay.obj));
+  const rechargePush = await pushed(pay.cid, "SCRechargeResp");
+  assert(Number(rechargePush.obj.CommodityId) === 100801 && (rechargePush.obj.Items || []).length >= 4, "SCRechargeResp missing items");
+  const rc1 = await pushed(pay.cid, "SCRechargeCounter");
+  assert(Number(rc1.obj.History["100801"]) === 1 && Number(rc1.obj.Daily["100801"]) === 1, "recharge counters not incremented");
+  const fs1 = await pushed(pay.cid, "SCGetFirstRechargeStatus");
+  const f100801b = (fs1.obj.FirstRecharge || []).find(function (x) { return String(x.ProdId) === "100801"; });
+  assert(f100801b && Number(f100801b.CommonGiftRewardStatus) === 1, "first charge base gift status not marked");
+  const ex1 = await call("CSGetFirstRechargeReward", { ProdId: "100801", RewardId: 2, RewardType: 0 }, "SCGetFirstRechargeReward");
+  assert((ex1.obj.Items || []).length >= 1, "first charge extra reward 2 not granted");
+  const f100801c = (ex1.obj.FirstRecharge || []).find(function (x) { return String(x.ProdId) === "100801"; });
+  assert(f100801c && Number((f100801c.Status || [])[1]) === 1, "first charge extra status not persisted");
+  const ex1again = await call("CSGetFirstRechargeReward", { ProdId: "100801", RewardId: 2, RewardType: 0 }, "SCGetFirstRechargeReward");
+  assert((ex1again.obj.Items || []).length === 0, "first charge extra reward granted twice");
+  const payAgain = await call("CSGMRecharge", { GoodsID: "SZTY206060006", CommodityId: 100801 }, "SCGMRecharge");
+  assert(Number(payAgain.obj.ErrCode) !== 0, "buy_limit=1 paid gift allowed twice");
+  log("recharge ok (100801 counted, extra reward claimed once, buy_limit enforced)");
+
+  // Voucher purchase path (buy_type=0, is_voucher=1, price 6 -> 6 vouchers).
+  const exItemsFrame = await pushed(ex1.cid, "SCItemListResp");
+  const vBeforeRow = ((exItemsFrame && exItemsFrame.obj.ItemList) || []).find(function (it) { return Number(it.ItemId) === 1; });
+  const vBeforeCnt = vBeforeRow ? Number(vBeforeRow.Count) : 0;
+  const vg = await call("CSBuyGiftRewardReq", { GiftId: 44001 }, "SCBuyGiftRewardResp");
+  assert((vg.obj.Items || []).length >= 1, "voucher gift 44001 not delivered");
+  const vAfter = await pushed(vg.cid, "SCItemListResp");
+  const vAfterRow = ((vAfter && vAfter.obj.ItemList) || []).find(function (it) { return Number(it.ItemId) === 1; });
+  const vAfterCnt = vAfterRow ? Number(vAfterRow.Count) : 0;
+  assert(vAfterCnt === vBeforeCnt - 6 + 6, "voucher purchase delta unexpected: " + vBeforeCnt + " -> " + vAfterCnt);
+  const rc2 = await call("CSGetRechargeCounter", {}, "SCRechargeCounter");
+  assert(Number(rc2.obj.History["44001"]) === 1, "voucher gift not counted as recharge");
+  log("voucher gift ok (44001 purchased for 6 vouchers, counter=1)");
+
   console.log("\nALL PROTOCOL REGRESSION CHECKS PASSED (fresh account " + username + ")");
   try { socket.close(); } catch (e) {}
   setTimeout(function () { process.exit(0); }, 150);

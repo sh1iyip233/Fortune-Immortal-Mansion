@@ -94,6 +94,19 @@ function table(name) {
   return cache[name];
 }
 
+// Read any bundled official config table by file name (without .json).
+// Used by the feature systems that mirror official tables directly.
+function rawTable(name) {
+  const safe = String(name || "").replace(/[^A-Za-z0-9_\-]/g, "");
+  if (!safe) return [];
+  if (!cache[safe]) {
+    cache[safe] = JSON.parse(fs.readFileSync(path.join(BASE, safe + ".json"), "utf8"));
+  }
+  return cache[safe];
+}
+
+module.exports.rawTable = rawTable;
+
 let fangshiCache = null;
 
 // FangShi (坊市) shops and their wares, indexed for fast lookup.
@@ -192,7 +205,7 @@ function delegationTask(taskId) {
   return delegationCache.get(Number(taskId)) || null;
 }
 
-module.exports = { table: table, fangshi: fangshi, slgResources: slgResources, slgMonsters: slgMonsters, slgMapSize: slgMapSize, activities: activities, sevenRewards: sevenRewards, delegationTask: delegationTask };
+module.exports = { table: table, rawTable: rawTable, fangshi: fangshi, slgResources: slgResources, slgMonsters: slgMonsters, slgMapSize: slgMapSize, activities: activities, sevenRewards: sevenRewards, delegationTask: delegationTask };
 
 // ---- reward table (reward_tbnewreward) ----
 // One reward entry is a flat list of item pairs: [itemId, count, itemId, count, ...].

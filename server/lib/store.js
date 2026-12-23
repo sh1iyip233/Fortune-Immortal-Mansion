@@ -406,7 +406,16 @@ function defaults(opts) {
     events: { passed: [] },
     gvgBoss: {},
     giftBought: {},
-    fairyLotterySum: 0
+    fairyLotterySum: 0,
+    recharge: {
+      history: {}, daily: {}, weekly: {}, monthly: {}, activity: {},
+      day: today, week: "", month: "",
+      firstRewards: {}, recentOrders: {}, lastUpdate: 0
+    },
+    couple: { partnerRoleId: 0, partnerName: "", startTime: 0, progress: 0, invites: [], receivedInvites: [], gifts: [], mutualAidCount: 0, sendGiftCount: 0, helpMutualAidCount: 0, divorceStatus: 0, divorceCount: 0, title: 0, recivedRewards: [], boat: {}, lastGiftTime: 0, lastAidTime: 0 },
+    chat: { messages: [], nextId: 1 },
+    world: { rallies: {}, garrisons: {}, seasonId: 1, seasonScore: 0, crossGvg: {} },
+    activities: {}
   };
   if (sb) {
     state.lastLogin = now;
@@ -663,6 +672,33 @@ function normalizeState(state, opts) {
   if (!state.fightQueue || typeof state.fightQueue !== "object") state.fightQueue = { energy: 100, last: now };
   if (!state.dailyNews || typeof state.dailyNews !== "object") state.dailyNews = { likes: {}, liked: {} };
   if (!state.social || typeof state.social !== "object") state.social = { likeCount: 0, lastSync: 0 };
+
+  if (!state.recharge || typeof state.recharge !== "object") state.recharge = {};
+  ["history", "daily", "weekly", "monthly", "activity", "firstRewards", "recentOrders"].forEach(function (k) {
+    if (!state.recharge[k] || typeof state.recharge[k] !== "object") state.recharge[k] = {};
+  });
+  if (!Number.isFinite(Number(state.recharge.lastUpdate))) state.recharge.lastUpdate = 0;
+
+  if (!state.couple || typeof state.couple !== "object") state.couple = {};
+  if (!Array.isArray(state.couple.invites)) state.couple.invites = [];
+  if (!Array.isArray(state.couple.receivedInvites)) state.couple.receivedInvites = [];
+  if (!Array.isArray(state.couple.gifts)) state.couple.gifts = [];
+  if (!Array.isArray(state.couple.recivedRewards)) state.couple.recivedRewards = [];
+  if (!state.couple.boat || typeof state.couple.boat !== "object") state.couple.boat = {};
+  if (!Number.isFinite(Number(state.couple.partnerRoleId))) state.couple.partnerRoleId = 0;
+
+  if (!state.chat || typeof state.chat !== "object") state.chat = { messages: [], nextId: 1 };
+  if (!Array.isArray(state.chat.messages)) state.chat.messages = [];
+  if (!Number.isFinite(Number(state.chat.nextId)) || Number(state.chat.nextId) < 1) state.chat.nextId = 1;
+
+  if (!state.world || typeof state.world !== "object") state.world = {};
+  if (!state.world.rallies || typeof state.world.rallies !== "object") state.world.rallies = {};
+  if (!state.world.garrisons || typeof state.world.garrisons !== "object") state.world.garrisons = {};
+  if (!state.world.crossGvg || typeof state.world.crossGvg !== "object") state.world.crossGvg = {};
+  if (!Number.isFinite(Number(state.world.seasonId))) state.world.seasonId = 1;
+  if (!Number.isFinite(Number(state.world.seasonScore))) state.world.seasonScore = 0;
+
+  if (!state.activities || typeof state.activities !== "object") state.activities = {};
 
   if (sb) {
     // Legacy sandbox behavior (kept only for ZH_SANDBOX_MODE=1).
