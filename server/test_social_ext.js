@@ -386,6 +386,107 @@ store.runWithSave(saveKey, function () {
     log("师徒：申请/撤回/审批/页信息/灌顶/传承装备/任务奖励/宣言设置/坐标/出师/拒绝");
   })();
 
+  // ================= 通用排行榜 / 斗法排行 / 高光 =================
+  (function rankHighlightSection() {
+    s.player.realm = 31;
+    sb.player.realm = 11;
+    s.arena = s.arena || {};
+    s.arena.score = 12345;
+    sb.arena = sb.arena || {};
+    sb.arena.score = 54321;
+
+    // 排行榜主列表
+    let r = call("CSLeaderboardListReq", {});
+    let mainList = first(r).InfoList || [];
+    assert(mainList.length >= 24, "leaderboard main list contains configured boards");
+    assert(mainList.some(function (x) { return Number(x.Id) === 101; }), "leaderboard main list has board 101");
+
+    // 境界榜详情（102: realm score）
+    r = call("CSLeaderboardGetDetailReq", { Id: 102 });
+    let detail = first(r);
+    assert(Number(detail.Id) === 102 && (detail.InfoList || []).length >= 2, "leaderboard detail entries");
+    assert(Array.isArray(detail.IdList) && detail.IdList.length === detail.InfoList.length, "leaderboard idList length");
+    assert(detail.IdList.every(function (id, i) { return Number(detail.InfoList[i].RoleInfo.RoleId) === Number(id); }), "leaderboard idList order matches entries");
+    let entryA = detail.InfoList.find(function (e) { return Number(e.RoleInfo && e.RoleInfo.RoleId) === userId; });
+    let entryB = detail.InfoList.find(function (e) { return Number(e.RoleInfo && e.RoleInfo.RoleId) === userIdB; });
+    assert(entryA && Number(entryA.Score) === 31 && entryB && Number(entryB.Score) === 11, "leaderboard realm scores");
+    assert(Number(entryA.BeLikeCnt) >= 0 && Number(entryA.TimeStampSec) > 0, "leaderboard entry timestamps");
+    const idxA = detail.InfoList.indexOf(entryA), idxB = detail.InfoList.indexOf(entryB);
+    assert(idxA < idxB, "leaderboard sorted by score desc");
+
+    // 指定玩家信息
+    r = call("CSLeaderboardGetPlayerInfoReq", { Id: 102, IdList: [userId, userIdB] });
+    let pinfo = first(r).InfoList || [];
+    assert(Number(first(r).Id) === 102 && pinfo.length === 2, "leaderboard player info count");
+    assert(pinfo.some(function (e) { return Number(e.RoleInfo.RoleId) === userId && Number(e.Score) === 31; }), "leaderboard player info self");
+
+    // 点赞（每日 3 次上限 + 奖励）
+    delete s.social.likeDay;
+    s.social.likeCountToday = 0;
+    const likeBefore = Number(sb.social && sb.social.likeCount) || 0;
+    const item2Before = Number(s.items["2"]) || 0;
+    for (let i = 0; i < 3; i++) {
+      r = call("CSLeaderboardLike", { TargetRoleId: userIdB });
+      assert((first(r).items || []).length > 0, "leaderboard like grants reward #" + i);
+    }
+    assert(Number(sb.social.likeCount) === likeBefore + 3, "leaderboard like increments target likeCount");
+    assert(Number(s.items["2"]) === item2Before + 30, "leaderboard like reward items added");
+    r = call("CSLeaderboardLike", { TargetRoleId: userIdB });
+    assert((first(r).items || []).length === 0, "leaderboard like daily limit enforced");
+    r = call("CSLeaderboardLike", { TargetRoleId: userId });
+    assert((first(r).items || []).length === 0, "leaderboard cannot like self");
+
+    // 斗法排行
+    r = call("CSFightRankListReq", { RoleId: userId, Cnt: 10 });
+    let fightList = first(r).RankList || [];
+    assert(Number(first(r).RoleId) === userId && fightList.length >= 2, "fight rank list entries");
+    const fA = fightList.find(function (e) { return Number(e.RoleSimple && e.RoleSimple.RoleId) === userId; });
+    const fB = fightList.find(function (e) { return Number(e.RoleSimple && e.RoleSimple.RoleId) === userIdB; });
+    assert(fA && fB && Number(fA.CurScore) === 12345 && Number(fB.CurScore) === 54321, "fight rank scores");
+    assert(Number(fB.CurRank) < Number(fA.CurRank), "fight rank higher score ranks first");
+    for (let i = 1; i < fightList.length; i++) {
+      assert(Number(fightList[i].CurRank) === Number(fightList[i - 1].CurRank) + 1, "fight rank contiguous");
+    }
+
+    // 个人高光
+    r = call("CSRoleHighLight", { RoleId: userId });
+    let highlights = first(r).HighLightEntities || [];
+    assert(highlights.length >= 6, "personal highlights generated for realm 31");
+    const e106 = highlights.find(function (e) { return Number(e.CfgId) === 106; });
+    assert(e106 && Number(e106.RoleId) === userId && Number(e106.Value1) === 31 && Number(e106.ServerId) === 1, "personal highlight entity fields");
+    assert(Number(e106.AgeAtTheTime) > 0 && Number(e106.YearAtTheTime) > 0 && e106.IsRead === false, "personal highlight age/read defaults");
+
+    // 标记已读
+    r = call("CSHighLightMarkAsRead", { CfgId: [101, 102] });
+    assert(find(r, "SCHighLightMarkAsRead"), "highlight mark read response");
+    r = call("CSRoleHighLight", { RoleId: userId });
+    let afterRead = first(r).HighLightEntities || [];
+    assert(afterRead.filter(function (e) { return Number(e.CfgId) === 101 || Number(e.CfgId) === 102; }).every(function (e) { return e.IsRead === true; }), "highlight read flags persisted");
+    assert(afterRead.filter(function (e) { return Number(e.CfgId) === 106; }).every(function (e) { return e.IsRead === false; }), "unread highlight stays unread");
+
+    // 全服高光主页
+    r = call("CSHighLightMainPageList", { QueryServerId: 1 });
+    let mainHL = first(r);
+    assert(Number(mainHL.RealmTopRoleId) > 0 && (mainHL.CfgIds || []).indexOf(1001) >= 0, "highlight main page configs/top");
+    assert(mainHL.HighLightEntities && mainHL.HighLightEntities["1001"], "highlight main page global entity");
+    assert(Number(mainHL.HighLightEntities["1001"].CfgId) === 1001, "highlight global entity cfg");
+
+    // 全服高光领奖（1001 reward [[2,20]]）
+    const before2 = Number(s.items["2"]) || 0;
+    r = call("CSHighLightMainPageReward", { CfgId: 1001 });
+    let rewardResp = first(r);
+    assert((rewardResp.RewardedCfgIds || []).indexOf(1001) >= 0 && (rewardResp.Items || []).length > 0, "highlight global reward granted");
+    assert(Number(s.items["2"]) === before2 + 20, "highlight global reward item added");
+    r = call("CSHighLightMainPageReward", { CfgId: 1001 });
+    assert((first(r).Items || []).length === 0 && (first(r).RewardedCfgIds || []).filter(function (x) { return Number(x) === 1001; }).length === 1, "highlight global reward only once");
+
+    // 年度详情
+    r = call("CSHighLightOneYearDetail", { QueryCfgId: 1001, QueryServerId: 1 });
+    let yearly = first(r).HighLightEntities || [];
+    assert(yearly.length >= 1 && yearly.some(function (e) { return Number(e.CfgId) === 1001; }), "highlight one-year detail");
+    log("排行榜/高光：主列表/详情/玩家信息/点赞奖励/斗法排行/个人高光/已读/全服高光领奖/年度详情");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -401,7 +502,8 @@ store.runWithSave(saveKey, function () {
 
   // ================= 覆盖审计 =================
   const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket",
-    "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing"];
+    "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing",
+    "Leaderboard", "FightRankList", "HighLight"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
