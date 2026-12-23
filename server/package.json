@@ -10,7 +10,8 @@
     "test:activities": "node test_activities.js",
     "test:chat": "node test_chat.js",
     "test:world": "node test_world.js",
-    "test:growth": "node test_growth.js"
+    "test:growth": "node test_growth.js",
+    "test:pve": "node test_pve.js"
   },
   "keywords": [],
   "author": "",

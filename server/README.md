@@ -28,6 +28,7 @@
   - **灵根试炼（灵根碑 8001）**：建成 8001 后候补池 `BuildingApprentices` 自动产生 2 名候选弟子；`CSApprenticeRecruitReq` 招募入职、`CSApprenticeDismissReq`/`CSApprenticeBatchDismissReq` 拒绝，均推送增量 `SCApprenticeUpdate` 并计入任务 30014“招募或拒绝弟子”次数，候补池自动补充。
   - **仙友唤灵与养成**：`CSFairyLotteryV2`/`CSFairyLotteryV3` 从 `character_tbfairy` 奖池真实抽取仙友（重复转碎片），`SCFairyQuery` 下发 `BattleSkillIds/BattleSkillLvs`、`Attrs`；`CSFairyLevelUp` 按 `character_tbfairylevel` 扣除修为 80001 升级。
   - **PVE 讨伐战斗**：`CSBattleStageStartReq` 构造完整 `BattleStructV2`（我方出阵仙友含 BattleSkillIds/Attrs、怪物组/场景来自 `barrier_tbbarrier`），客户端本地战斗后 `CSFightCheckReq` 结算，服务端回 `SCFightResultRespV2` + `SCBattleStagePassResp`、推进 `battle.stage/pass` 并按 `barrier.rewards` 发奖（含修为 80001），任务 6001 随之推进。
+  - **PVE 探索与跨服战争**：`lib/pve_*.js` 模块（`pve_handlers.js` 聚合挂载到 `explicit`）补齐登天塔（`CSClimbing*`、战报/章节奖励）、秘境迷宫（`CSSMaze*`、`CSMazeTask*`、`CSMazeResetChapter`）、心魔清理、虚天（探索/队伍/战斗/排行/日志/布阵/体力）、天南行纪（格子/完成/追赶/任务/历史）、精卫/流星/冥霄（`CS*Jingwei*`、`CSMeteo*`、`CSMingXiao*`）、世界 Boss 扩展（金 Boss/GVE/HD/扫荡）、荒原战争/跨服战场/区域战争（`CSRegionWar*`、`CSBarrenZoneWar*`、`CSBattleField*`）、宗门灵气（`CSZongMenLingQi*`）与自动挂机/自动讨伐（`CSAutoHunting*`、`CSAutoSearchKillReq`）；状态落档在角色存档 `s.pve.*`，排行/仙门数据按本机真实多账号存档聚合。
   - **聊天（本地 IM 服务器）**：服务端在 `ws://<host>:5300/chat/` 复刻客户端内置聊天 SDK 的 NetMsg 协议（`lib/im_proto_module.js` 为客户端 ChatPB 协议定义，`lib/chat.js` 为聊天服务）：
     - 登录下发 `ChatAppId=1`、`ChatBaseUrl`（随访问 Host 自动生成，可用 `ZH_CHAT_URL` 覆盖）与一次性 `ChatToken`；连接时校验 token 与 roleId，非法连接以 4001 关闭；
     - 连接成功即推送 `LoginResultPush` 与 `InitPush`（世界频道 `C{appId}_serverId_{serverId}`；加入仙门后自动带仙门频道与公告频道），支持 `ConfigReq/ConfigRet`、`JoinChannelReq/ExitChannelReq`、`WSPingReq`、`TextCheckReq`、`UserInfoReq`、`UserChannelSettingReq`、Emoji/设置/已读等初始化请求；
@@ -192,6 +193,7 @@ CSYourReq: function (ctx, body) {
 ## 自动化测试
 
 - `node test_growth.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖主角/弟子成长、仙途天赋、神通/天书/羁绊、丹房炼丹、渡劫、布阵/战斗队列/PVP/模拟战/章节奖励、装备/法宝/至宝、仙友后续养成、宠物扩展与弟子社交全部目标协议（输出 `ALL GROWTH / PROGRESSION CHECKS PASSED`）。
+- `node test_pve.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖登天塔、秘境迷宫、心魔清理、虚天探索/队伍/排行、天南行纪、精卫/流星/冥霄、世界 Boss 扩展（金 Boss/GVE/HD/扫荡）、荒原战争、跨服战场、区域战争、宗门灵气与自动挂机全部目标协议（输出 `ALL PVE / EXPLORATION / WAR CHECKS PASSED`）。
 - `node test_world.js`：三个账号（server 1 x2 + server 2 x1）验证 GVG 任务/挖掘、联盟集结创建/加入/加速/取消、城池增援驻防、仙门互助、跨服王座匹配/榜/战况/国王任命/奖励、赛季道统/S2 交换/赛季队伍（输出 `ALL WORLD / CROSS-SERVER REGRESSION CHECKS PASSED`）。
 - `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。

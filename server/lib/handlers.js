@@ -6360,6 +6360,7 @@ const explicit = {
         { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
         { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
         ...growth.loginPushes(state),
+        ...pve.loginPushes(state),
         { name: "SCLoginComplete", obj: {} }
       ];
     });
@@ -16294,6 +16295,25 @@ const growth = createGrowthHandlers({
 });
 Object.assign(explicit, growth.handlers);
 Object.assign(explicitResponseNames, growth.responseNames);
+
+// PVE / 探索 / 跨服战争子系统（登天塔、秘境迷宫、心魔、虚天、天南、精卫/流星/冥霄、
+// 世界 Boss 扩展、荒原/跨服战场/区域战争、宗门灵气、自动挂机）统一挂载。
+const createPveHandlers = require("./pve_handlers");
+const pve = createPveHandlers({
+  store: store,
+  config: config,
+  proto: proto,
+  addItem: addItem,
+  itemListPush: itemListPush,
+  rolePropsObj: rolePropsObj,
+  playerCombatScore: playerCombatScore,
+  buildingLevel: buildingLevel,
+  evaluateTasks: evaluateTasks,
+  taskChangedPush: taskChangedPush,
+  fairyListObj: fairyListObj
+});
+Object.assign(explicit, pve.handlers);
+Object.assign(explicitResponseNames, pve.responseNames);
 
 const lowerToName = new Map();
 for (const n of Object.keys(proto.byName)) {
