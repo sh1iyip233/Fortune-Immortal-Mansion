@@ -352,6 +352,16 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length === 0, "block goal progress reward granted twice");
   log("方块：自选大奖、开始/点格扣道具/重复拒绝、商店奖励领取、下一层推进、进度档位奖励");
 
+  // ================= 8) 云游（CSActivityYunYouFinishReq）=================
+  r = call("CSActivityYunYouFinishReq", { payload: JSON.stringify({ step: 1, from: "test" }) });
+  assert(r[0].name === "SCActivityYunYouInfoNotify", "yunyou response name mismatch");
+  assert(s.yunyou && Number(s.yunyou.finishCount) === 1, "yunyou finish count not persisted");
+  assert(String(s.yunyou.lastPayload).indexOf("step") >= 0, "yunyou payload not recorded");
+  assert(s.yunyou.lastParsed && Number(s.yunyou.lastParsed.step) === 1, "yunyou json payload not parsed");
+  r = call("CSActivityYunYouFinishReq", { payload: "plain" });
+  assert(Number(s.yunyou.finishCount) === 2, "yunyou second finish not counted");
+  log("云游：完成请求显式派发与响应、payload 落档解析");
+
   console.log("\nALL ACTIVITY MINIGAME CHECKS PASSED (" + called.size + " protocols called)");
   try { console.log("  covered: " + Array.from(called).sort().join(", ")); } catch (e) {}
 });
