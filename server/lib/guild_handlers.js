@@ -7,13 +7,19 @@
 const createGuildCommon = require("./guild_common");
 const createCelebration = require("./guild_celebration");
 const createFairyBoat = require("./guild_fairyboat");
+const createActivity = require("./guild_activity");
+const createMobilize = require("./guild_mobilize");
+const createBattle3v3 = require("./guild_battle3v3");
 
 function createGuildHandlers(api) {
   if (!api.config) api.config = require("./config");
   const C = createGuildCommon(api);
   const modules = [
     createCelebration(api, C),
-    createFairyBoat(api, C)
+    createFairyBoat(api, C),
+    createActivity(api, C),
+    createMobilize(api, C),
+    createBattle3v3(api, C)
   ];
   const handlers = {};
   const responseNames = {};

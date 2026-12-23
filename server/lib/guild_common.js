@@ -127,6 +127,15 @@ function createGuildCommon(api) {
   function pairsToItems(pairs) {
     if (!Array.isArray(pairs)) return [];
     const out = [];
+    // 支持两种写法：扁平 [id,num,id,num] 与嵌套 [[id,num],...]
+    if (pairs.length && Array.isArray(pairs[0])) {
+      pairs.forEach(function (p) {
+        const id = Number(p && p[0]);
+        const n = Number(p && p[1]);
+        if (id > 0 && n > 0) out.push({ ItemId: id, ItemNum: n });
+      });
+      return out;
+    }
     for (let i = 0; i + 1 < pairs.length; i += 2) {
       const id = Number(pairs[i]);
       const n = Number(pairs[i + 1]);

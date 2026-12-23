@@ -44,6 +44,20 @@ store.runWithSave(saveKey, function () {
   }
   function first(r) { return r[0].obj || {}; }
   function find(r, name) { return r.find(function (x) { return x.name === name; }); }
+  // 部分老协议在 proto 中只有 CS 请求没有对应 SC 回包，服务端仅做状态变更（允许空回包）
+  function callEmpty(name, body) {
+    called.add(name);
+    const responses = handlers.handle(ctx, { name: name, body: body || {} });
+    assert(Array.isArray(responses), name + " returned non-array");
+    assert(handlers.isExplicit(name), name + " not explicitly dispatched");
+    responses.forEach(function (r) {
+      assert(!!r.name, name + " response without name");
+      const buf = proto.encodeMessage(r.name, r.obj || {});
+      const back = proto.decodeMessage(r.name, buf);
+      assert(back && typeof back === "object", name + " -> " + r.name + " decode failed");
+    });
+    return responses;
+  }
 
   // 建立仙门（消耗 1000 灵玉）
   const guildName = ("测" + String(userId)).slice(0, 6);
@@ -312,8 +326,265 @@ store.runWithSave(saveKey, function () {
   assert(Number(goldBoat.GuardRoleSimple.RoleId) === userId, "golden boat guarded by buyer");
   log("仙门飞舟：详情/分享/领取/金舟");
 
+  // ================= 仙门周星 =================
+  function weekStartMsOf(now) {
+    const d = new Date(now);
+    d.setHours(0, 0, 0, 0);
+    const dow = (d.getDay() + 6) % 7;
+    d.setDate(d.getDate() - dow);
+    return d.getTime();
+  }
+  const weekMs = weekStartMsOf(Date.now());
+  r = call("CSGuildWeeklyStarInfoReq", { WeekStartMs: weekMs });
+  let ws = first(r);
+  assert(ws.Error === 0 && Number(ws.WeekStartMs) === weekMs, "weekly star info base");
+  assert(ws.Awards.length >= 1 && ws.Awards[0].Ranking.length >= 2, "weekly star awards ranking");
+  assert(ws.LikeStages.length === 3, "weekly star like stages");
+  assert(ws.ShouldShowNotice === true, "weekly star notice flag initially true");
+
+  // 给同门乙点赞（带表情）
+  r = call("CSGuildWeeklyStarLikeReq", { WeekStartMs: weekMs, AwardType: 1, TargetRoleId: userIdB, EmojiId: 1 });
+  let wsLike = first(r);
+  assert(wsLike.Error === 0 && wsLike.IsLiked === true && wsLike.LikeCount === 1, "weekly star like target");
+  assert(wsLike.TotalLikeCount === 1 && wsLike.PersonalLikeCount === 1, "weekly star like totals");
+  assert(wsLike.EmojiDetails.length === 1 && Number(wsLike.EmojiDetails[0].Count) === 1, "weekly star emoji detail");
+  assert(find(r, "SCGuildWeeklyStarLikeChangedNtf"), "weekly star like changed ntf");
+  // 重复点赞不重复计数
+  r = call("CSGuildWeeklyStarLikeReq", { WeekStartMs: weekMs, AwardType: 1, TargetRoleId: userIdB, EmojiId: 1 });
+  assert(first(r).LikeCount === 1 && first(r).TotalLikeCount === 1, "weekly star like idempotent");
+
+  // 个人累计 1 次点赞 -> 可领第 1 档阶段奖励
+  r = call("CSGuildWeeklyStarClaimStageRewardReq", { WeekStartMs: weekMs, StageId: 1 });
+  let wsClaim = first(r);
+  assert(wsClaim.Error === 0 && wsClaim.StageId === 1 && wsClaim.Items.length > 0, "weekly star claim stage 1");
+  r = call("CSGuildWeeklyStarClaimStageRewardReq", { WeekStartMs: weekMs, StageId: 1 });
+  assert(first(r).Error !== 0 && first(r).Items.length === 0, "weekly star duplicate stage claim rejected");
+  r = call("CSGuildWeeklyStarClaimStageRewardReq", { WeekStartMs: weekMs, StageId: 3 });
+  assert(first(r).Error !== 0, "weekly star unmet stage claim rejected");
+
+  // 提醒/结果已读标记
+  r = call("CSGuildWeeklyStarMarkNoticeShownReq", { WeekStartMs: weekMs });
+  assert(first(r).Error === 0 && Number(first(r).WeekStartMs) === weekMs, "weekly star mark notice");
+  r = call("CSGuildWeeklyStarMarkResultViewedReq", { WeekStartMs: weekMs });
+  assert(first(r).Error === 0 && Number(first(r).WeekStartMs) === weekMs, "weekly star mark result viewed");
+  r = call("CSGuildWeeklyStarInfoReq", { WeekStartMs: weekMs });
+  ws = first(r);
+  assert(ws.ShouldShowNotice === false, "weekly star notice cleared");
+  assert(ws.TotalLikeCount === 1 && ws.PersonalLikeCount === 1, "weekly star info like persisted");
+  assert(ws.LikeStages[0].Claimed === true, "weekly star stage claimed flag");
+
+  // 历史（分页）
+  r = call("CSGuildWeeklyStarHistoryReq", { CursorWeekStartMs: 0, Limit: 5 });
+  let wsHist = first(r);
+  assert(wsHist.Error === 0 && wsHist.Records.length === 5 && wsHist.HasMore === true, "weekly star history page 1");
+  assert(Number(wsHist.NextCursorWeekStartMs) > 0 && wsHist.Records[0].Mvp.RoleId > 0, "weekly star history cursor/mvp");
+  r = call("CSGuildWeeklyStarHistoryReq", { CursorWeekStartMs: Number(wsHist.NextCursorWeekStartMs), Limit: 5 });
+  let wsHist2 = first(r);
+  assert(wsHist2.Records.length === 3 && wsHist2.HasMore === false, "weekly star history page 2");
+  log("仙门周星：信息/点赞/阶段奖励/标记/历史");
+
+  // ================= 仙门单 Boss =================
+  callEmpty("CSGuildSingleBossChallengeReq", {});
+  assert(Number(g.singleBoss.challengeCount[String(userId)]) === 1, "single boss challenge count");
+  assert(Number(g.singleBoss.totalDamage) > 0, "single boss damage recorded");
+  let singleRewardFrames = callEmpty("CSGuildSingleBossProgressRewardReq", {});
+  assert(Array.isArray(singleRewardFrames), "single boss progress reward dispatch");
+  assert(Array.isArray(g.singleBoss.rankList) && g.singleBoss.rankList.length >= 1, "single boss rank list persisted");
+  callEmpty("CSGuildSingleBossRankListReq", {});
+  assert(g.singleBoss.rankList[0].RoleId === userId, "single boss rank first is self");
+  log("仙门单 Boss：挑战/进度奖励/排行");
+
+  // ================= 仙门周 Boss =================
+  r = call("CSQueryGuildWeekBossStatusReq", {});
+  let wbStatus = first(r);
+  assert(wbStatus.BossPos.X > 0 && wbStatus.BossPos.Y > 0, "week boss status pos");
+  const bossId = Number(g.weekBoss.bossId) || 0;
+  // 以真实成员伤害状态模拟击杀/攻击结算后的数据
+  g.weekBoss.bossId = bossId || 10101;
+  g.weekBoss.attackCountByRole[String(userId)] = 1;
+  g.weekBoss.damageByRole[String(userId)] = 20000000000;
+  g.weekBoss.totalDamage = 20000000000;
+  r = call("CSQueryGuildWeekBossActInfoReq", {});
+  let wbAct = first(r);
+  assert(wbAct.Status === 1 && wbAct.TotalGuildDamage === 20000000000, "week boss act info damage");
+  assert(Number(wbAct.Damage) === 20000000000 && wbAct.AttackCount === 1, "week boss act info self");
+  assert(wbAct.RewardIdList.length > 0, "week boss eligible reward ids");
+  assert(Number(wbAct.BestRoleInfo.RoleSimple.RoleId) === userId, "week boss best role");
+  r = call("CSQueryGuildWeekBossStatusReq", {});
+  assert(first(r).Status === 1 && first(r).AttackCount === 1, "week boss status after attack");
+  r = call("CSQueryGuildWeekBossAttackRecordsReq", {});
+  let wbRec = first(r);
+  assert(wbRec.RecordList.length === 1 && wbRec.RecordList[0].RecordList.length >= 2, "week boss attack records");
+  assert(Number(wbRec.RecordList[0].RecordList[0].Damage) === 20000000000, "week boss record max damage");
+  r = call("CSQueryGuildWeekBossRankListReq", { Index: 0, Type: 1 });
+  let wbRank = first(r);
+  assert(wbRank.RankList.length >= 2 && Number(wbRank.RankList[0].RoleId) === userId, "week boss rank list");
+  assert(Number(wbRank.SelfRank.RoleId) === userId && Number(wbRank.SelfRank.Rank) === 1, "week boss self rank");
+  r = call("CSQueryGuildWeekBossRankDetailReq", { Index: 0, Type: 1, RoleId: userId });
+  assert(Number(first(r).ArmyInfoStruct.RoleSimple.RoleId) === userId, "week boss rank detail army");
+  r = call("CSGetGuildWeekBossDamageRewardReq", { RewardIdList: [] });
+  let wbRew = first(r);
+  assert(wbRew.Rewards.length > 0 && wbRew.RewardIdList.length > 0, "week boss damage reward granted");
+  r = call("CSGetGuildWeekBossDamageRewardReq", { RewardIdList: wbRew.RewardIdList });
+  assert(first(r).Rewards.length === 0, "week boss damage reward not repeated");
+  log("仙门周 Boss：状态/活动信息/战报/排行/详情/伤害奖励");
+
+  // ================= 讨价还价商店 =================
+  r = call("CSGuildFetchBargainStoreInfoReq", {});
+  let bg = first(r);
+  assert(bg.OriginPrice === 1000 && bg.CurrPrice === 1000 && bg.BuyItems.length === 1, "bargain info initial");
+  assert(bg.CanBargainMemberCount >= 2, "bargain can bargain members");
+  r = call("CSGuildBargainStoreBargainReq", {});
+  let bgBargain = first(r);
+  assert(bgBargain.Result === 0 && bgBargain.BargainRecords.length === 1, "bargain reduce price");
+  assert(g.bargainStore.currPrice < 1000, "bargain price decreased");
+  assert(find(r, "SCGuildBargainNewPriceNtf"), "bargain new price ntf");
+  r = call("CSGuildBargainStoreBargainReq", {});
+  assert(first(r).Result === 2702, "same member cannot bargain twice");
+  asB(function () {
+    const rb = call("CSGuildBargainStoreBargainReq", {});
+    assert(first(rb).Result === 0 && first(rb).BargainRecords.length === 2, "second member bargains");
+  });
+  r = call("CSGuildBargainStoreFakeTimesReq", { FakeTimes: 1 });
+  assert(first(r).Result === 0, "bargain fake times resp");
+  const priceBeforeBuy = Number(g.bargainStore.currPrice);
+  const count62Before = Number(s.items["62"]) || 0;
+  const lingyuBeforeBuy = Number(s.items["2"]) || 0;
+  r = call("CSGuildBargainStoreBuyReq", { BuyTsMillis: Date.now(), BuyItems: [{ ItemId: 62, Count: 2 }] });
+  let bgBuy = first(r);
+  assert(bgBuy.Result === 0 && bgBuy.BuyItems.length === 1 && Number(bgBuy.BuyItems[0].Count) === 2, "bargain buy success");
+  assert((Number(s.items["62"]) || 0) === count62Before + 2, "bargain buy grants items");
+  assert((Number(s.items["2"]) || 0) === lingyuBeforeBuy - priceBeforeBuy, "bargain buy consumes lingyu");
+  r = call("CSGuildBargainStoreBuyReq", { BuyTsMillis: Date.now(), BuyItems: [{ ItemId: 62, Count: 2 }] });
+  assert(first(r).Result === 2703, "bargain duplicate buy rejected");
+  log("讨价还价商店：信息/砍价/假次数/购买");
+
+  // ================= 仙门宝库 =================
+  callEmpty("CSGuildTreasureFetchListReq", {});
+  assert(Array.isArray(g.guildTreasure.fetchList) && g.guildTreasure.fetchList.length > 0, "treasure fetch list built");
+  const beforeTreasure2 = Number(s.items["2"]) || 0;
+  let trFrames = callEmpty("CSGuildTakeTreasureAllReq", {});
+  assert((Number(s.items["2"]) || 0) > beforeTreasure2, "take treasure all grants items");
+  assert(g.guildTreasure.fetchList.length === 0, "take treasure all clears list");
+  assert(trFrames.length === 0 || trFrames.some(function (x) { return x.name === "SCItemListResp"; }), "take treasure all item push");
+  const beforeBig = Number(s.items["80007"]) || 0;
+  callEmpty("CSGuildTakeBigTreasureReq", {});
+  assert((Number(s.items["80007"]) || 0) === beforeBig + 1, "take big treasure grants once");
+  callEmpty("CSGuildTakeBigTreasureReq", {});
+  assert((Number(s.items["80007"]) || 0) === beforeBig + 1, "take big treasure daily limit");
+  log("仙门宝库：取宝列表/领取全部/大宝库");
+
+  // ================= 仙门动员 =================
+  r = call("CSGuildMobilizeInfoReq", {});
+  let mob = first(r);
+  assert(mob.GuildUnlocked === true && mob.Taskes.length >= 22, "mobilize info tasks generated");
+  assert(mob.RemainingClaimQuota === 8 && mob.TotalClaimQuota === 8, "mobilize initial quota");
+  const personalSlot = mob.Taskes.find(function (x) { return Number(x.TaskType) === 2 && Number(x.State) === 1; });
+  assert(!!personalSlot, "mobilize personal slot available");
+  r = call("CSGuildMobilizeTaskOpReq", { Op: 1, Slot: { TaskType: 2, Index: personalSlot.Index, TaskUid: personalSlot.TaskUid } });
+  let slotNtf = find(r, "SCGuildMobilizeTaskSlotNtf");
+  assert(slotNtf && Number(slotNtf.obj.TaskSlot[0].State) === 2 && Number(slotNtf.obj.TaskSlot[0].DeadlineMs) > Date.now(), "mobilize claim task -> in progress");
+  r = call("CSGuildMobilizeInfoReq", {});
+  assert(first(r).RemainingClaimQuota === 7, "mobilize claim consumes quota");
+  r = call("CSGuildMobilizeTaskOpReq", { Op: 5, Slot: { TaskType: 2, Index: personalSlot.Index, TaskUid: personalSlot.TaskUid } });
+  slotNtf = find(r, "SCGuildMobilizeTaskSlotNtf");
+  assert(Number(slotNtf.obj.TaskSlot[0].State) === 3, "mobilize speed up completes task");
+  r = call("CSGuildMobilizeTaskOpReq", { Op: 3, Slot: { TaskType: 2, Index: personalSlot.Index, TaskUid: personalSlot.TaskUid } });
+  slotNtf = find(r, "SCGuildMobilizeTaskSlotNtf");
+  assert(Number(slotNtf.obj.TaskSlot[0].State) === 5, "mobilize task reward finished");
+  r = call("CSGuildMobilizeInfoReq", {});
+  mob = first(r);
+  assert(Number(mob.PersonalScore) >= 4000 && Number(mob.GuildScore) >= 4000, "mobilize task score added");
+  assert(Number(mob.PersonalRank) === 1, "mobilize personal rank self first");
+
+  r = call("CSGuildMobilizeClaimStageRewardReq", { StageId: 1 });
+  let mobStage = first(r);
+  assert(mobStage.Rewards.length > 0 && mobStage.ClaimedStageIds.indexOf(1) >= 0, "mobilize claim stage reward");
+  r = call("CSGuildMobilizeClaimStageRewardReq", { StageId: 1 });
+  assert(first(r).Rewards.length === 0, "mobilize stage reward not repeated");
+
+  r = call("CSGuildMobilizeBuyQuotaReq", { BuyCount: 1 });
+  let mobBuy = first(r);
+  assert(mobBuy.BoughtQuotaToday === 1 && mobBuy.RemainingClaimQuota === 8, "mobilize buy quota");
+
+  r = call("CSGuildMobilizeGuildRankReq", {});
+  let mobGrank = first(r);
+  assert(mobGrank.RankList.length >= 1 && Number(mobGrank.SelfRank.GuildId) === Number(g.id), "mobilize guild rank");
+  r = call("CSGuildMobilizePersonalRankReq", {});
+  let mobPrank = first(r);
+  assert(mobPrank.RankList.length >= 2 && Number(mobPrank.SelfRank.RoleId) === userId && Number(mobPrank.SelfRank.Rank) === 1, "mobilize personal rank");
+
+  r = call("CSGuildMobilizeVaultDataReq", {});
+  let mobVault = first(r);
+  assert(mobVault.RemainingSlots.length === 8 && Number(mobVault.RemainingSlots[0].RemainingSlots) === 15, "mobilize vault data");
+  r = call("CSGuildMobilizeVaultQueryAssignInfoReq", {});
+  assert(first(r).UnassignedRoles.length >= 2 && first(r).AssignedRoles.length === 0, "mobilize vault assign info");
+  r = call("CSGuildMobilizeVaultAssignReq", { TierId: 1, TargetRoleId: [userId] });
+  let mobAssign = first(r);
+  assert(mobAssign.TargetRoleId.length === 1 && Number(mobAssign.TargetRoleId[0]) === userId && mobAssign.RemainingSlots === 14, "mobilize vault assign");
+  assert(find(r, "SCGuildMobilizeVaultAssignNtf"), "mobilize vault assign ntf");
+  r = call("CSGuildMobilizeVaultDataReq", {});
+  assert(Number(first(r).RemainingSlots[0].RemainingSlots) === 14, "mobilize vault remaining decremented");
+  r = call("CSGuildMobilizeVaultQueryAssignInfoReq", {});
+  assert(first(r).AssignedRoles.some(function (x) { return Number(x.RoleId) === userId; }), "mobilize vault assigned role");
+  r = call("CSGuildMobilizeVaultAssignRecordReq", { TierId: 1 });
+  assert(first(r).Records.length === 1 && Number(first(r).Records[0].RewardedPlayerInfo.RoleId) === userId, "mobilize vault assign record");
+  r = call("CSGuildMobilizeInfoReq", {});
+  assert(first(r).VaultReceived === true, "mobilize vault received flag");
+  log("仙门动员：任务/阶段奖励/购买次数/排行/宝库分配");
+
+  // ================= 3V3 帮战 =================
+  r = call("CSQueryGuildBattle3V3ActInfoReq", {});
+  let b3 = first(r);
+  assert(b3.Status === 1 && Number(b3.Result.Rank) === 1 && b3.UniqueId, "3v3 act info");
+  assert(Number(b3.EnemyGuildInfo.GuildId) > 0 && b3.SelfRoundInfos.length === 1, "3v3 act enemy/round info");
+  r = call("CSDoGuildBattle3V3SignupReq", {});
+  let b3Sign = first(r);
+  assert(b3Sign.SignupRoleSimpleList.some(function (x) { return Number(x.RoleId) === userId; }), "3v3 signup");
+  r = call("CSInviteGuildBattle3V3SignupReq", { RoleList: [userIdB], UninvitableCount: 1 });
+  let b3Invite = first(r);
+  assert(Number(b3Invite.InvitedTimeMap[String(userIdB)]) > 0 && b3Invite.UninvitableCount === 1, "3v3 invite record");
+  r = call("CSQueryGuildBattle3V3RouteReq", {});
+  let b3Route = first(r);
+  assert(b3Route.SelfRouteRoleInfos.length >= 2 && b3Route.EnemyRouteRoleInfos.length >= 1, "3v3 routes self/enemy");
+  assert(Number(b3Route.EnemyGuildSimple.GuildSimple.GuildId) > 0, "3v3 enemy stage rank");
+  r = call("CSChangeGuildBattle3V3RouteReq", { Route: 1, FormationList: [1, 2, 3] });
+  assert(find(r, "SCChangeGuildBattle3V3RouteResp"), "3v3 change route resp");
+  r = call("CSQueryGuildBattle3V3ActInfoReq", {});
+  assert(first(r).IsModified === true && first(r).ModifiedRoleList.indexOf(userId) >= 0, "3v3 modified role recorded");
+  r = call("CSChangeMemberGuildBattle3V3RouteReq", { MemberRoleIds: [userIdB], Route: 2 });
+  let b3MemberRoute = first(r);
+  assert(b3MemberRoute.RouteRoleInfos.some(function (x) { return Number(x.RoleSimple.RoleId) === userIdB && Number(x.Route) === 2; }), "3v3 change member route");
+  r = call("CSQueryGuildBattle3V3RollBackRouteReq", {});
+  let b3Roll = first(r);
+  assert(b3Roll.RouteRoleInfos.length >= 2 && !b3Roll.RouteRoleInfos.some(function (x) { return Number(x.RoleSimple.RoleId) === userIdB && Number(x.Route) === 2; }), "3v3 rollback route");
+  r = call("CSQueryGuildBattle3V3GroupRankReq", {});
+  let b3Grank = first(r);
+  assert(b3Grank.RankList.length === 2 && Number(b3Grank.SelfRank.Rank) === 1, "3v3 group rank");
+  r = call("CSQueryGuildBattle3V3StageRankReq", {});
+  let b3Srank = first(r);
+  assert(b3Srank.RankList.length === 2 && Number(b3Srank.SelfRank.GuildSimple.GuildId) === Number(g.id), "3v3 stage rank");
+  r = call("CSQueryGuildBattle3V3OperationLogReq", {});
+  assert(first(r).LogList.length >= 3, "3v3 operation logs");
+  r = call("CSQueryGuildBattle3V3RoleArmyInfoReq", { RoleId: userId, GuildId: g.id });
+  let b3Army = first(r);
+  assert(b3Army.ArmyDetails.length === 3 && b3Army.ArmyDetails[0].Fairys.length > 0 && b3Army.FabaoInfo, "3v3 role army info");
+  r = call("CSQueryGuildBattle3V3RoundInfoReq", {});
+  let b3Round = first(r);
+  assert(b3Round.RoundInfos.length === 1 && b3Round.RoundInfos[0].BattleGuilds[0].GuildInfos.length === 2, "3v3 round info");
+  r = call("CSQueryGuildBattle3V3BattleReplay", { ReplayId: 1 });
+  let b3Replay = first(r).Replay;
+  assert(Number(b3Replay.ReplayId) === 1 && Number(b3Replay.TopGuildId) === Number(g.id), "3v3 battle replay");
+  assert(b3Replay.GuildSimpleInfoMap && Object.keys(b3Replay.GuildSimpleInfoMap).length >= 2, "3v3 replay guild map");
+  log("3V3 帮战：活动/报名/邀请/分路/回退/排行/日志/阵容/轮次/回放");
+
   // ================= 覆盖审计 =================
-  const kw = ["GuildCelebration", "GuildFairyBoat", "AttackGuildFairyBoat"];
+  const kw = [
+    "GuildCelebration", "GuildFairyBoat", "AttackGuildFairyBoat",
+    "GuildWeeklyStar", "GuildSingleBoss", "GuildBattle3V3", "GuildMobilize",
+    "GuildBargainStore", "GuildFetchBargainStoreInfoReq",
+    "GuildTake", "GuildTreasureFetchList", "GuildWeekBoss"
+  ];
   const targets = Object.keys(proto.byName).filter(function (n) {
     return n.startsWith("CS") && kw.some(function (k) { return n.indexOf(k) >= 0; });
   });
