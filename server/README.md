@@ -43,6 +43,7 @@
     - 仙侣鸾驾 `CSStartCoupleFairyBoatReq` / `CSJoinCoupleFairyBoatReq` / `CSChangeCoupleFairyBoatReq` 持久化鸾驾与奖励；
     - 离婚 `CSStartToDivorceReq` → `CSAgreeToDivorceReq` / `CSRejectToDivorceReq` 双方状态同步并累计 `DivorceCount`。
   - **社交点赞**：`CSSocialClickLikeReq`（按日限次、跨账号给目标加赞并推送 `SCSocialClickLikeNtf`）、`CSQueryNewSocialClickLikeReq`、`CSQueryRoleSocialLikeResourceDetailReq`、`CSQuerySocialClickLikeActivityInfoReq/RankReq`、`CSQuerySocialClickLikeRecordsReq` 均为真实存档数据；登录后目标存档的 `likeCount` 会被保留。
+  - **交易/社交扩展**：`lib/social_*.js` 模块（`social_handlers.js` 聚合挂载）补齐拍卖行 `CSBid*`（挂单/查询/购买/取消，跨账号结算）、物品交换 `CSItemExchange*`（按 `compensate_tbexchange` 配方兑换）、红包 `CSRedPacketSimpleListReq`/`CSRedPacketInfoReq`/`CSRecvRedPacketReq`/`CSRedPacketRecvUpdateReq`、师徒全套（申请/撤回/审批/主页信息/灌顶/传承装备/任务奖励/师门设置/坐标/出师）、通用排行榜与高光（`CSLeaderboard*`、`CSFightRankListReq`、`CSHighLight*`、`CSRoleHighLight`）、分享/阅读分享/礼包码、订阅/问卷/特权卡/每日 VIP，以及邮件扩展（Mail2 查询 ID/内容/已读/删除/领附件、旧邮件已读/删除/领附件、客户端标记、NX 分享/他人邮件/战报查询与公告投票）；共享数据落盘在 `world_state.json` 的 `bid`/`redPackets`/`shareActions`，其余落档在各角色存档 `s.itemExchange`/`s.shitu`/`s.highlight`/`s.share`/`s.subscribe`/`s.survey`/`s.privilege`/`s.vip`/`s.mails`。
   - **帮派**：创建帮派（玩家为盟主）、帮派主信息/成员/列表查询、申请加入与一键加入，入盟状态持久化。仙门大厅等级/材料/捐献次数、仙盟科技（节点等级与进度按 `guild_tech_*` 配置推进）、每日宝箱、仙盟日志均为真实存档数据。
   - **战斗关卡**：开启关卡、关卡信息、通关（推进下一关并发奖励）；离线战斗奖励按离线时长结算（上限 12 小时）。
   - **竞技场**：本地机器人对手、排行信息、挑战结算（积分变化并持久化）。
@@ -203,6 +204,7 @@ CSYourReq: function (ctx, body) {
 - `node test_chat.js`：两个账号登录并连接本地聊天服，验证握手、配置、加入频道、发消息、实时广播、历史消息、游戏服聊天桥接与非法 token 拒绝（输出 `ALL CHAT REGRESSION CHECKS PASSED`）。
 - `node test_activities.js`：注册全新账号验证转盘、Corona 轮盘、金字塔、灵蛋、探宝、基金、累计充值、冲榜与战令的抽奖扣费/进度/领奖闭环（输出 `ALL ACTIVITY REGRESSION CHECKS PASSED`）。
 - `node test_social.js`：注册两个账号并登录，验证道侣邀请/同意/送礼/称号/鸾驾/互助/离婚与跨账号社交点赞全流程（输出 `ALL SOCIAL / COUPLE REGRESSION CHECKS PASSED`）。
+- `node test_social_ext.js`：进程内驱动真实派发表并校验 protobuf 编解码，覆盖拍卖行、物品交换、红包、师徒全套、通用排行榜/斗法排行/高光、分享/阅读分享/礼包码、订阅/问卷/特权卡/每日 VIP 与邮件扩展全部目标协议（多账号跨存档验证，输出 `ALL TRADE / SOCIAL EXT CHECKS PASSED`）。
 - `node test_client.js`：通过 HTTP 注册全新账号（多账号 Token）→ WS `CSServerListLS`/`CSLogin` → clean 初始状态校验 → 任务领奖 → 建筑升级/建造 → 弟子派驻 → 灵根试炼招募/拒绝 → 仙友抽卡 → 讨伐 1-1 战斗结算（校验 BattleSkillIds/Attrs/修为奖励）→ 仙友升级扣修为 → NX 邮件领取 → 仙门创建/主信息/大厅/推荐 → 竞技场对手/排行 → 充值计数/首充/限购/代金券礼包；全部成功时输出 `ALL PROTOCOL REGRESSION CHECKS PASSED`。
 - 服务端每个请求/响应都会追加到 `server/logs/requests.jsonl`；`ZH_LOG=0` 可关闭。日志超过 `ZH_LOG_MAX_MB`（默认 32MB）自动轮转到 `requests.jsonl.1`，启动时若发现遗留的超大日志会移到 `logs/archive/`；同一请求每秒只记录前 20 次（之后每 100 次记一条），避免异常轮询把日志刷爆。
 - `server/cdp_*.js` 是本地 Edge 无头浏览器调试脚本（打开网页版、截图、读取场景、`cdp_tap.js` 模拟点击），不参与运行。
