@@ -8,6 +8,7 @@ const createCommon = require("./social_common");
 const createAuction = require("./social_auction");
 const createExchange = require("./social_exchange");
 const createRedPacket = require("./social_redpacket");
+const createShiTu = require("./social_shitu");
 
 function createSocialHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -16,7 +17,8 @@ function createSocialHandlers(api) {
   const modules = [
     createAuction(api, C),
     createExchange(api, C),
-    createRedPacket(api, C)
+    createRedPacket(api, C),
+    createShiTu(api, C)
   ];
   const handlers = {};
   const responseNames = {};

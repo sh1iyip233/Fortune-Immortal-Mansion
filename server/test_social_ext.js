@@ -263,6 +263,129 @@ store.runWithSave(saveKey, function () {
     log("红包：简易列表/详情/领取发奖/重复与上限校验/多账号领取");
   })();
 
+  // ================= 师徒 =================
+  (function shiTuSection() {
+    function setBuilding(st, id, level) {
+      const b = (st.buildings || []).find(function (x) { return Number(x.id) === Number(id); });
+      if (b) b.level = level;
+    }
+    setBuilding(s, 1001, 15);
+    setBuilding(sb, 1001, 11);
+    s.slg.x = 3; s.slg.y = 4;
+    sb.slg.x = 5; sb.slg.y = 6;
+    s.gears = (s.gears || []).filter(function (g) { return Number(g.uid) !== 90001 && Number(g.uid) !== 90002; });
+    s.gears.push({ uid: 90001, cfgId: 888001, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
+    s.gears.push({ uid: 90002, cfgId: 888002, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
+
+    // 乙向甲拜师
+    let br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "求收留" }); });
+    let applyResp = first(br2);
+    assert(Number(applyResp.InfoType) === 1 && Number(applyResp.Info.RoleId) === userId, "shitu send apply returns target info");
+    assert(sb.shitu.sent.some(function (r) { return Number(r.roleId) === userId && Number(r.infoType) === 1; }), "shitu sent apply recorded");
+    assert(s.shitu.received.some(function (r) { return Number(r.roleId) === userIdB && Number(r.infoType) === 1; }), "shitu received apply recorded");
+
+    // 重复申请被拒绝
+    br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "再求" }); });
+    assert(sb.shitu.sent.filter(function (r) { return Number(r.infoType) === 1; }).length === 1, "duplicate shitu apply rejected");
+
+    // 查询已发/已收
+    br2 = asB(function () { return call("CSGetShiTuSentAppliesReq", { InfoType: 1 }); });
+    assert((first(br2).Infos || []).some(function (i) { return Number(i.RoleId) === userId; }), "shitu sent applies list");
+    let r = call("CSGetShiTuReceivedAppliesReq", { InfoType: 1 });
+    assert((first(r).Infos || []).some(function (i) { return Number(i.RoleId) === userIdB && i.Text === "求收留"; }), "shitu received applies list");
+
+    // 撤销申请
+    br2 = asB(function () { return call("CSRevokeShiTuApplyReq", { InfoType: 1, RoleId: userId }); });
+    assert(Number(first(br2).InfoType) === 1 && Number(first(br2).RoleId) === userId, "shitu revoke apply response");
+    assert(!sb.shitu.sent.some(function (x) { return Number(x.roleId) === userId; }), "shitu revoke clears sent");
+    assert(!s.shitu.received.some(function (x) { return Number(x.roleId) === userIdB; }), "shitu revoke clears received");
+
+    // 重新申请并审批通过
+    br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "愿入仙门" }); });
+    assert(Number(first(br2).Info.RoleId) === userId, "shitu re-apply ok");
+    r = call("CSHandleShiTuReceivedApplyReq", { InfoType: 1, RoleId: userIdB, IsAccept: true });
+    let handleResp = first(r);
+    assert(handleResp.IsAccept === true && Number(handleResp.RoleId) === userIdB, "shitu handle accept response");
+    assert(Number(s.shitu.tudiIds ? s.shitu.tudiIds[0] : s.shitu.tudiIds) === userIdB || s.shitu.tudiIds.indexOf(userIdB) >= 0, "shitu master gains tudi");
+    assert(Number(sb.shitu.shifuId) === userId, "shitu disciple gains shifu");
+
+    // 主页信息
+    r = call("CSShiTuPageInfoReq", {});
+    let pageA = first(r);
+    assert(Array.isArray(pageA.TuDiInfo) && pageA.TuDiInfo.length === 1 && Number(pageA.TuDiInfo[0].RoleId) === userIdB, "shitu page master tudi info");
+    assert(pageA.TuDiInfo[0].Name === "交易测试乙" && Number(pageA.TuDiInfo[0].MainCityLv) === 11, "shitu info role details");
+    br2 = asB(function () { return call("CSShiTuPageInfoReq", {}); });
+    let pageB = first(br2);
+    assert(pageB.ShiFuInfo && Number(pageB.ShiFuInfo.RoleId) === userId && Number(pageB.ShiFuInfo.MainCityLv) === 15, "shitu page disciple shifu info");
+
+    // 无法重复收徒（已达到上限）
+    // 师父灌顶（每日一次）
+    r = call("CSShiFuGiveBuffReq", { RoleId: userIdB });
+    let buff = first(r);
+    assert(Number(buff.InfoType) === 1 && Number(buff.CfgId) > 0 && Array.isArray(buff.Items), "shifu give buff response");
+    assert(Number(s.shitu.giveBuffTime) > 0 && Number(sb.shitu.getBuffTime) > 0, "shifu give buff timestamps saved");
+    const giveBuffAt = Number(s.shitu.giveBuffTime);
+    r = call("CSShiFuGiveBuffReq", { RoleId: userIdB });
+    assert(Number(first(r).CfgId) === 0 && Number(s.shitu.giveBuffTime) === giveBuffAt, "shifu give buff once per day");
+
+    // 师父传承装备 -> 徒弟接受
+    r = call("CSShiFuGiveGearReq", { UniqueId: 90001, RoleId: userIdB });
+    assert(find(r, "SCShiFuGiveGearResp"), "shifu give gear response");
+    assert(!(s.gears || []).some(function (g) { return Number(g.uid) === 90001; }), "give gear removes from master");
+    assert(sb.shitu.pendingGear && Number(sb.shitu.pendingGear.cfgId) === 888001, "give gear pending on tudi");
+    br2 = asB(function () { return call("CSTuDiAcceptGearReq", { IsAccept: true }); });
+    assert(first(br2).IsAccept === true, "tudi accept gear");
+    assert((sb.gears || []).some(function (g) { return Number(g.cfgId) === 888001; }), "tudi receives gear");
+    assert(!sb.shitu.pendingGear, "tudi pending gear cleared");
+    // 再传承一件但拒绝 -> 退回师父
+    r = call("CSShiFuGiveGearReq", { UniqueId: 90002, RoleId: userIdB });
+    br2 = asB(function () { return call("CSTuDiAcceptGearReq", { IsAccept: false }); });
+    assert(first(br2).IsAccept === false, "tudi reject gear");
+    assert((s.gears || []).some(function (g) { return Number(g.cfgId) === 888002; }), "rejected gear returned to master");
+    assert(!(sb.gears || []).some(function (g) { return Number(g.cfgId) === 888002; }), "rejected gear not on tudi");
+
+    // 师徒任务奖励（徒弟主城等级 11 >= 100101 的 jingjie 11）
+    const beforeReward = Number(s.items["84121"]) || 0;
+    r = call("CSGetShiTuTaskRewardReq", { TaskId: 100101, RoleId: userIdB });
+    let rewardItems = first(r).Items || [];
+    assert(rewardItems.length > 0 && (s.shitu.rewardedTasks || []).indexOf(100101) >= 0, "shitu task reward granted");
+    assert(Number(s.items["84121"]) === beforeReward + 10, "shitu task reward adds items");
+    r = call("CSGetShiTuTaskRewardReq", { TaskId: 100101, RoleId: userIdB });
+    assert((first(r).Items || []).length === 0, "shitu task reward only once");
+
+    // 师门宣言 / 拜师设置 / 灌顶仙子 / 坐标 / 检查申请
+    r = call("CSChangeShiMenTextReq", { Text: "勤修不辍" });
+    assert(first(r).Text === "勤修不辍", "shitu change rule text");
+    r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 1, CanBaiShi: true });
+    assert(first(r).CanBaiShi === true, "shitu change can baishi");
+    r = call("CSChangeGuanDingFairiesReq", { GuanDingFairyIds: [81000, 82000, 81000] });
+    assert(find(r, "SCChangeGuanDingFairiesResp"), "shitu change guanding fairies");
+    r = call("CSQueryShiTuCoordsReq", { ShiFuId: userId, TuDiId: userIdB });
+    let coords = first(r).Coords || {};
+    assert(coords[String(userId)] && Number(coords[String(userId)].X) === 3 && Number(coords[String(userId)].Y) === 4, "shitu master coords");
+    assert(coords[String(userIdB)] && Number(coords[String(userIdB)].X) === 5 && Number(coords[String(userIdB)].Y) === 6, "shitu tudi coords");
+    r = call("CSCheckShiTuApplyReq", { TuDiId: userIdB });
+    assert(first(r).TuDiInfo && Number(first(r).TuDiInfo.RoleId) === userIdB, "shitu check apply target");
+    r = call("CSShiTuPageInfoReq", {});
+    pageA = first(r);
+    assert(pageA.ShiTuRule === "勤修不辍" && Number(pageA.BaiShiStatus) === 1, "shitu page reflects rule/baiShi");
+    assert((pageA.GuanDingFairyIds || []).length === 2, "shitu page guanding fairies deduped");
+
+    // 解除关系（徒弟离开师父）
+    br2 = asB(function () { return call("CSShiTuSeparateReq", { InfoType: 1, RoleId: userId }); });
+    assert(Number(first(br2).InfoType) === 1, "shitu separate response");
+    assert(!(s.shitu.tudiIds || []).some(function (id) { return Number(id) === userIdB; }), "separate removes master tudi");
+    assert(Number(sb.shitu.shifuId) === 0, "separate clears disciple shifu");
+    assert(Number(sb.shitu.lastLeaveShiFuTime) > 0 && Number(s.shitu.lastLeaveTuDiTime) > 0, "separate records leave times");
+
+    // 拒绝申请
+    br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "再来" }); });
+    r = call("CSHandleShiTuReceivedApplyReq", { InfoType: 1, RoleId: userIdB, IsAccept: false });
+    assert(first(r).IsAccept === false, "shitu handle reject response");
+    assert(!(s.shitu.tudiIds || []).some(function (id) { return Number(id) === userIdB; }), "reject keeps no relation");
+    log("师徒：申请/撤回/审批/页信息/灌顶/传承装备/任务奖励/宣言设置/坐标/出师/拒绝");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -277,7 +400,8 @@ store.runWithSave(saveKey, function () {
   } catch (e) {}
 
   // ================= 覆盖审计 =================
-  const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket"];
+  const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket",
+    "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
