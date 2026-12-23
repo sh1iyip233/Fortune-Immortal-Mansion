@@ -10,6 +10,7 @@ const createFairyBoat = require("./guild_fairyboat");
 const createActivity = require("./guild_activity");
 const createMobilize = require("./guild_mobilize");
 const createBattle3v3 = require("./guild_battle3v3");
+const createManage = require("./guild_manage");
 
 function createGuildHandlers(api) {
   if (!api.config) api.config = require("./config");
@@ -19,7 +20,8 @@ function createGuildHandlers(api) {
     createFairyBoat(api, C),
     createActivity(api, C),
     createMobilize(api, C),
-    createBattle3v3(api, C)
+    createBattle3v3(api, C),
+    createManage(api, C)
   ];
   const handlers = {};
   const responseNames = {};

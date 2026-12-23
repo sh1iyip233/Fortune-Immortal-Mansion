@@ -578,13 +578,153 @@ store.runWithSave(saveKey, function () {
   assert(b3Replay.GuildSimpleInfoMap && Object.keys(b3Replay.GuildSimpleInfoMap).length >= 2, "3v3 replay guild map");
   log("3V3 帮战：活动/报名/邀请/分路/回退/排行/日志/阵容/轮次/回放");
 
+  // ================= 仙门管理 =================
+  const saveKeyC = "u_" + (userId + 2) + "_s_1";
+  const userIdC = userId + 2;
+  let sc = null;
+  store.runWithSave(saveKeyC, function () {
+    sc = store.loadSave(saveKeyC, { userId: userIdC, serverId: 1, roleId: userIdC, name: "同门丙" });
+    sc.items = Object.assign({}, sc.items, { 2: 100000 });
+  });
+  function asC(fn) {
+    return store.runWithSave(saveKeyC, function () { return fn(sc); });
+  }
+
+  // 投票
+  r = call("CSCreateGuildVotingReq", { Title: "仙门活动时间", Options: { 1: "周六", 2: "周日" }, EndTime: Math.floor(Date.now() / 1000) + 3600, Multi: 0 });
+  let voteInfo = first(r).Info;
+  assert(Number(voteInfo.VotingId) > 0 && Number(voteInfo.RoleId) === userId, "voting created");
+  const votingId = Number(voteInfo.VotingId);
+  r = call("CSQueryGuildVotingsInfoReq", {});
+  assert(first(r).Votings.length === 1 && Number(first(r).Votings[0].VotingId) === votingId, "voting query");
+  r = call("CSGuildVoteReq", { VotingId: votingId, Options: [2] });
+  let voteAfter = first(r).Info;
+  assert(Number(voteAfter.VotingCount["2"]) === 1 && voteAfter.VotedPlayerCount === 1 && voteAfter.Voted.indexOf(2) >= 0, "voting vote self");
+  asB(function () {
+    const rb = call("CSGuildVoteReq", { VotingId: votingId, Options: [2] });
+    assert(Number(first(rb).Info.VotingCount["2"]) === 2 && first(rb).Info.VotedPlayerCount === 2, "voting vote B");
+  });
+  r = call("CSDeleteGuildVotingReq", { VotingId: votingId });
+  assert(first(r).Votings.length === 0, "voting deleted");
+  log("投票：创建/查询/投票/删除");
+
+  // 世界树
+  s.items["990042"] = 50000;
+  r = call("CSQueryCurrentWorldTreeInfoReq", {});
+  let wtInfo = first(r);
+  assert(Number(wtInfo.ActivityId) > 0 && Number(wtInfo.ServerTotalValue) >= 0, "world tree info");
+  r = call("CSWorldTreeDonateReq", { Count: 20000, DonateItemId: 990042 });
+  let wtDonate = first(r);
+  assert(wtDonate.Count === 20000 && wtDonate.AddDonateExp === 20000 && wtDonate.SelfTotalDonate === 20000, "world tree donate");
+  assert(wtDonate.ServerTotalValue >= 20000 && wtDonate.ServerLevel >= 1, "world tree total/level");
+  assert(Number(s.items["990042"]) === 30000, "world tree consumes item");
+  r = call("CSQueryWorldTreeDonateRankReq", { ActId: Number(wtDonate.ActivityId) });
+  let wtRank = first(r);
+  assert(wtRank.RankList.some(function (x) { return Number(x.RoleId) === userId && Number(x.Score) >= 20000; }), "world tree rank list");
+  assert(Number(wtRank.SelfRole.RoleId) === userId && Number(wtRank.SelfRole.Score) >= 20000, "world tree self rank");
+  r = call("CSQueryCurrentWorldTreeInfoReq", {});
+  assert(Number(first(r).ServerTotalValue) >= 20000, "world tree total persisted");
+  log("世界树：信息/捐献/排行");
+
+  // 改名 / 微信信息 / 门派 / 加入条件
+  const lingyuBeforeRename = Number(s.items["2"]) || 0;
+  const newName = ("名" + String(userId)).slice(0, 6);
+  r = call("CSChangeGuildNameReq", { GuildName: newName });
+  assert(first(r).GuildInfo.GuildName === newName, "guild rename");
+  assert((Number(s.items["2"]) || 0) === lingyuBeforeRename - 300, "guild rename cost");
+  r = call("CSGuildSetWechatInfoReq", { WeChatInfo: "wx_group_123" });
+  assert(first(r).Result === 0 && g.wechatInfo === "wx_group_123", "guild wechat info");
+  r = call("CSGuildSetInitialSectReq", { GuildSect: 2 });
+  assert(Number(first(r).GuildSect) === 2 && Number(first(r).GuildBannerColor) > 0, "guild initial sect");
+  r = call("CSGuildChangeSectReq", { GuildSect: 3 });
+  assert(first(r).Result === 0 && Number(g.sect) === 3, "guild change sect");
+  r = call("CSGuildAlterJoinCondReq", { NeedApprove: true, BattleScoreRequirement: 123, RefuseApplyWhenFull: true, RoleJuLingZhenRequirement: 4 });
+  assert(first(r).Result === 0 && g.needApprove === true && Number(g.joinBattleScoreRequirement) === 123 && g.refuseApplyWhenFull === true, "guild join cond");
+  r = call("CSGuildShareReq", {});
+  assert(first(r).Result === 0, "guild share");
+  log("改名/微信/门派/加入条件/分享");
+
+  // 职位自定义名称 / 自定义权限
+  r = call("CSGuildEditPositionCustomNameReq", { PositionCustomNames: [{ Position: 10, CustomName: "门主" }, { Position: 12, CustomName: "弟子" }] });
+  let posResp = first(r);
+  assert(posResp.Error === 0 && posResp.PositionCustomNames.length === 2, "position custom names");
+  r = call("CSGuildEditCustomAuthReq", { EditRoleIds: [userId], EditAuthInfos: [{ IsCustomEdit: true, EnableAuthIds: [1, 2] }] });
+  assert(find(r, "SCGuildEditCustomAuthResp"), "edit custom auth resp");
+  r = call("CSGuildCustomAuthQueryReq", {});
+  let authQs = first(r);
+  const authIdx = authQs.RoleSimpleInfo.findIndex(function (x) { return Number(x.RoleId) === userId; });
+  assert(authIdx >= 0 && authQs.AuthInfoList[authIdx].IsCustomEdit === true && authQs.AuthInfoList[authIdx].EnableAuthIds.length === 2, "custom auth query");
+  log("职位自定义名称/自定义权限");
+
+  // 定时公告
+  const sendTime = Math.floor(Date.now() / 1000) + 3600;
+  r = call("CSGuildModifyScheduledInnerNoticeReq", { ScheduleTag: 0, InnerNotice: "今晚八点仙门集合", SendTimeSec: sendTime });
+  assert(first(r).Error === 0, "scheduled notice create");
+  r = call("CSGuildScheduledInnerNoticeQueryReq", {});
+  let notices = first(r).Items;
+  assert(notices.length === 1 && notices[0].InnerNotice === "今晚八点仙门集合" && Number(notices[0].ScheduleTag) > 0, "scheduled notice query");
+  const tag = Number(notices[0].ScheduleTag);
+  r = call("CSGuildModifyScheduledInnerNoticeReq", { ScheduleTag: tag, InnerNotice: "改期到九点", SendTimeSec: sendTime + 3600 });
+  assert(first(r).Error === 0, "scheduled notice modify");
+  r = call("CSGuildScheduledInnerNoticeQueryReq", {});
+  assert(first(r).Items.length === 1 && first(r).Items[0].InnerNotice === "改期到九点", "scheduled notice updated");
+  r = call("CSGuildCancelScheduledInnerNoticeReq", { ScheduleTag: tag });
+  assert(first(r).Error === 0, "scheduled notice cancel");
+  r = call("CSGuildScheduledInnerNoticeQueryReq", {});
+  assert(first(r).Items.length === 0, "scheduled notice removed");
+  log("定时公告：创建/查询/修改/取消");
+
+  // 邀请 / 查看邀请 / 接受邀请
+  r = call("CSGuildInvitePlayerReq", { TargetRoleId: userIdC });
+  assert(first(r).Result === 0 && Number(first(r).TargetRoleId) === userIdC, "guild invite player");
+  r = call("CSGuildViewInviteReq", { GuildId: g.id });
+  assert(first(r).Result === 0 && Number(first(r).GuildId) === Number(g.id), "guild view invite");
+  r = asC(function () { return call("CSGuildAcceptInviteReq", { TargetGuildId: g.id }); });
+  assert(first(r).Result === 0 && sc.guild && Number(sc.guild.id) === Number(g.id), "guild accept invite");
+  assert(g.members.some(function (m) { return Number(m.roleId) === userIdC; }), "invited member joined guild");
+
+  // 批量审核申请（先前申请留下的机器人申请一并同意）
+  r = call("CSGuildHandleApplyPlayerBatchReq", { IsAccept: true });
+  let batch = first(r);
+  assert(batch.Result === 0 && batch.ApplyInfos.length === 0, "batch handle applies");
+  assert(g.members.length >= 4, "batch accept added members");
+
+  // 被踢通知确认（无回包）
+  callEmpty("CSGuildRemKickedNoticeReq", {});
+  assert(Number(s.kickedNoticeAckAt) > 0, "rem kicked notice ack");
+  log("邀请/接受邀请/批量审核/被踢通知");
+
+  // 弹劾：同门乙 + 同门丙 联名达到过半门槛，门主转交
+  asB(function () {
+    const rb = call("CSGuildImpeachReq", {});
+    assert(first(rb).Result === 0, "impeach vote recorded");
+  });
+  asC(function () {
+    call("CSGuildImpeachReq", {});
+  });
+  assert(Number(g.presidentRoleId) === userIdB, "impeach transferred presidency");
+  const newPres = g.members.find(function (m) { return Number(m.roleId) === userIdB; });
+  assert(newPres && Number(newPres.position) === 1, "new president position set");
+  log("弹劾：联名弹劾/门主转交");
+
+  // 解散仙门（由新门主执行）
+  r = asB(function () { return call("CSGuildDisbandReq", {}); });
+  assert(first(r).Result === 0, "guild disband");
+  assert(sb.guild === null, "disband clears member guild");
+  log("仙门解散");
+
   // ================= 覆盖审计 =================
   const kw = [
     "GuildCelebration", "GuildFairyBoat", "AttackGuildFairyBoat",
     "GuildWeeklyStar", "GuildSingleBoss", "GuildBattle3V3", "GuildMobilize",
     "GuildBargainStore", "GuildFetchBargainStoreInfoReq",
-    "GuildTake", "GuildTreasureFetchList", "GuildWeekBoss"
+    "GuildTake", "GuildTreasureFetchList", "GuildWeekBoss",
+    "GuildVoting", "GuildVoteReq", "GuildImpeach", "WorldTree", "GuildDisband",
+    "ChangeGuildName", "CustomAuth", "PositionCustomName", "ScheduledInnerNotice",
+    "GuildInvitePlayerReq", "GuildViewInvite", "GuildAcceptInvite", "RemKickedNotice", "AlterJoinCond",
+    "GuildChangeSect", "GuildSetInitialSect", "HandleApplyPlayerBatch", "GuildShareReq", "SetWechatInfo"
   ];
+
   const targets = Object.keys(proto.byName).filter(function (n) {
     return n.startsWith("CS") && kw.some(function (k) { return n.indexOf(k) >= 0; });
   });

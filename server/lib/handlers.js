@@ -16324,11 +16324,22 @@ const guild = createGuildHandlers({
   addItem: addItem,
   itemListPush: itemListPush,
   playerCombatScore: playerCombatScore,
+  roleSimpleStruct: roleSimpleStruct,
   guildState: guildState,
   guildMembers: guildMembers,
   guildById: guildById,
   allGuilds: allGuilds,
-  persistGuildRegistry: persistGuildRegistry
+  loadGuildRegistry: loadGuildRegistry,
+  persistGuildRegistry: persistGuildRegistry,
+  guildNewActiveState: guildNewActiveState,
+  applyToOtherPlayer: applyToOtherPlayer,
+  offlinePlayerInfo: offlinePlayerInfo,
+  guildBasicObj: guildBasicObj,
+  selfGuildInfoObj: selfGuildInfoObj,
+  guildApplyList: guildApplyList,
+  guildApplyInfoObj: guildApplyInfoObj,
+  guildLogPush: guildLogPush,
+  world: world
 });
 Object.assign(explicit, guild.handlers);
 Object.assign(explicitResponseNames, guild.responseNames);
