@@ -27,7 +27,7 @@ const ctx = {
 
 store.runWithSave(saveKey, function () {
   const s = store.loadSave(saveKey, { userId: userId, serverId: 1, roleId: userId, name: "仙门测试" });
-  s.items = Object.assign({}, s.items, { 2: 1000000, 3: 1000000, 804: 1000, 71: 10 });
+  s.items = Object.assign({}, s.items, { 2: 1000000, 3: 1000000, 804: 1000, 71: 10, 87: 500 });
   const called = new Set();
 
   function call(name, body) {
@@ -46,7 +46,8 @@ store.runWithSave(saveKey, function () {
   function find(r, name) { return r.find(function (x) { return x.name === name; }); }
 
   // 建立仙门（消耗 1000 灵玉）
-  let r = call("CSCreateGuildReq", { GuildName: "庆典测试仙门" });
+  const guildName = ("测" + String(userId)).slice(0, 6);
+  let r = call("CSCreateGuildReq", { GuildName: guildName });
   assert(first(r).Result === 0 && Number(first(r).NewGuildId) > 0, "create guild");
   const g = s.guild;
   assert(g && g.celebration !== undefined || true, "guild bound");
@@ -192,8 +193,127 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Claims.length === 1 && first(r).Claims[0].Items.length > 0, "chest detail shows claim");
   log("同庆宝箱：预约/开场/波次生成/详情/点赞/领取");
 
+  // ================= 仙门飞舟 =================
+  // 准备第二个账号（同门乙）用于守护者、登舱、感谢与领取
+  const saveKeyB = "u_" + (userId + 1) + "_s_1";
+  const userIdB = userId + 1;
+  let sb = null;
+  store.runWithSave(saveKeyB, function () {
+    sb = store.loadSave(saveKeyB, { userId: userIdB, serverId: 1, roleId: userIdB, name: "同门乙" });
+    sb.items = Object.assign({}, sb.items, { 2: 100000, 87: 200 });
+  });
+  function asB(fn) {
+    return store.runWithSave(saveKeyB, function () { return fn(sb); });
+  }
+  asB(function () { call("CSGuildApplyJoinReq", { GuildId: g.id }); });
+  call("CSGuildHandleApplyPlayerReq", { Target: userIdB, IsAccept: true });
+  assert(g.members.some(function (m) { return Number(m.roleId) === userIdB; }), "member B joined guild");
+
+  // 成员入盟时间超过 train_limit_time(4h) 才能登上仙门飞舟
+  g.members.forEach(function (m) { m.joinTimestamp = Date.now() - 10 * 3600 * 1000; });
+
+  r = call("CSQueryGuildFairyBoatReq", {});
+  let gb = first(r);
+  assert(gb.Boat.length === 1 && Number(gb.SetOutPaidGuildFairyBoatCount) === 0, "guild boat initial");
+  const boat = gb.Boat[0];
+  const boatUid = Number(boat.UId);
+  assert(boatUid > 0 && boat.ParticipateInfos.length === 5 && !boat.GuardRoleSimple, "guild boat has 5 cabins and no guard yet");
+  assert(boat.ParticipateInfos.every(function (c) { return Number(c.Quality) >= 1 && c.TotalRewards.length > 0; }), "guild boat cabin qualities/rewards");
+
+  r = call("CSAssignGuildFairyBoatPreviewReq", {});
+  let gbPreview = first(r);
+  assert(gbPreview.RoleSimpleStruct.length >= 2, "assign guard preview lists guild members");
+
+  // 任命同门乙为守护者
+  r = call("CSAssignGuildFairyBoatGuardReq", { Id: boatUid, RoleId: userIdB });
+  let detailResp = find(r, "SCQueryGuildFairyBoatDetailResp");
+  assert(detailResp && Number(detailResp.obj.Boat.GuardRoleSimple.RoleId) === userIdB, "guard assigned");
+  assert(Number(detailResp.obj.Boat.StartTimeMs) > Date.now(), "guard assignment schedules departure countdown");
+  assert(Number(detailResp.obj.Boat.EndTimeMs) === 0, "boat not yet dispatched during countdown");
+
+  // 守护者不能再次上船
+  asB(function () {
+    const rb = call("CSGuildFairyBoatEnqueueReq", { Uid: boatUid, Pos: 0 });
+    assert(rb[0].obj.Boat.ParticipateInfos[0].RoleSimples.length === 0, "guard cannot join cabin");
+  });
+
+  // 玩家甲登舱 1 号船舱
+  r = call("CSGuildFairyBoatEnqueueReq", { Uid: boatUid, Pos: 0 });
+  let enq = find(r, "SCQueryGuildFairyBoatDetailResp");
+  assert(enq && enq.obj.Boat.ParticipateInfos[0].RoleSimples.length === 1, "member enqueue cabin");
+  assert(Number(enq.obj.Boat.ParticipateInfos[0].RoleSimples[0].RoleId) === userId, "cabin role id");
+  // 换到 2 号船舱
+  r = call("CSGuildFairyBoatEnqueueReq", { Uid: boatUid, Pos: 1 });
+  enq = find(r, "SCQueryGuildFairyBoatDetailResp");
+  assert(enq.obj.Boat.ParticipateInfos[0].RoleSimples.length === 0 && enq.obj.Boat.ParticipateInfos[1].RoleSimples.length === 1, "enqueue moves cabin");
+
+  // 赠送仙舟令感谢守护者（item 87 x2）
+  const before87 = Number(s.items["87"]);
+  r = call("CSThankGuildFairyBoatGuardReq", { SendCount: 2, UId: boatUid });
+  let gbQuery = find(r, "SCQueryGuildFairyBoatResp");
+  assert(gbQuery && gbQuery.obj.Boat[0].ThankInfoList.length === 1 && gbQuery.obj.Boat[0].ThankInfoList[0].SendItemCount === 2, "thank guard recorded");
+  assert(Number(s.items["87"]) === before87 - 2, "thank consumes xianzhou token");
+
+  // 刷新飞舟：消耗 5 个仙舟令，刷新次数 +1
+  const before87b = Number(s.items["87"]);
+  r = call("CSRefreshGuildFairyBoatReq", { Id: boatUid });
+  let refDetail = find(r, "SCQueryGuildFairyBoatDetailResp");
+  assert(refDetail && Number(refDetail.obj.Boat.RefreshCount) === 1, "guild boat refresh count");
+  assert(Number(s.items["87"]) === before87b - 5, "refresh consumes refresh tokens");
+  assert(refDetail.obj.Boat.ParticipateInfos.every(function (c) { return Number(c.Quality) >= 1; }), "refresh rerolls qualities");
+
+  // 阵型信息
+  r = call("CSQueryGuildFairyBoatArmyInfoReq", { Id: boatUid });
+  let army = first(r);
+  assert(army.ArmyDetails.length === 3 && army.ArmyDetails[0].Fairys.length > 0 && army.ArmyDetails[0].Combat > 0, "guild boat army info");
+
+  // 掠夺预告 / 换阵 / 掠夺（目标为其他仙门）
+  r = call("CSAttackGuildFairyBoatPreviewReq", { Id: 5001, GuildId: 99999, Vwid: 1 });
+  let atkPrev = first(r);
+  assert(atkPrev.SelfRoleSimple.RoleId === userId && atkPrev.EnemyRoleSimple.RoleId > 0, "attack preview roles");
+  assert(atkPrev.SelfArmyDetail[0].Fairys.length > 0 && atkPrev.SelfArmyDetail[0].Combat > 0, "attack preview self army non-empty");
+  assert(atkPrev.EnemyArmyDetail.length === 3, "attack preview enemy army");
+
+  r = call("CSAttackGuildFairyBoatSwitchFormationReq", { FromType: 120001, ToType: 120002 });
+  let sw = first(r);
+  assert(sw.SelfArmyDetail.some(function (d) { return Number(d.FormationType) === 120001; }) &&
+    sw.SelfArmyDetail.some(function (d) { return Number(d.FormationType) === 120002; }), "switch formation keeps both types");
+
+  r = call("CSAttackGuildFairyBoatReq", { Id: 5001, GuildId: 99999, Vwid: 1 });
+  let atk = first(r);
+  assert(atk.ErrCode === 0 && atk.result === 1, "attack guild boat win");
+  assert(atk.BattleResult.length === 3 && atk.BattleResult.every(function (b) { return Number(b.WinFormationType) === Number(b.LeftFormationType); }), "attack battle result");
+  assert(atk.Items.length > 0, "attack yields rob rewards");
+  log("仙门飞舟：查询/任命预览/守护者/登舱/感谢/刷新/阵型/掠夺");
+
+  // 飞舟详情（本盟 + 分享查询）
+  r = call("CSQueryGuildFairyBoatDetailReq", { Vwid: 1, NodeId: boatUid, GuildId: g.id });
+  assert(Number(first(r).Boat.UId) === boatUid && first(r).Boat.ParticipateInfos.length === 5, "guild boat detail");
+  r = call("CSQueryGuildFairyBoatFromShareReq", { Vwid: 1, NodeId: 5001, GuildId: 99999 });
+  assert(first(r).Boat.IsFromShare === true && Number(first(r).Boat.UId) === 5001, "guild boat from share");
+
+  // 同门乙（守护者）打开感谢列表并领取仙舟令
+  asB(function () {
+    const rb = call("CSRecieveGuildFairyBoatReq", { UId: boatUid });
+    const recv = find(rb, "SCRecieveGuildFairyBoatItemResp");
+    assert(recv && recv.obj.Rewards.length === 1 && Number(recv.obj.Rewards[0].ItemNum) === 2, "guard receives thank tokens");
+    assert(Number(sb.items["87"]) >= 202, "guard received item 87");
+  });
+  r = call("CSQueryGuildFairyBoatDetailReq", { Vwid: 1, NodeId: boatUid, GuildId: g.id });
+  assert(first(r).Boat.ThankInfoList[0].IsRecieved === true, "thank marked received");
+
+  // 付费金舟：立即出航的金色飞舟（全 6 品质船舱）与购买次数
+  r = call("CSSetOutPaidGuildFairyBoatReq", {});
+  assert(find(r, "SCSetOutPaidGuildFairyBoatResp"), "paid guild boat response");
+  let paidQuery = find(r, "SCQueryGuildFairyBoatResp");
+  assert(paidQuery && Number(paidQuery.obj.SetOutPaidGuildFairyBoatCount) === 1, "paid guild boat count");
+  const goldBoat = paidQuery.obj.Boat.find(function (b) { return Number(b.GuildBoatType) === 2 && Number(b.EndTimeMs) > 0; });
+  assert(goldBoat && goldBoat.ParticipateInfos.every(function (c) { return Number(c.Quality) === 6; }), "golden guild boat quality 6 and dispatched");
+  assert(Number(goldBoat.GuardRoleSimple.RoleId) === userId, "golden boat guarded by buyer");
+  log("仙门飞舟：详情/分享/领取/金舟");
+
   // ================= 覆盖审计 =================
-  const kw = ["GuildCelebration"];
+  const kw = ["GuildCelebration", "GuildFairyBoat", "AttackGuildFairyBoat"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     return n.startsWith("CS") && kw.some(function (k) { return n.indexOf(k) >= 0; });
   });
@@ -203,5 +323,5 @@ store.runWithSave(saveKey, function () {
   assert(untested.length === 0, "untested target protocols: " + untested.join(","));
   console.log("  [ok] 目标协议 " + targets.length + " 条均显式派发且已覆盖");
 
-  console.log("\nALL GUILD CELEBRATION CHECKS PASSED (" + saveKey + ")");
+  console.log("\nALL GUILD CHECKS PASSED (" + saveKey + ")");
 });

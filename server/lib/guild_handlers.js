@@ -6,12 +6,14 @@
 
 const createGuildCommon = require("./guild_common");
 const createCelebration = require("./guild_celebration");
+const createFairyBoat = require("./guild_fairyboat");
 
 function createGuildHandlers(api) {
   if (!api.config) api.config = require("./config");
   const C = createGuildCommon(api);
   const modules = [
-    createCelebration(api, C)
+    createCelebration(api, C),
+    createFairyBoat(api, C)
   ];
   const handlers = {};
   const responseNames = {};
