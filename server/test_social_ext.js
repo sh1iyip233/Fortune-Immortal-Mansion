@@ -540,6 +540,87 @@ store.runWithSave(saveKey, function () {
     log("分享/阅读分享/礼包码：分享点击统计/参数/荒原记录读取/礼包码类型限制与发奖");
   })();
 
+  // ================= 订阅 / 问卷 / 特权卡 / 每日 VIP =================
+  (function subscribeCardSection() {
+    // 订阅信息默认值
+    let r = call("CSGetSubscribeInfoReq", { RoleId: userId });
+    let subInfo = first(r);
+    assert(subInfo.Subscribes && subInfo.Subscribes["1"] === true && subInfo.Subscribes["7"] === false, "subscribe defaults from push config");
+    assert(subInfo.LeftSubscribeCnt && Object.keys(subInfo.LeftSubscribeCnt).length > 0, "subscribe left count map");
+    assert(Array.isArray(subInfo.RewardRecord), "subscribe reward record array");
+
+    // 订阅请求：记录订阅、首次发放订阅奖励
+    const beforeSub2 = Number(s.items["2"]) || 0;
+    r = call("CSSubscribeReq", { RoleId: userId, PushId: 1, IsForever: true, OpenIds: [2, 3] });
+    subInfo = first(r);
+    assert(Array.isArray(r) && find(r, "SCSubscribeInfoResp"), "subscribe response");
+    assert(subInfo.Subscribes["2"] === true && subInfo.Subscribes["3"] === true && subInfo.Subscribes["1"] === true, "subscribe ids marked");
+    assert((subInfo.RewardRecord || []).length === 1, "subscribe reward record saved");
+    const tmplId = subInfo.RewardRecord[0];
+    assert(Number(s.items["2"]) === beforeSub2 + 200, "subscribe reward granted once");
+    r = call("CSSubscribeReq", { RoleId: userId, PushId: 1, IsForever: true, OpenIds: [2, 3] });
+    assert((first(r).RewardRecord || []).length === 1 && (first(r).RewardRecord[0] === tmplId), "subscribe reward not duplicated");
+    assert(Number(s.items["2"]) === beforeSub2 + 200, "subscribe duplicate no extra item");
+
+    // 订阅开关
+    r = call("CSOpSubscribeSettingReq", { RoleId: userId, OpenIds: [4], CloseIds: [2] });
+    assert(first(r).Subscribes["4"] === true && first(r).Subscribes["2"] === false, "subscribe setting open/close");
+
+    // 抖音/信息流订阅
+    r = call("CSFeedSubscribeInfoReq", {});
+    assert(Array.isArray(first(r).PushIds) && first(r).PushIds.length === 0, "feed subscribe info empty initially");
+    r = call("CSFeedSubscribeReq", { PushIds: [1, 2, 2] });
+    assert((first(r).PushIds || []).length === 2 && first(r).PushIds.indexOf(1) >= 0 && first(r).PushIds.indexOf(2) >= 0, "feed subscribe ids stored");
+    r = call("CSFeedSubscribeInfoReq", {});
+    assert((first(r).PushIds || []).length === 2, "feed subscribe info returns saved ids");
+
+    // 问卷奖励（id 1 奖励 [[2,100],[70,3],[13,12],[760,10]]）
+    const beforeSurvey2 = Number(s.items["2"]) || 0;
+    r = call("CSGetSurveyRewardReq", { Id: 1 });
+    assert(Number(first(r).errCode) === 0, "survey reward success errCode");
+    assert(Number(s.items["2"]) === beforeSurvey2 + 100, "survey reward item added");
+    r = call("CSGetSurveyRewardReq", { Id: 1 });
+    assert(Number(first(r).errCode) !== 0, "survey reward duplicate rejected");
+    r = call("CSGetSurveyRewardReq", { Id: 999999 });
+    assert(Number(first(r).errCode) !== 0, "survey unknown id rejected");
+
+    // 特权卡免费试用 + 每日奖励
+    r = call("CSPrivilegeCardFreeTry", { ProdId: "100701" });
+    let cardNotify = first(r);
+    assert(find(r, "SCPrivilegeCardInfoNotify") && Number(cardNotify.State) === 1, "privilege free try active state");
+    assert(Number(cardNotify.FreeTryExpiredTime) > Date.now(), "privilege free try expiry");
+    assert((cardNotify.Cards || []).some(function (c) { return Number(c.PrivilegeId) === 1 && Number(c.State) === 1; }), "privilege cards list contains trial card");
+    const before39 = Number(s.items["39"]) || 0;
+    r = call("CSReceivePrivilegeCardRewardReq", { ProdId: "100701", ProdIds: ["100701"] });
+    let cardReward = first(r);
+    assert((cardReward.Items || []).length === 6 && (cardReward.ProdIds || []).indexOf("100701") >= 0, "privilege daily reward granted");
+    assert(Number(s.items["39"]) === before39 + 1, "privilege daily reward item added");
+    r = call("CSReceivePrivilegeCardRewardReq", { ProdId: "100701", ProdIds: ["100701"] });
+    assert((first(r).Items || []).length === 0, "privilege daily reward once per day");
+    // 第二张特权卡
+    r = call("CSPrivilegeCardFreeTry", { ProdId: "100702" });
+    assert(Number(first(r).State) === 1, "second privilege card trial");
+    r = call("CSReceivePrivilegeCardRewardReq", { ProdId: "100702", ProdIds: ["100702"] });
+    assert((first(r).Items || []).length === 1 && (first(r).ProdIds || []).indexOf("100702") >= 0, "second privilege card reward");
+    // 未知商品
+    r = call("CSPrivilegeCardFreeTry", { ProdId: "not-exist" });
+    assert(find(r, "SCPrivilegeCardInfoNotify"), "unknown privilege prod still responds");
+
+    // 每日 VIP：无 VIP 时不可领
+    r = call("CSGetDailyVipReward", {});
+    assert(Array.isArray(first(r).Items) && first(r).Items.length === 0, "daily vip reward empty without vip");
+    // 通过 GM 充值 100701 获得 300 VIP 经验 -> VIP1
+    call("CSGMRecharge", { CommodityId: 100701 });
+    assert(Number(s.recharge.history["100701"]) >= 1, "gm recharge recorded for vip exp");
+    const before40 = Number(s.items["40"]) || 0;
+    r = call("CSGetDailyVipReward", {});
+    assert((first(r).Items || []).length === 4, "daily vip reward granted for vip1");
+    assert(Number(s.items["40"]) === before40 + 15, "daily vip reward item added");
+    r = call("CSGetDailyVipReward", {});
+    assert((first(r).Items || []).length === 0, "daily vip reward once per day");
+    log("订阅/问卷/特权卡/每日VIP：订阅与奖励记录/开关/信息流订阅/问卷领奖/特权卡试用与每日奖励/VIP每日礼包");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -557,7 +638,8 @@ store.runWithSave(saveKey, function () {
   const kw = ["Bid", "ItemExchange", "RedPacket", "RecvRedPacket",
     "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing",
     "Leaderboard", "FightRankList", "HighLight",
-    "ShareActionReq", "ReadShareContent", "GiftCode"];
+    "ShareActionReq", "ReadShareContent", "GiftCode",
+    "Subscribe", "Survey", "PrivilegeCard", "DailyVip"];
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。

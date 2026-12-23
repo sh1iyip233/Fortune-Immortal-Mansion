@@ -1,0 +1,347 @@
+"use strict";
+/*
+ * 订阅 / 问卷 / 特权卡 / 每日 VIP 礼包：
+ * CSSubscribe*、CSFeedSubscribe*、CSGetSurveyRewardReq、
+ * CSPrivilegeCardFreeTry、CSReceivePrivilegeCardRewardReq、CSGetDailyVipReward。
+ */
+
+module.exports = function createCardHandlers(api, C) {
+  const store = C.store;
+  const num = C.num;
+
+  function constantRow() {
+    const rows = C.table("constant_tbconstant");
+    return rows[0] || {};
+  }
+
+  function pushRows() {
+    return C.table("business_tbpush");
+  }
+
+  function subscribeState(s) {
+    if (!s.subscribe || typeof s.subscribe !== "object") s.subscribe = {};
+    const st = s.subscribe;
+    if (!st.subscribes || typeof st.subscribes !== "object") st.subscribes = {};
+    if (!st.used || typeof st.used !== "object") st.used = {};
+    if (!Array.isArray(st.rewardRecord)) st.rewardRecord = [];
+    if (!Array.isArray(st.feedPushIds)) st.feedPushIds = [];
+    return st;
+  }
+
+  function subscribeInfoObj(st, userId) {
+    const rows = pushRows();
+    const subscribes = {};
+    const left = {};
+    rows.forEach(function (row) {
+      const pushId = num(row.pushId || row.id);
+      const open = String(row.is_open) !== "false";
+      const stored = st.subscribes[String(pushId)];
+      subscribes[pushId] = stored === undefined ? open : !!stored;
+      const maxTimes = Math.max(0, num(row.max_times, 0));
+      const used = num(st.used[String(pushId)]);
+      const remain = maxTimes > 0 ? Math.max(0, maxTimes - used) : 0;
+      left[String(pushId)] = remain;
+      if (row.TemplateId) left[String(row.TemplateId)] = remain;
+    });
+    return {
+      UserId: num(userId),
+      Subscribes: subscribes,
+      LeftSubscribeCnt: left,
+      RewardRecord: st.rewardRecord.slice()
+    };
+  }
+
+  function pushTemplateFor(pushId) {
+    const rows = pushRows();
+    const hit = rows.find(function (r) { return num(r.pushId || r.id) === num(pushId); }) || rows[0] || null;
+    return hit ? (hit.TemplateId || String(hit.pushId || hit.id)) : "";
+  }
+
+  // ---------- 特权卡 ----------
+  function privilegeRows() {
+    return C.table("common_gift_tbprivilegecard");
+  }
+
+  function privilegeRowByProdId(prodId) {
+    const key = String(prodId === undefined || prodId === null ? "" : prodId);
+    if (!key) return null;
+    const rows = privilegeRows();
+    return rows.find(function (r) { return String(r.common_gift_id) === key; }) ||
+      rows.find(function (r) { return String(r.id) === key; }) || null;
+  }
+
+  function privilegeState(s) {
+    if (!s.privilege || typeof s.privilege !== "object") s.privilege = {};
+    const st = s.privilege;
+    if (!st.cards || typeof st.cards !== "object") st.cards = {};
+    return st;
+  }
+
+  function cardObj(privId, rec, now) {
+    const today = C.todayKey(now);
+    const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+    return {
+      PrivilegeId: num(rec.privilegeId !== undefined ? rec.privilegeId : privId),
+      State: active ? 1 : 0,
+      FreeTryExpiredTime: num(rec.freeTryExpiredTime),
+      PrivilegeExpiredTime: num(rec.privilegeExpiredTime),
+      RewardState: rec.lastRewardDay === today ? 1 : 0
+    };
+  }
+
+  function privilegeNotifyObj(s, primaryProdId) {
+    const st = privilegeState(s);
+    const now = Date.now();
+    const cards = [];
+    let primary = null;
+    Object.keys(st.cards).forEach(function (k) {
+      const rec = st.cards[k];
+      if (!rec || typeof rec !== "object") return;
+      cards.push(cardObj(k, rec, now));
+      if (primaryProdId && String(rec.prodId) === String(primaryProdId)) primary = rec;
+      if (!primary && !primaryProdId) primary = rec;
+    });
+    if (!primary && primaryProdId) {
+      // Even without a stored record, return a zeroed card entry for the requested prod.
+      const row = privilegeRowByProdId(primaryProdId);
+      if (row) cards.push(cardObj(row.id, { privilegeId: row.id, prodId: String(primaryProdId) }, now));
+    }
+    const p = primary || null;
+    const pActive = p && (num(p.privilegeExpiredTime) > now || num(p.freeTryExpiredTime) > now);
+    return {
+      State: pActive ? 1 : 0,
+      FreeTryExpiredTime: p ? num(p.freeTryExpiredTime) : 0,
+      PrivilegeExpiredTime: p ? num(p.privilegeExpiredTime) : 0,
+      RewardState: p && p.lastRewardDay === C.todayKey(now) ? 1 : 0,
+      Cards: cards
+    };
+  }
+
+  // ---------- 每日 VIP ----------
+  function vipLevelInfo(s) {
+    // 表中 16+ 行是另一套 real_lv 映射，15/27 行 exp=0，属于特殊档位；
+    // 常规 VIP 等级只看 lvl===real_lv 且 exp>0 的行。
+    const rows = C.table("vip_tbsystemvip").filter(function (r) {
+      return num(r && r.exp) > 0 && num(r.real_lv, r.lvl) === num(r.lvl);
+    }).slice().sort(function (a, b) { return num(a.lvl) - num(b.lvl); });
+    let exp = num(s.vipExp) + num(s.player && s.player.vipExp);
+    const recharge = s.recharge && typeof s.recharge === "object" ? s.recharge : {};
+    const history = recharge.history && typeof recharge.history === "object" ? recharge.history : {};
+    Object.keys(history).forEach(function (giftId) {
+      const cnt = num(history[giftId]);
+      if (!(cnt > 0)) return;
+      const gift = C.rowByField("common_gift_tbcommongift", "id", giftId);
+      const giftExp = num(gift && gift.vip_exp);
+      if (giftExp > 0) exp += giftExp * cnt;
+    });
+    let best = null;
+    rows.forEach(function (row) {
+      if (exp >= num(row.exp)) best = row;
+    });
+    return { level: best ? num(best.lvl) : 0, row: best, exp: exp };
+  }
+
+  return {
+    handlers: {
+      CSGetSubscribeInfoReq: function (ctx, body) {
+        const s = store.get();
+        const selfId = C.roleIdOf(s);
+        const targetId = num(body && body.RoleId) || selfId;
+        let targetSt = s;
+        if (targetId !== selfId) {
+          const entry = C.findRoleEntry(targetId);
+          if (entry && entry.state) targetSt = entry.state;
+        }
+        const st = subscribeState(targetSt);
+        const userId = num(targetSt.player && targetSt.player.userId) || num(targetSt.player && targetSt.player.roleId) || targetId;
+        return [C.build("SCSubscribeInfoResp", subscribeInfoObj(st, userId))];
+      },
+
+      CSSubscribeReq: function (ctx, body) {
+        const s = store.get();
+        const st = subscribeState(s);
+        const pushId = num(body && body.PushId);
+        const openIds = Array.isArray(body && body.OpenIds) ? body.OpenIds.map(Number) : [];
+        const isForever = !!(body && body.IsForever);
+        if (pushId > 0) st.subscribes[String(pushId)] = true;
+        openIds.forEach(function (id) {
+          if (id > 0) st.subscribes[String(id)] = true;
+        });
+        const templateId = pushTemplateFor(pushId);
+        const items = [];
+        if ((isForever || openIds.length > 0 || pushId > 0) && templateId && st.rewardRecord.indexOf(templateId) < 0) {
+          const award = constantRow().wx_subscribe_award;
+          const granted = C.grantItems(s, award);
+          if (granted.length) {
+            granted.forEach(function (it) { items.push(it); });
+            st.rewardRecord.push(templateId);
+          }
+        }
+        C.save(s);
+        const out = [C.build("SCSubscribeInfoResp", subscribeInfoObj(st, num(s.player && s.player.userId) || C.roleIdOf(s)))];
+        if (items.length) C.pushItems(s, out);
+        return out;
+      },
+
+      CSOpSubscribeSettingReq: function (ctx, body) {
+        const s = store.get();
+        const st = subscribeState(s);
+        const openIds = Array.isArray(body && body.OpenIds) ? body.OpenIds.map(Number) : [];
+        const closeIds = Array.isArray(body && body.CloseIds) ? body.CloseIds.map(Number) : [];
+        openIds.forEach(function (id) { if (id > 0) st.subscribes[String(id)] = true; });
+        closeIds.forEach(function (id) { if (id > 0) st.subscribes[String(id)] = false; });
+        C.save(s);
+        return [C.build("SCSubscribeInfoResp", subscribeInfoObj(st, num(s.player && s.player.userId) || C.roleIdOf(s)))];
+      },
+
+      CSFeedSubscribeInfoReq: function (ctx, body) {
+        const s = store.get();
+        const st = subscribeState(s);
+        return [C.build("SCFeedSubscribeInfoResp", { PushIds: st.feedPushIds.map(Number) })];
+      },
+
+      CSFeedSubscribeReq: function (ctx, body) {
+        const s = store.get();
+        const st = subscribeState(s);
+        const ids = Array.isArray(body && body.PushIds) ? body.PushIds.map(Number) : [];
+        ids.forEach(function (id) {
+          if (id > 0 && st.feedPushIds.indexOf(id) < 0) st.feedPushIds.push(id);
+        });
+        C.save(s);
+        return [C.build("SCFeedSubscribeResp", { PushIds: st.feedPushIds.map(Number) })];
+      },
+
+      CSGetSurveyRewardReq: function (ctx, body) {
+        const s = store.get();
+        const surveyId = num(body && body.Id);
+        const row = C.table("business_tbsurvey").find(function (r) { return num(r && r.id) === surveyId; }) || null;
+        if (!row) return [C.build("SCGetSurveyRewardResp", { errCode: 1 })];
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (nowSec < num(row.start_time) || nowSec > num(row.end_time)) {
+          return [C.build("SCGetSurveyRewardResp", { errCode: 1 })];
+        }
+        if (!s.survey || typeof s.survey !== "object") s.survey = {};
+        if (!s.survey.rewarded || typeof s.survey.rewarded !== "object") s.survey.rewarded = {};
+        if (s.survey.rewarded[String(surveyId)]) {
+          return [C.build("SCGetSurveyRewardResp", { errCode: 1 })];
+        }
+        const items = C.grantItems(s, row.reward);
+        if (!items.length) return [C.build("SCGetSurveyRewardResp", { errCode: 1 })];
+        s.survey.rewarded[String(surveyId)] = nowSec;
+        C.save(s);
+        const out = [C.build("SCGetSurveyRewardResp", { errCode: 0 })];
+        C.pushItems(s, out);
+        return out;
+      },
+
+      CSPrivilegeCardFreeTry: function (ctx, body) {
+        const s = store.get();
+        const prodId = String((body && body.ProdId) || "");
+        const row = privilegeRowByProdId(prodId);
+        if (!row) {
+          return [C.build("SCPrivilegeCardInfoNotify", privilegeNotifyObj(s, prodId))];
+        }
+        const st = privilegeState(s);
+        const key = String(row.id);
+        let rec = st.cards[key];
+        const now = Date.now();
+        if (!rec || typeof rec !== "object") {
+          rec = {
+            privilegeId: num(row.id),
+            prodId: prodId || String(row.common_gift_id || row.id),
+            freeTryExpiredTime: 0,
+            privilegeExpiredTime: 0,
+            lastRewardDay: "",
+            freeTryUsed: false
+          };
+          st.cards[key] = rec;
+        }
+        const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+        if (!active && !rec.freeTryUsed) {
+          rec.freeTryUsed = true;
+          rec.freeTryExpiredTime = now + 24 * 3600 * 1000;
+        }
+        if (!rec.prodId) rec.prodId = prodId || String(row.common_gift_id || row.id);
+        C.save(s);
+        return [C.build("SCPrivilegeCardInfoNotify", privilegeNotifyObj(s, rec.prodId))];
+      },
+
+      CSReceivePrivilegeCardRewardReq: function (ctx, body) {
+        const s = store.get();
+        const st = privilegeState(s);
+        const requested = [];
+        if (body && body.ProdId) requested.push(String(body.ProdId));
+        if (Array.isArray(body && body.ProdIds)) {
+          body.ProdIds.forEach(function (p) {
+            const key = String(p || "");
+            if (key && requested.indexOf(key) < 0) requested.push(key);
+          });
+        }
+        if (!requested.length) {
+          Object.keys(st.cards).forEach(function (k) {
+            const rec = st.cards[k];
+            if (rec && rec.prodId) requested.push(String(rec.prodId));
+          });
+        }
+        const now = Date.now();
+        const today = C.todayKey(now);
+        const allItems = [];
+        const successProdIds = [];
+        requested.forEach(function (prodId) {
+          const row = privilegeRowByProdId(prodId);
+          if (!row) return;
+          const rec = st.cards[String(row.id)];
+          if (!rec) return;
+          const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+          if (!active) return;
+          if (rec.lastRewardDay === today) return;
+          const granted = C.grantItems(s, row.daily_rewards);
+          if (!granted.length) return;
+          rec.lastRewardDay = today;
+          granted.forEach(function (it) { allItems.push(it); });
+          successProdIds.push(prodId);
+        });
+        if (allItems.length) C.save(s);
+        const out = [C.build("SCReceivePrivilegeCardRewardResp", {
+          ProdId: requested[0] || "",
+          Items: allItems,
+          ProdIds: successProdIds
+        })];
+        if (allItems.length) C.pushItems(s, out);
+        return out;
+      },
+
+      CSGetDailyVipReward: function (ctx, body) {
+        const s = store.get();
+        const info = vipLevelInfo(s);
+        const fail = function () { return [C.build("SCGetDailyVipReward", { Items: [] })]; };
+        if (!info.level || !info.row) return fail();
+        if (!s.vip || typeof s.vip !== "object") s.vip = {};
+        const today = C.todayKey(Date.now());
+        if (s.vip.dailyRewardDay === today) return fail();
+        const giftId = num(info.row.daily_gift);
+        const gift = giftId > 0 ? C.rowByField("common_gift_tbcommongift", "id", giftId) : null;
+        if (!gift) return fail();
+        const items = C.grantItems(s, gift.rewards);
+        if (!items.length) return fail();
+        s.vip.dailyRewardDay = today;
+        s.vip.dailyRewardVipLv = info.level;
+        C.save(s);
+        const out = [C.build("SCGetDailyVipReward", { Items: items })];
+        C.pushItems(s, out);
+        return out;
+      }
+    },
+    responseNames: {
+      CSGetSubscribeInfoReq: "SCSubscribeInfoResp",
+      CSSubscribeReq: "SCSubscribeInfoResp",
+      CSOpSubscribeSettingReq: "SCSubscribeInfoResp",
+      CSFeedSubscribeInfoReq: "SCFeedSubscribeInfoResp",
+      CSFeedSubscribeReq: "SCFeedSubscribeResp",
+      CSGetSurveyRewardReq: "SCGetSurveyRewardResp",
+      CSPrivilegeCardFreeTry: "SCPrivilegeCardInfoNotify",
+      CSReceivePrivilegeCardRewardReq: "SCReceivePrivilegeCardRewardResp",
+      CSGetDailyVipReward: "SCGetDailyVipReward"
+    }
+  };
+};
