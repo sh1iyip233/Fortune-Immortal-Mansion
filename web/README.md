@@ -56,7 +56,7 @@
 2. 启动静态服务器（端口 8088，推荐用内置 Node 压缩服务，比 `python -m http.server` 节省 ~77% 启动流量且支持手机局域网访问）：
    ```bash
    cd D:/造化仙府/web
-   node serve.js
+   npm start            # 等价于 node serve.js（零依赖，无需 npm install）
    ```
    （也兼容 `python -m http.server 8088 --bind 127.0.0.1 --directory D:/造化仙府/web`）
 3. 浏览器打开：[http://127.0.0.1:8088/](http://127.0.0.1:8088/)（手机同一 Wi-Fi 下直接打开 `serve.js` 打印的局域网地址即可，WebSocket 会自动连向局域网主机）

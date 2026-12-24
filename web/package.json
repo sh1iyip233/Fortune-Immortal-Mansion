@@ -1,0 +1,15 @@
+{
+  "name": "zaohua-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "造化仙府网页运行版静态服务（零依赖，仅使用 Node 内置模块）",
+  "main": "serve.js",
+  "scripts": {
+    "start": "node serve.js",
+    "serve": "node serve.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "license": "ISC"
+}
