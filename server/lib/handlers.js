@@ -1564,9 +1564,9 @@ function fairyBattleStruct(s, f, posId) {
 // Build the attacker/defender BattleRoleStructV2 pair for a main-stage PVE
 // fight. The client's battle bundle simulates from this struct plus the
 // barrier's monster group id.
-function pveStageBattleBundle(s, stageId) {
+function pveStageBattleBundle(s, stageId, rowOverride) {
   const p = s.player;
-  const row = config.barrierRow(stageId) || {};
+  const row = rowOverride || config.barrierRow(stageId) || {};
   const fairies = (s.fairies || []).map(function (f, i) {
     return fairyBattleStruct(s, f, i + 1);
   });
@@ -8847,6 +8847,55 @@ const explicit = {
     const reqIndex = Number(body && body.ReqIndex) || 0;
     const row = config.barrierRow(stageId);
     s.battle = s.battle || { open: true, stage: 1001, pass: 0 };
+    if (battleType === 6) {
+      const ports = config.rawTable("climbing_tbclimbingport");
+      const portRow = Array.isArray(ports) ? ports.find(function (r) { return Number(r.id) === stageId; }) : null;
+      if (!portRow) {
+        return [{
+          name: "SCBattleStartResp",
+          obj: {
+            RoleId: p.roleId,
+            BattleType: battleType,
+            BattleId: stageId,
+            ReqIndex: reqIndex,
+            Query: !!(body && body.Query),
+            BattleV2: { MonsterGroupId: 0, SceneId: 0, ReportUniqueId: "", RandomSeed: 0, BattleRound: 0, SkillPause: false, SceneBuffers: [] }
+          }
+        }];
+      }
+      const mons = Array.isArray(portRow.monstersId) ? portRow.monstersId[0] : portRow.monstersId;
+      const b = pveStageBattleBundle(s, stageId, {
+        showCombat: Number(portRow.suggest_power) || 0,
+        monstersId: Number(mons) || 0,
+        sceneId: Number(portRow.scene_id) || 100
+      });
+      const reportId = "climb-" + stageId + "-" + p.roleId + "-" + Date.now();
+      const seed = Math.floor(Math.random() * 0x7fffffff) + 1;
+      s.battle.open = true;
+      s.battle.pending = { stageId: stageId, battleType: battleType, reqIndex: reqIndex, reportId: reportId, seed: seed, createdAt: Date.now() };
+      store.save();
+      return [{
+        name: "SCBattleStartResp",
+        obj: {
+          RoleId: p.roleId,
+          BattleType: battleType,
+          BattleId: stageId,
+          ReqIndex: reqIndex,
+          Query: !!(body && body.Query),
+          BattleV2: {
+            Attacker: b.attacker,
+            Defender: b.defender,
+            RandomSeed: seed,
+            ReportUniqueId: reportId,
+            MonsterGroupId: b.monsterGroupId,
+            SceneId: b.sceneId,
+            BattleRound: 0,
+            SkillPause: !!(body && body.SkillPause),
+            SceneBuffers: []
+          }
+        }
+      }];
+    }
     const pass = Number(s.battle.pass) || 0;
     // The next playable stage is the first barrier, or the successor of the
     // last passed stage. Replaying already-cleared stages stays allowed, but
@@ -8913,7 +8962,17 @@ const explicit = {
       pending.reportId && reportId && reportId === pending.reportId &&
       Date.now() - Number(pending.createdAt || Date.now()) < 30 * 60 * 1000);
     const win = claimedWin && validPending;
-    const b = pveStageBattleBundle(s, stageId);
+    let climbRow = null;
+    if (battleType === 6) {
+      const ports = config.rawTable("climbing_tbclimbingport");
+      const pr = Array.isArray(ports) ? ports.find(function (r) { return Number(r.id) === stageId; }) : null;
+      if (pr) {
+        const mons = Array.isArray(pr.monstersId) ? pr.monstersId[0] : pr.monstersId;
+        climbRow = pr;
+        var _climbBundleRow = { showCombat: Number(pr.suggest_power) || 0, monstersId: Number(mons) || 0, sceneId: Number(pr.scene_id) || 100 };
+      }
+    }
+    const b = pveStageBattleBundle(s, stageId, _climbBundleRow);
     const rewards = [];
     if (battleType === 1 && win) {
       s.battle = s.battle || { open: true, stage: 1001, pass: 0 };
@@ -8924,6 +8983,36 @@ const explicit = {
           addItem(s, it.ItemId, it.ItemNum);
           rewards.push(it);
         });
+      }
+    }
+    if (battleType === 6 && win && climbRow) {
+      if (!s.pve || typeof s.pve !== "object") s.pve = {};
+      if (!s.pve.climbing || typeof s.pve.climbing !== "object") {
+        s.pve.climbing = { level: Number(climbRow.id) || 10001, rewardedChapter: [], rewardedMilestone: [], rewardedPersonalMilestone: [], rewardedLevels: [], passedLevels: [], reports: [], winCount: 0, loseCount: 0 };
+      }
+      const cst = s.pve.climbing;
+      if (!Array.isArray(cst.passedLevels)) cst.passedLevels = [];
+      if (cst.passedLevels.indexOf(stageId) < 0) cst.passedLevels.push(stageId);
+      const nextLevel = Number(climbRow.next_id) || (stageId + 1);
+      if (nextLevel > Number(cst.level || 0)) cst.level = nextLevel;
+      config.pairsToItems(climbRow.reward || []).forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
+        rewards.push(it);
+      });
+      cst.winCount = (Number(cst.winCount) || 0) + 1;
+      if (!Array.isArray(cst.reports)) cst.reports = [];
+      cst.reports.unshift({
+        Combat: playerCombatScore(s),
+        Level: stageId,
+        SoliderLevel: 1,
+        WinLose: 1,
+        ReportUrl: reportId || (pending && pending.reportId) || "",
+        Battles: []
+      });
+      if (cst.reports.length > 50) cst.reports.length = 50;
+    } else if (battleType === 6 && validPending && !win) {
+      if (s.pve && s.pve.climbing && typeof s.pve.climbing === "object") {
+        s.pve.climbing.loseCount = (Number(s.pve.climbing.loseCount) || 0) + 1;
       }
     }
     if (s.battle && pending && validPending) s.battle.pending = null;
