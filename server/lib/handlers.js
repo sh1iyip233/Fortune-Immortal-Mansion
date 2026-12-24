@@ -160,6 +160,34 @@ function syncAllBuildingModules(s) {
   s.buildings.forEach(syncBuildingModules);
 }
 
+let _discipleAttrCache = null;
+let _discipleBuildingCache = null;
+function apprenticeProduceStat(ap, buildingId) {
+  if (!ap) return 0;
+  let stat = Number(ap.produce) || 0;
+  if (!_discipleAttrCache) {
+    _discipleAttrCache = new Map();
+    (Array.isArray(config.rawTable("disciple_tbdiscipleattr")) ? config.rawTable("disciple_tbdiscipleattr") : []).forEach(function (r) {
+      _discipleAttrCache.set(Number(r.id), r);
+    });
+  }
+  if (!_discipleBuildingCache) {
+    _discipleBuildingCache = new Map();
+    (Array.isArray(config.rawTable("disciple_tbdisciplebuilding")) ? config.rawTable("disciple_tbdisciplebuilding") : []).forEach(function (r) {
+      _discipleBuildingCache.set(Number(r.id), r);
+    });
+  }
+  const row = _discipleBuildingCache.get(Number(buildingId));
+  const required = (row && Array.isArray(row.attr_Require)) ? row.attr_Require.map(Number) : [];
+  if (required.length && Array.isArray(ap.attrs)) {
+    ap.attrs.forEach(function (attrId) {
+      const ar = _discipleAttrCache.get(Number(attrId));
+      if (ar && required.indexOf(Number(ar.attr_id)) >= 0) stat += Number(ar.attr_value) || 0;
+    });
+  }
+  return stat;
+}
+
 function buildingInfoObj(s) {
   const now = Date.now();
   const club = (s && Array.isArray(s.buildings)) ? s.buildings.find(function (b) { return Number(b.id) === 1001; }) : null;
@@ -181,7 +209,7 @@ function buildingInfoObj(s) {
         (b.apprentices || []).forEach(function (id) {
           const ap = allAp.find(function (a) { return Number(a.id) === Number(id); });
           if (!ap) return;
-          const p = Number(ap.produce) || 0;
+          const p = apprenticeProduceStat(ap, b.id);
           if (p > 0) producers.push(p);
         });
         const sumP = producers.reduce(function (a, x) { return a + x; }, 0);
