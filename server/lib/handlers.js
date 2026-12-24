@@ -3770,7 +3770,10 @@ function selfGuildInfoObj(s) {
     Result: 0,
     GuildId: gs ? gs.id : 0,
     HasJoinedGuild: !!gs,
-    JoinGuildTsMillis: gs ? (gs.joinTime || 0) : 0,
+    JoinGuildTsMillis: gs ? (function () {
+      const me = (gs.members || []).find(function (m) { return Number(m.roleId) === Number(s.player.roleId); });
+      return Number(me && me.joinTimestamp) || gs.joinTime || 0;
+    })() : 0,
     ApplyInfos: applyInfos,
     InvitedInfos: [],
     PendingInfos: [],
@@ -13418,6 +13421,12 @@ const explicit = {
     g.needApprove = !!(body && body.NeedApprove);
     const sname = String((body && body.GuildSimpleName) || "").trim();
     if (sname) g.simpleName = sname.slice(0, Math.max(1, Number(constRow.short_name_word_limit) || 2));
+    const sect = Number(body && body.GuildSect) || 0;
+    if (sect > 0) { g.sect = sect; g.sectId = sect; }
+    const bannerColor = Number(body && body.GuildBannerColor) || 0;
+    if (bannerColor > 0) g.bannerColor = bannerColor;
+    const wxInfo = String((body && body.WxInfo) || "").trim();
+    if (wxInfo) g.wechatInfo = wxInfo;
     const changed = evaluateTasks(s);
     store.save();
     persistGuildRegistry();
