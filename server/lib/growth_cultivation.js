@@ -166,11 +166,93 @@ module.exports = function createCultivationHandlers(api, C) {
     };
   }
 
+  // ================= 古宝神游（NewShenYou）=================
+  function shenyouRows(type) {
+    const t = num(type) || 1;
+    return C.table("new_shenyou_tbshenyou").filter(function (r) { return num(r.type) === t; })
+      .sort(function (a, b) { return num(a.lvl) - num(b.lvl); });
+  }
+  function shenyouState(s) {
+    if (!s.extras || typeof s.extras !== "object") s.extras = {};
+    if (!s.extras.newShenYou || typeof s.extras.newShenYou !== "object") s.extras.newShenYou = {};
+    [1, 2].forEach(function (type) {
+      const key = String(type);
+      if (!s.extras.newShenYou[key]) {
+        s.extras.newShenYou[key] = { NextFreeMs: 0, NowShenYouLv: 1, LvRewardTook: [], NormalCnt: 0, YuLongUsedCnt: 0 };
+      }
+      const it = s.extras.newShenYou[key];
+      if (!Array.isArray(it.LvRewardTook)) it.LvRewardTook = [];
+    });
+    return s.extras.newShenYou;
+  }
+  function shenyouInfo2Obj(s) {
+    const st = shenyouState(s);
+    const out = {};
+    Object.keys(st).forEach(function (k) {
+      const it = st[k];
+      out[String(k)] = {
+        NextFreeMs: num(it.NextFreeMs),
+        NowShenYouLv: num(it.NowShenYouLv, 1),
+        LvRewardTook: (it.LvRewardTook || []).map(num),
+        NormalCnt: num(it.NormalCnt),
+        YuLongUsedCnt: num(it.YuLongUsedCnt)
+      };
+    });
+    return out;
+  }
+  function shenyouCurCfg(type, lv) {
+    const rows = shenyouRows(type);
+    if (!rows.length) return null;
+    let cur = rows[0];
+    for (let i = 0; i < rows.length; i++) { if (num(rows[i].lvl) <= num(lv, 1)) cur = rows[i]; }
+    return cur;
+  }
+  function shenyouNextDayMs() {
+    const d = new Date();
+    d.setHours(24, 0, 0, 0);
+    return d.getTime();
+  }
+  function shenyouPickGroup(cfg, rollIndex) {
+    const guarantees = cfg.Guarantees || cfg.guarantees || [];
+    for (let i = 0; i < guarantees.length; i++) {
+      const g = guarantees[i] || [];
+      const th = num(g[0]);
+      if (th > 0 && rollIndex > 0 && rollIndex % th === 0) return num(g[1]);
+    }
+    const ws = (cfg.weight || []).map(function (p) { return [num(p[0]), num(p[1])]; }).filter(function (p) { return p[0] > 0 && p[1] > 0; });
+    const sum = ws.reduce(function (a, p) { return a + p[1]; }, 0);
+    if (!(sum > 0)) return ws[0] ? ws[0][0] : 0;
+    let r = Math.random() * sum;
+    for (let i = 0; i < ws.length; i++) { r -= ws[i][1]; if (r <= 0) return ws[i][0]; }
+    return ws[ws.length - 1][0];
+  }
+  function shenyouGrantGroup(s, group, itemsOut) {
+    const pool = C.table("new_shenyou_tbshenyoupool").filter(function (p) { return num(p.group) === num(group); });
+    if (!pool.length) return;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    (pick.reward_items || []).forEach(function (pair) {
+      const it = { ItemId: num(pair[0]), ItemNum: num(pair[1]) };
+      if (!(it.ItemId > 0) || !(it.ItemNum > 0)) return;
+      C.grantItems(s, [it]);
+      itemsOut.push(it);
+    });
+  }
+  function shenyouBestColor(items) {
+    let best = 1;
+    (items || []).forEach(function (it) {
+      const cfg = C.itemCfg(it.ItemId);
+      const col = cfg ? num(cfg.color) : 1;
+      if (col > best) best = col;
+    });
+    return Math.max(1, Math.min(best, 5));
+  }
+
   return {
     pathInfoObj: pathInfoObj,
     talentTreeObj: talentTreeObj,
     sutraListObj: sutraListObj,
     vinculoMapObj: vinculoMapObj,
+    shenyouInfo2Obj: shenyouInfo2Obj,
     handlers: {
       // ================= 仙途天赋树 =================
       CSPlayerPathInfoReq: function (ctx, body) {
@@ -748,9 +830,103 @@ module.exports = function createCultivationHandlers(api, C) {
           { name: "SCVinculoAddExp", obj: { CostItemMap: outMap, VinculoId: id } },
           { name: "SCNtfVinculoInfo", obj: { VinculoMap: vinculoMapObj(s) } }
         ];
+      },
+
+      // ================= 古宝神游 =================
+      CSNewShenYouClick: function (ctx, body) {
+        const s = store.get();
+        const st = shenyouState(s);
+        const type = num(body && body.Type) || 1;
+        const cnt = Math.max(1, Math.min(100, num(body && body.ClickCnt) || 1));
+        const info = st[String(type)];
+        const cfg = shenyouCurCfg(type, info.NowShenYouLv);
+        const out = [];
+        if (!cfg) {
+          return [{ name: "SCNewShenYouClick", obj: { Items: [], Type: type, BestColor: 1 } }];
+        }
+        const consume = (cfg.consume || [])[0] || [];
+        const costItem = num(consume[0]);
+        const costCount = Math.max(1, num(consume[1], 1)) * cnt;
+        const now = Date.now();
+        const free = num(info.NextFreeMs) <= now && cnt === 1;
+        if (free) {
+          info.NextFreeMs = shenyouNextDayMs();
+        } else if (costItem > 0) {
+          if (!C.hasItem(s, costItem, costCount)) {
+            out.push({ name: "SCNewShenYouClick", obj: { Items: [], Type: type, BestColor: 1 } });
+            out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+            return out;
+          }
+          C.consumeItem(s, costItem, costCount);
+        }
+        const items = [];
+        for (let i = 1; i <= cnt; i++) {
+          const total = num(info.NormalCnt) + i;
+          const group = shenyouPickGroup(cfg, total);
+          if (group > 0) shenyouGrantGroup(s, group, items);
+        }
+        info.NormalCnt = num(info.NormalCnt) + cnt;
+        if (!Array.isArray(info.LvRewardTook)) info.LvRewardTook = [];
+        store.save();
+        out.push({ name: "SCNewShenYouClick", obj: { Items: items, Type: type, BestColor: shenyouBestColor(items) } });
+        if (items.length) C.pushItems(s, out);
+        out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+        return out;
+      },
+      CSNewShenYouDragonClick: function (ctx, body) {
+        const s = store.get();
+        const st = shenyouState(s);
+        const type = num(body && body.Type) || 1;
+        const cnt = Math.max(1, Math.min(100, num(body && body.ClickCnt) || 1));
+        const info = st[String(type)];
+        const cfg = shenyouCurCfg(type, info.NowShenYouLv);
+        const out = [];
+        if (!cfg) return [{ name: "SCNewShenYouDragonClick", obj: { Items: [], Type: type, BestColor: 1 } }];
+        const superG = cfg.super_divine_guarantees || cfg.superDivineGuarantees || [];
+        const need = num(superG[0] && superG[0][0], 50);
+        const group = num(superG[0] && superG[0][1]);
+        if (num(info.NormalCnt) - num(info.YuLongUsedCnt) < need || !(group > 0)) {
+          out.push({ name: "SCNewShenYouDragonClick", obj: { Items: [], Type: type, BestColor: 1 } });
+          out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+          return out;
+        }
+        info.YuLongUsedCnt = num(info.YuLongUsedCnt) + need;
+        const items = [];
+        for (let i = 0; i < cnt; i++) shenyouGrantGroup(s, group, items);
+        store.save();
+        out.push({ name: "SCNewShenYouDragonClick", obj: { Items: items, Type: type, BestColor: shenyouBestColor(items) } });
+        if (items.length) C.pushItems(s, out);
+        out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+        return out;
+      },
+      CSNewShenYouLvUp: function (ctx, body) {
+        const s = store.get();
+        const st = shenyouState(s);
+        const type = num(body && body.Type) || 1;
+        const info = st[String(type)];
+        const rows = shenyouRows(type);
+        const cur = shenyouCurCfg(type, info.NowShenYouLv);
+        const out = [];
+        const next = rows.find(function (r) { return num(r.lvl) === num(info.NowShenYouLv, 1) + 1; });
+        if (!cur || !next || num(info.NormalCnt) < num(cur.exp, 0)) {
+          out.push({ name: "SCNewShenYouLvUp", obj: { Items: [], Type: type } });
+          return out;
+        }
+        info.NowShenYouLv = num(info.NowShenYouLv, 1) + 1;
+        if (info.LvRewardTook.indexOf(info.NowShenYouLv) < 0) info.LvRewardTook.push(info.NowShenYouLv);
+        const items = [];
+        C.grantItems(s, ((cur.reward || []).map(function (p) { return { ItemId: num(p[0]), ItemNum: num(p[1]) }; })), items);
+        store.save();
+        out.push({ name: "SCNewShenYouLvUp", obj: { Items: items, Type: type } });
+        if (items.length) C.pushItems(s, out);
+        out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+        return out;
       }
     },
     responseNames: {
+      CSNewShenYouClick: "SCNewShenYouClick",
+      CSNewShenYouDragonClick: "SCNewShenYouDragonClick",
+      CSNewShenYouLvUp: "SCNewShenYouLvUp",
       CSPlayerPathTalentAddPointReq: "SCPlayerPathTalentTreeResp",
       CSPlayerPathTalentResetReq: "SCPlayerPathTalentTreeResp",
       CSRoleSutraUpgradeReq: "SCSutraUpgradeReq",

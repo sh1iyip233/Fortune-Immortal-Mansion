@@ -55,6 +55,7 @@ function createGrowthHandlers(api) {
     try { out.push({ name: "SCPlayerPathInfoResp", obj: { PathInfo: cultivation.pathInfoObj(s) } }); } catch (e) {}
     try { out.push({ name: "SCRoleSutraListResp", obj: cultivation.sutraListObj(s) }); } catch (e) {}
     try { out.push({ name: "SCNtfVinculoInfo", obj: { VinculoMap: cultivation.vinculoMapObj(s) } }); } catch (e) {}
+    try { out.push({ name: "SCNewShenYouInfo2", obj: { Infos: cultivation.shenyouInfo2Obj(s) } }); } catch (e) {}
     return out;
   }
 
