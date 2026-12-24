@@ -171,6 +171,27 @@ function buildingInfoObj(s) {
       // CSBuildingCollectV2 so the panel and the payout can never disagree.
       const elapsed = Math.max(0, now - (Number(b.lastCollect) || now));
       const factor = Math.max(0, Math.min(96, Math.floor(elapsed / 300000)));
+      const sys = config.buildingSystem(b.id);
+      const proId = Number(sys && sys.pro_id) || 0;
+      const perCycle = 50 * lv;
+      const apprenticeProductions = [];
+      if (proId > 0 && Array.isArray(b.apprentices) && b.apprentices.length) {
+        const allAp = (s.apprentices || []).concat(s.buildingApprentices || []);
+        const producers = [];
+        (b.apprentices || []).forEach(function (id) {
+          const ap = allAp.find(function (a) { return Number(a.id) === Number(id); });
+          if (!ap) return;
+          const p = Number(ap.produce) || 0;
+          if (p > 0) producers.push(p);
+        });
+        const sumP = producers.reduce(function (a, x) { return a + x; }, 0);
+        if (sumP > 0) {
+          producers.forEach(function (p) {
+            const cnt = Math.max(1, Math.round(perCycle * p / sumP));
+            apprenticeProductions.push({ ItemId: proId, ProduceCount: cnt, IntervalTime: 300000 });
+          });
+        }
+      }
       return {
         Id: b.id,
         Level: lv,
@@ -180,10 +201,7 @@ function buildingInfoObj(s) {
         Apprentice: (b.apprentices || []).map(Number),
         UpgradeEndTime: b.upgradeEnd || 0,
         LastCollectTime: b.lastCollect || 0,
-        Items: [
-          { ItemId: 3, ItemNum: 50 * lv * factor },
-          { ItemId: 4, ItemNum: 5 * lv * factor }
-        ],
+        Items: [],
         ClickItems: [],
         IdleItems: [],
         LastAutoClickTime: b.lastAutoClick || 0,
@@ -191,7 +209,7 @@ function buildingInfoObj(s) {
         Attrs: {},
         Helped: 0,
         ModuleLevel: normalizeModuleLevel(b.modules),
-        ApprenticeProductions: []
+        ApprenticeProductions: apprenticeProductions
       };
     }),
     PassedMap: [],
@@ -12166,11 +12184,10 @@ const explicit = {
       // shorter than a full 5-minute cycle yields nothing (otherwise spamming
       // the request would pay out the minimum factor on every call).
       const factor = Math.max(0, Math.min(96, Math.floor(elapsed / 300000)));
-      if (factor > 0) {
-        items = [
-          { ItemId: 3, ItemNum: 50 * lv * factor },
-          { ItemId: 4, ItemNum: 5 * lv * factor }
-        ];
+      const sys = config.buildingSystem(id);
+      const proId = Number(sys && sys.pro_id) || 0;
+      if (factor > 0 && proId > 0) {
+        items = [{ ItemId: proId, ItemNum: 50 * lv * factor }];
         items.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
         b.lastCollect = now;
         store.save();
