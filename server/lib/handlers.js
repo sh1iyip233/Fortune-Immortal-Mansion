@@ -3572,7 +3572,7 @@ function artifactListObj(s) {
   return (s.artifacts || []).map(artifactStruct);
 }
 
-function apprenticeObj(a) {
+function apprenticeObj(a, work) {
   return {
     Id: a.id,
     Image: "",
@@ -3588,8 +3588,8 @@ function apprenticeObj(a) {
     Attrs: Array.isArray(a.attrs) ? a.attrs.map(Number) : [],
     Recruit: 0,
     ShowAttrCount: 0,
-    WorkingBuildingID: 0,
-    WorkingPosIndex: 0,
+    WorkingBuildingID: work ? Number(work.buildingId) || 0 : 0,
+    WorkingPosIndex: work ? Number(work.posIndex) || 0 : 0,
     Potential: a.potential || 0,
     Produce: a.produce || 0,
     Manage: a.manage || 0,
@@ -3704,14 +3704,38 @@ function apprenticeObjCandidates(s) {
   return (s.buildingApprentices || []).map(apprenticeObj);
 }
 
+// Map each assigned apprentice to their building + slot index so
+// SCApprenticeInfo reports WorkingBuildingID/WorkingPosIndex up front. The
+// client's DiscipleDailyData.PrepareLobbyEntry runs before it derives these
+// from BuildingInfo (and from SCApprenticeInfo.WorkingBuildingID), so leaving
+// them 0 marks every working disciple "not in place" and hides production
+// bubbles/heads until a later manual refresh.
+function apprenticeWorkingMap(s) {
+  const map = new Map();
+  const buildings = s && s.buildings && typeof s.buildings === "object" ? s.buildings : {};
+  Object.keys(buildings).forEach(function (k) {
+    const b = buildings[k];
+    if (!b || !Array.isArray(b.apprentices)) return;
+    const bid = Number(b.id) || 0;
+    b.apprentices.forEach(function (raw, idx) {
+      const id = Number(raw) || 0;
+      if (id > 0 && !map.has(id)) map.set(id, { buildingId: bid, posIndex: idx });
+    });
+  });
+  return map;
+}
+
 function apprenticeInfoObj(s) {
   ensureRecruitCandidates(s, Date.now());
   const list = s.apprentices || [];
-  // Apprentices = owned disciples (their WorkingBuildingID is derived by the
-  // client from SCBuildingInfoV2.Buildings[].Apprentice). BuildingApprentices
-  // are candidates waiting at the spirit-root stele to be recruited/rejected.
+  // Apprentices = owned disciples; WorkingBuildingID/WorkingPosIndex come from
+  // the buildings they are assigned to. BuildingApprentices are candidates
+  // waiting at the spirit-root stele to be recruited/rejected.
+  const workMap = apprenticeWorkingMap(s);
   return {
-    Apprentices: list.map(apprenticeObj),
+    Apprentices: list.map(function (a) {
+      return apprenticeObj(a, workMap.get(Number(a.id)));
+    }),
     BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0,
     BuildingApprentices: apprenticeObjCandidates(s),
     CheckedApprenticeIds: [],

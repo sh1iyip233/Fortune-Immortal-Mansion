@@ -246,7 +246,10 @@ async function main() {
   const cidDisp = send("CSApprenticeBatchDispatchReq", { DispatchedApprentices: [{ BuildingId: 3001, ApprenticeIds: [firstId] }] });
   await waitFor(function (f) { return f.cSerialId === cidDisp && f.name === "SCApprenticeBatchDispatchResp"; }, 3000, "SCApprenticeBatchDispatchResp");
   const dispInfo = await pushed(cidDisp, "SCApprenticeInfo");
-  assert((dispInfo.obj.Apprentices || []).some(function (a) { return Number(a.Id) === firstId; }), "dispatched disciple vanished");
+  const dispAppr = (dispInfo.obj.Apprentices || []).find(function (a) { return Number(a.Id) === firstId; });
+  assert(dispAppr, "dispatched disciple vanished");
+  assert(Number(dispAppr.WorkingBuildingID) === 3001, "dispatched disciple WorkingBuildingID not reported: " + dispAppr.WorkingBuildingID);
+  assert(Number.isFinite(Number(dispAppr.WorkingPosIndex)), "dispatched disciple WorkingPosIndex invalid");
   const dispBuild = await pushed(cidDisp, "SCBuildingInfoV2");
   const b3001After = (dispBuild.obj.Buildings || []).find(function (b) { return Number(b.Id) === 3001; });
   const assigned = b3001After && (b3001After.Apprentice || []).map(Number);
