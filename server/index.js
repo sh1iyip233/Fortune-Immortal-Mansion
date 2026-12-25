@@ -18,12 +18,13 @@ const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const accounts = require("./lib/accounts");
 const chat = require("./lib/chat");
+const paths = require("./lib/paths");
 
 // Request journal: set ZH_LOG=0 to disable. Every decoded request and every
 // emitted response is appended as one JSON line, so client UI coverage can be
 // audited from the real game rather than guessed.
 const LOG_ENABLED = process.env.ZH_LOG !== "0";
-const LOG_DIR = path.join(__dirname, "logs");
+const LOG_DIR = paths.LOG_DIR;
 const LOG_PATH = path.join(LOG_DIR, "requests.jsonl");
 const LOG_MAX_BYTES = Number(process.env.ZH_LOG_MAX_MB || 32) * 1024 * 1024;
 let logStream = null;
@@ -111,10 +112,10 @@ function journal(entry) {
   if (++journalLines % 2000 === 0) rotateIfNeeded();
 }
 
-const PORT = Number(process.env.ZH_PORT) || 5300;
-const HOST = "0.0.0.0";
+const PORT = paths.PORT;
+const HOST = paths.HOST;
 const MAX_PAYLOAD = 32 * 1024 * 1024;
-const PANEL_PORT = Number(process.env.ZH_PANEL_PORT) || 5301;
+const PANEL_PORT = paths.PANEL_PORT;
 const MAX_HTTP_BODY = 64 * 1024;
 
 function ts() {
@@ -493,6 +494,9 @@ httpServer.listen(PORT, HOST, function () {
   console.log(" 监听: ws://" + HOST + ":" + PORT + "/ws");
   console.log(" HTTP API: http://" + HOST + ":" + PORT + "/api/auth/*");
   console.log(" 存档目录: " + store.SAVES_DIR);
+  console.log(" 数据目录: " + paths.DATA_DIR);
+  console.log(" 日志目录: " + paths.LOG_DIR);
+  console.log(" 配置来源: " + paths.CONFIG_SOURCES.join(" | "));
   console.log("==============================================");
 });
 httpServer.on("error", function (err) {

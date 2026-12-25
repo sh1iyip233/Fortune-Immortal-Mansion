@@ -2,7 +2,8 @@
 /* Patch web/subpackages/engine/game.js: skip copying the adapter "location" onto window. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/engine/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/engine/game.js");
 
 const A_OLD = 'for(var c in i){var l=Object.getOwnPropertyDescriptor(u,c);l&&!0!==l.configurable||Object.defineProperty(window,c,{value:i[c]})}';
 const A_NEW = 'for(var c in i){if("location"===c)continue;var l=Object.getOwnPropertyDescriptor(u,c);l&&!0!==l.configurable||Object.defineProperty(window,c,{value:i[c]})}';

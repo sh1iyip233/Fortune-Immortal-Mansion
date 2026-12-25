@@ -2,9 +2,10 @@
 /* Extract protobuf schema + msg-id registry from the centralized protos.js module. */
 "use strict";
 const fs = require("fs");
+const path = require("path");
 
-const SRC = "D:/造化仙府/unpacked/_subpackages_main_game_/subpackages/main_game/game.js";
-const OUT = "D:/造化仙府/proto";
+const SRC = path.resolve(__dirname, "..", "unpacked/_subpackages_main_game_/subpackages/main_game/game.js");
+const OUT = path.resolve(__dirname, "..", "proto");
 
 const text = fs.readFileSync(SRC, "utf8");
 

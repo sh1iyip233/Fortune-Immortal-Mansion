@@ -8,8 +8,9 @@
 
 const fs = require("fs");
 const path = require("path");
+const paths = require("./paths");
 
-const FILE_PATH = path.join(__dirname, "..", "data", "world_state.json");
+const FILE_PATH = paths.WORLD_STATE_PATH;
 let cached = null;
 let saveTimer = null;
 

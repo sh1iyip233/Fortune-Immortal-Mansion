@@ -6,6 +6,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const paths = require("./paths");
 
 module.exports = function createShareHandlers(api, C) {
   const store = C.store;
@@ -139,7 +140,7 @@ module.exports = function createShareHandlers(api, C) {
     DEFAULT_GIFT_CODES.forEach(add);
     // 可选的本地下发礼包码文件（server/data/gift_codes.json）
     try {
-      const file = path.join(__dirname, "..", "data", "gift_codes.json");
+      const file = paths.GIFT_CODES_PATH;
       if (fs.existsSync(file)) {
         const raw = JSON.parse(fs.readFileSync(file, "utf8"));
         if (Array.isArray(raw)) raw.forEach(add);

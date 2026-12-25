@@ -14,11 +14,12 @@ const fs = require("fs");
 const path = require("path");
 const { AsyncLocalStorage } = require("async_hooks");
 const config = require("./config");
+const paths = require("./paths");
 
-const DATA_DIR = "D:/造化仙府/server/data";
-const SAVE_PATH = DATA_DIR + "/save.json"; // legacy backup, never written here
-const SAVES_DIR = DATA_DIR + "/saves";
-const ROLE_SEQ_PATH = DATA_DIR + "/role_seq.json";
+const DATA_DIR = paths.DATA_DIR;
+const SAVE_PATH = paths.LEGACY_SAVE_PATH; // legacy backup, never written here
+const SAVES_DIR = paths.SAVES_DIR;
+const ROLE_SEQ_PATH = paths.ROLE_SEQ_PATH;
 
 const SERVER_NAMES = { 1: "造化初开", 2: "仙途问道" };
 

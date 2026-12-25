@@ -5,8 +5,9 @@
  */
 "use strict";
 const fs = require("fs");
+const path = require("path");
 
-const TARGET = "D:/造化仙府/web/subpackages/main_game/game.js";
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/main_game/game.js");
 const BACKUP = TARGET + ".bak_pre_auth";
 
 const PATCHES = [

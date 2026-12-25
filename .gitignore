@@ -9,6 +9,7 @@ node_modules/
 # 服务端运行时数据与日志（账号/存档/会话不入库）
 server/data/
 server/logs/
+server/config.local.json
 *.log
 *.out
 server/probe_out*.txt

@@ -2,7 +2,8 @@
 /* Add fine-grained markers around the tywx init block. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/engine/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/engine/game.js");
 
 let src = fs.readFileSync(TARGET, "utf8");
 let failed = false;

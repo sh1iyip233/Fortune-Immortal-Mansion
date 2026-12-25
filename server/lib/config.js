@@ -3,8 +3,9 @@
 
 const fs = require("fs");
 const path = require("path");
+const paths = require("./paths");
 
-const BASE = path.join(__dirname, "..", "config_tables");
+const BASE = paths.CONFIG_TABLES_DIR;
 const FILES = {
   fangshi_tbfangshimain: path.join(BASE, "fangshi_tbfangshimain.json"),
   fangshi_tbfangshiwares: path.join(BASE, "fangshi_tbfangshiwares.json"),

@@ -11,6 +11,7 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const paths = require("./paths");
 const proto = require("./proto");
 const store = require("./store");
 const accounts = require("./accounts");
@@ -4334,7 +4335,7 @@ function arenaRankBots(s, cfgId, count) {
 // Guilds are shared between accounts through one in-memory registry persisted
 // to data/guilds.json. Each player's save holds a reference to the same guild
 // object, so applications, members, ranks and logs are visible across accounts.
-const GUILDS_PATH = path.join(store.DATA_DIR, "guilds.json");
+const GUILDS_PATH = paths.GUILDS_PATH;
 let guildRegistry = null;
 let lastGuildRegistryJson = "";
 
@@ -6259,7 +6260,7 @@ function seasonTeamSimpleObj(team) {
 
 function chatBaseUrlFor(ctx) {
   if (process.env.ZH_CHAT_URL) return process.env.ZH_CHAT_URL;
-  const host = (ctx && ctx.ws && ctx.ws._httpHost) || "127.0.0.1:5300";
+  const host = (ctx && ctx.ws && ctx.ws._httpHost) || ("127.0.0.1:" + paths.PORT);
   return "ws://" + host + "/chat";
 }
 
@@ -15332,7 +15333,7 @@ const explicit = {
       StartTime: nowMs,
       EndTime: nowMs + durationMs,
       Status: passed ? 2 : 0,
-      ExtraBatttleTime: 0
+      ExtraBatttleTime: passed ? 1 : 0
     };
     const ev = ensureEvents(s);
     ev[String(eventId)] = Object.assign({}, (ev[String(eventId)] && typeof ev[String(eventId)] === "object") ? ev[String(eventId)] : {}, {
@@ -15357,18 +15358,20 @@ const explicit = {
     const td = towerState(s);
     const stageId = resolveTowerStage(eventId);
     const items = [];
+    const evRow = stageId ? (config.generalEventById(eventId) || config.generalEventByStage(stageId)) : null;
     let canPass = !!stageId;
     if (!stageId) {
       // Unknown event / non-tower event id must be rejected (not silently passed).
       canPass = false;
-    } else if (pass && td.passed.indexOf(stageId) < 0) {
-      // Stages unlock in order: require the previous tower stage to be cleared.
-      const allStages = (config.towerStages() || [])
-        .map(function (r) { return Number(r.id) || 0; })
-        .filter(function (n) { return n >= TOWER_STAGE_MIN; })
-        .sort(function (a, b) { return a - b; });
-      const idx = allStages.indexOf(stageId);
-      if (idx > 0 && td.passed.indexOf(allStages[idx - 1]) < 0) canPass = false;
+    } else if (pass && td.passed.indexOf(stageId) < 0 && evRow) {
+      // 可选袭击（20003/20004）不要求按顺序通关；仅当未 accept 且主殿
+      // 等级未达到 general_event.realm_level 时拒绝越级结算。
+      const reqLevel = Number(evRow.realm_level || 0);
+      const shijianId = Number(evRow.shijian_id) || 0;
+      const recA = (s.events && s.events[String(eventId)]) || null;
+      const recB = (shijianId > 0 && s.events && s.events[String(shijianId)]) || null;
+      const accepted = !!(recA && recA.accepted) || !!(recB && recB.accepted);
+      if (reqLevel > 0 && buildingLevel(s, 1001) < reqLevel && !accepted) canPass = false;
     }
     if (pass && canPass) {
       if (stageId && td.passed.indexOf(stageId) < 0) {
@@ -15383,11 +15386,8 @@ const explicit = {
         }
       }
       if (eventId > 0) markEventPassed(s, eventId);
-      if (stageId) {
-        markEventPassed(s, stageId);
-        const evRow = config.generalEventByStage(stageId);
-        if (evRow && Number(evRow.shijian_id) > 0) markEventPassed(s, Number(evRow.shijian_id));
-      }
+      if (stageId) markEventPassed(s, stageId);
+      if (evRow && Number(evRow.shijian_id) > 0) markEventPassed(s, Number(evRow.shijian_id));
     } else if (!pass) {
       if (!s.events || typeof s.events !== "object") s.events = {};
       if (eventId > 0) s.events[String(eventId)] = { pass: false, sweep: sweep, ts: Date.now(), stageId: stageId };

@@ -14,11 +14,12 @@
 
 const fs = require("fs");
 const path = require("path");
+const paths = require("./paths");
 const crypto = require("crypto");
 const store = require("./store");
 const imProto = require("./im_proto");
 
-const CHAT_DATA_PATH = path.join(__dirname, "..", "data", "chat.json");
+const CHAT_DATA_PATH = paths.CHAT_DATA_PATH;
 const MAX_CHANNEL_MESSAGES = 200;
 const DEFAULT_WORLD_TYPE = 1;       // IMChannelType.WorldChat
 const ALLIANCE_TYPE = 2;            // IMChannelType.AllianceChat

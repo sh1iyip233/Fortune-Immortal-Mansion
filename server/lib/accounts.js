@@ -8,12 +8,13 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const paths = require("./paths");
 
-const DATA_DIR = "D:/造化仙府/server/data";
-const ACCOUNTS_PATH = DATA_DIR + "/accounts.json";
-const SESSIONS_PATH = DATA_DIR + "/sessions.json";
-const SAVES_DIR = DATA_DIR + "/saves";
-const WS_PORT = 5300;
+const DATA_DIR = paths.DATA_DIR;
+const ACCOUNTS_PATH = paths.ACCOUNTS_PATH;
+const SESSIONS_PATH = paths.SESSIONS_PATH;
+const SAVES_DIR = paths.SAVES_DIR;
+const WS_PORT = paths.PORT;
 
 const USERNAME_RE = /^[a-zA-Z0-9_\u4e00-\u9fa5]{3,24}$/;
 const SCRYPT_KEYLEN = 64;

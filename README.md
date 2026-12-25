@@ -16,7 +16,7 @@
 | `config_cdn/` | 官方 CDN 配置包（`config4.6.3.0.bin`） |
 
 > `server/data/`、`server/logs/`（存档、账号、日志）与浏览器配置目录不入库，首次启动服务端会自动创建。
-> 服务端与网页版默认使用 `D:/造化仙府` 作为工作目录，放到其他路径时需调整脚本内的绝对路径。
+> 项目不依赖固定盘符或绝对路径，可放在任意目录运行。服务端默认配置在 `server/config.json`（端口、主机、协议/配置表/数据/日志目录）；本地需要改目录时可新建 `server/config.local.json`（已被 `.gitignore` 忽略，浅合并顶层字段与 `paths`），或用环境变量 `ZH_CONFIG`、`ZH_PORT`、`ZH_HOST`、`ZH_PANEL_PORT`、`ZH_PROTO_DIR`、`ZH_PROTO_PATH`、`ZH_REGISTRY_PATH`、`ZH_CONFIG_TABLES_DIR`、`ZH_DATA_DIR`、`ZH_SAVES_DIR`、`ZH_LOG_DIR` 覆盖。详见 [server/README.md](server/README.md)。
 
 ## 快速开始
 

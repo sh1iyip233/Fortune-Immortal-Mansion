@@ -3,9 +3,10 @@
 
 const fs = require("fs");
 const protobuf = require("protobufjs");
+const paths = require("./paths");
 
-const PROTO_PATH = "D:/造化仙府/proto/messages.proto";
-const REGISTRY_PATH = "D:/造化仙府/proto/registry.json";
+const PROTO_PATH = paths.PROTO_PATH;
+const REGISTRY_PATH = paths.REGISTRY_PATH;
 
 const root = protobuf.loadSync(PROTO_PATH);
 const registry = JSON.parse(fs.readFileSync(REGISTRY_PATH, "utf8"));

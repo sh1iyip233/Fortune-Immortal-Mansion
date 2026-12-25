@@ -2,6 +2,7 @@
 /* Capture a screenshot of the most recent game page over CDP. */
 const http = require("http");
 const fs = require("fs");
+const path = require("path");
 const WebSocket = require("ws");
 
 function httpJson(path) {
@@ -40,7 +41,7 @@ function httpJson(path) {
   const r = await send("Page.captureScreenshot", { format: "png" });
   const b64 = r.result && r.result.data;
   if (!b64) { console.log("no screenshot"); process.exit(1); }
-  const out = process.argv[2] || "D:/造化仙府/web-run.png";
+  const out = process.argv[2] || path.resolve(__dirname, "..", "web-run.png");
   fs.writeFileSync(out, Buffer.from(b64, "base64"));
   console.log("saved " + out);
   ws.close();

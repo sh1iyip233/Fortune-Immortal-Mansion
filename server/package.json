@@ -14,7 +14,8 @@
     "test:pve": "node test_pve.js",
     "test:guild": "node test_guild.js",
     "test:social-ext": "node test_social_ext.js",
-    "test:activity-minigames": "node test_activity_minigames.js"
+    "test:activity-minigames": "node test_activity_minigames.js",
+    "test:issue2": "node test_issue2.js"
   },
   "keywords": [],
   "author": "",

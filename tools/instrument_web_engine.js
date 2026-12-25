@@ -2,7 +2,8 @@
 /* Instrument the web engine entry with sync-log markers to locate the startup hang. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/engine/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/engine/game.js");
 
 const A_OLD = 'function e(){globalThis.__wxRequire=require,require("./web-adapter"),require("src/polyfills.bundle.43263.js"),require("src/system.bundle.800e9.js");';
 const A_NEW = 'function e(){console.log("@@ entry start"),globalThis.__wxRequire=require,require("./web-adapter"),console.log("@@ after adapter"),require("src/polyfills.bundle.43263.js"),console.log("@@ after polyfills"),require("src/system.bundle.800e9.js"),console.log("@@ after system");';

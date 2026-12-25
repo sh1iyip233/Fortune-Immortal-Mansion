@@ -127,7 +127,7 @@
 ## 目录
 
 ```
-D:/造化仙府/
+造化仙府/（项目根目录，可放在任意路径）
 ├─ proto/
 │  ├─ messages.proto        # 从客户端提取的 3354 个消息定义
 │  ├─ registry.json         # 消息ID ↔ 消息名（2686 条）
@@ -151,12 +151,41 @@ D:/造化仙府/
 
 `node index.js` 同时在本机 `127.0.0.1:5301` 提供 `GET /panels`（需要 `Authorization: Bearer <token>`，按 token 所属账号读取其存档；仅允许 localhost 来源跨域）。当前 web 运行时已改为直接走协议，不再依赖该接口；保留仅用于本地调试。`ZH_PANEL_PORT` 可改端口。
 
+## 配置与自定义目录
+
+服务端配置集中在 `server/config.json`（默认值如下），所有相对路径都相对 `server/` 目录解析，因此项目可以放在任意盘符/路径下运行：
+
+```json
+{
+  "port": 5300,
+  "host": "0.0.0.0",
+  "panelPort": 5301,
+  "paths": {
+    "protoDir": "../proto",
+    "protoFile": "../proto/messages.proto",
+    "registryFile": "../proto/registry.json",
+    "configTablesDir": "./config_tables",
+    "dataDir": "./data",
+    "savesDir": "",
+    "logDir": "./logs"
+  }
+}
+```
+
+- 本地覆盖：新建 `server/config.local.json`（已加入 `.gitignore`），可只写需要改的顶层字段或 `paths` 子字段，会浅合并到默认配置之上。例如把数据存到别处：
+  ```json
+  { "paths": { "dataDir": "E:/zh-server-data" } }
+  ```
+- 环境变量（向后兼容，优先级最高）：`ZH_CONFIG`（指定配置文件路径）、`ZH_PORT`、`ZH_HOST`、`ZH_PANEL_PORT`、`ZH_PROTO_DIR`、`ZH_PROTO_PATH`、`ZH_REGISTRY_PATH`、`ZH_CONFIG_TABLES_DIR`、`ZH_DATA_DIR`、`ZH_SAVES_DIR`、`ZH_LOG_DIR`。
+- 解析规则（见 `server/lib/paths.js`）：绝对路径直接使用，相对路径相对 `server/` 解析；`protoFile`/`registryFile` 未显式覆盖时，仅设置 `protoDir`/`ZH_PROTO_DIR` 会自动派生 `messages.proto` 与 `registry.json`；`savesDir`/`ZH_SAVES_DIR` 为空时默认 `DATA_DIR/saves`。
+- 账号表、会话、角色序号、聊天、世界状态、仙门、礼包码以及 `saves/` 均由 `DATA_DIR` 派生，设置 `ZH_DATA_DIR` 即可整体重定向。
+
 ## 运行
 
 ```bash
-cd D:/造化仙府/server
+cd server
 npm install        # 首次：ws + protobufjs
-node index.js      # 启动，监听 ws://0.0.0.0:5300/ws
+node index.js      # 启动，监听 ws://0.0.0.0:5300/ws（端口/主机可在 config.json 修改）
 ```
 
 Windows 也可以双击 `server/start.bat`（已设置 UTF-8 代码页）。
@@ -166,7 +195,7 @@ Windows 也可以双击 `server/start.bat`（已设置 UTF-8 代码页）。
 另开一个终端做自检：
 
 ```bash
-cd D:/造化仙府/server
+cd server
 node test_client.js
 # 期望输出 ALL PROTOCOL REGRESSION CHECKS PASSED
 ```
@@ -227,7 +256,7 @@ CSYourReq: function (ctx, body) {
 `web/` 是把客户端搬到浏览器的运行时。已验证：
 
 1. `node index.js` 启动服务端；
-2. `python -m http.server 8088 --bind 127.0.0.1 --directory D:/造化仙府/web`；
+2. `python -m http.server 8088 --bind 127.0.0.1 --directory web`；
 3. 打开 `http://127.0.0.1:8088/`。
 
 在主界面可复现：邮件面板显示真实邮件并可领取、活动大厅有内容、商店可购买、出城后地图加载雪原与资源/妖兽节点。`web/harness.js` 里有一个引导看门狗：当客户端因缺失引导步骤而留下全屏输入遮罩时，3 秒后自动释放，避免主城无法点击。
@@ -243,7 +272,7 @@ CSYourReq: function (ctx, body) {
 详见 `client_nologin/README_PATCH.md`。若要重新生成：
 
 ```bash
-cd D:/造化仙府
+# 在项目根目录执行
 rm -rf client_nologin && cp -r unpacked client_nologin
 node tools/apply_no_wechat_login.js
 ```

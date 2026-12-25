@@ -50,16 +50,18 @@
 
 1. 启动单机服务端（端口 5300）：
    ```bash
-   cd D:/造化仙府/server
+   cd ../server
    node index.js
    ```
 2. 启动静态服务器（端口 8088，推荐用内置 Node 压缩服务，比 `python -m http.server` 节省 ~77% 启动流量且支持手机局域网访问）：
    ```bash
-   cd D:/造化仙府/web
+   cd web
    npm start            # 等价于 node serve.js（零依赖，无需 npm install）
    ```
-   （也兼容 `python -m http.server 8088 --bind 127.0.0.1 --directory D:/造化仙府/web`）
+   （也兼容 `python -m http.server 8088 --bind 127.0.0.1 --directory web`）
 3. 浏览器打开：[http://127.0.0.1:8088/](http://127.0.0.1:8088/)（手机同一 Wi-Fi 下直接打开 `serve.js` 打印的局域网地址即可，WebSocket 会自动连向局域网主机）
+
+> 服务端默认读取 `server/config.json`（端口/主机/协议/数据/日志目录），可在 `server/config.local.json` 或环境变量（`ZH_PORT`、`ZH_HOST`、`ZH_DATA_DIR` 等）中覆盖，详见 [../server/README.md](../server/README.md)。网页端登录面板默认按当前页面主机拼服务端地址，改了 `ZH_PORT` 时在页面地址或登录配置中对应调整即可。
 
 可选 URL 参数（性能/调试）：
 

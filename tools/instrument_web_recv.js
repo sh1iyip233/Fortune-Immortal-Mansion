@@ -2,9 +2,10 @@
 /* Instrument socket receive/decode and SCServerListResp dispatch in the web copy. */
 "use strict";
 const fs = require("fs");
+const path = require("path");
 
-const FW = "D:/造化仙府/web/subpackages/framework/game.js";
-const MG = "D:/造化仙府/web/subpackages/main_game/game.js";
+const FW = path.resolve(__dirname, "..", "web/subpackages/framework/game.js");
+const MG = path.resolve(__dirname, "..", "web/subpackages/main_game/game.js");
 
 const FW_PAIRS = [
   [

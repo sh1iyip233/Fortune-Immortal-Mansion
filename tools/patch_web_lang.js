@@ -2,7 +2,8 @@
 /* Make RegisterLanguageLoad complete synchronously instead of waiting on localization assets. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/main_game/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/main_game/game.js");
 
 const OLD1 = 'b.LocalizationManager.LoadBasicConfigAsync(T.main_game.BundleName,p.LOCALIZATION_PRE,(function(){';
 const NEW1 = '(function(){';

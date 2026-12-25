@@ -1,0 +1,14 @@
+{
+  "port": 5300,
+  "host": "0.0.0.0",
+  "panelPort": 5301,
+  "paths": {
+    "protoDir": "../proto",
+    "protoFile": "../proto/messages.proto",
+    "registryFile": "../proto/registry.json",
+    "configTablesDir": "./config_tables",
+    "dataDir": "./data",
+    "savesDir": "",
+    "logDir": "./logs"
+  }
+}

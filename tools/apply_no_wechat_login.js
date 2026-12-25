@@ -2,8 +2,9 @@
 /* Apply the WeChat-login bypass patches to the client copy (client_nologin). */
 "use strict";
 const fs = require("fs");
+const path = require("path");
 
-const TARGET = "D:/造化仙府/client_nologin/_subpackages_main_game_/subpackages/main_game/game.js";
+const TARGET = path.resolve(__dirname, "..", "client_nologin/_subpackages_main_game_/subpackages/main_game/game.js");
 
 const A_OLD = 'new Promise((function(t){x.Instance().Login(a(n().mark((function a(r){var s;return n().wrap((function(n){for(;;)switch(n.prev=n.next){case 0:if(s=e.mStart.mLoginData||r,n.t0=s,!n.t0){n.next=5;break}return n.next=5,e.FinishSDKLogin(s,i);case 5:t();case 6:case"end":return n.stop()}}),a)}))),(function(){return t()}))}))';
 const A_NEW = 'e.FinishSDKLogin((function(){var u=123456;try{if("undefined"!=typeof wx&&wx.getStorageSync){var a=wx.getStorageSync("~uid")||wx.getStorageSync("uid");a&&Number(a)>0&&(u=Number(a))}}catch(a){}try{if("undefined"!=typeof localStorage){var b=localStorage.getItem("~uid")||localStorage.getItem("uid");b&&Number(b)>0&&(u=Number(b))}}catch(a){}return{userId:u,userName:"local",authorCode:"authorCode",purl:"",token:"local_token",wxgame_openid:"",wxgame_session_key:"",tcpsrv:{ip:"127.0.0.1",wsport:5300}}})(),i)';

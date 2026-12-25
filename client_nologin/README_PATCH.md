@@ -34,9 +34,10 @@
 
 1. 启动单机服务端：
    ```bash
-   cd D:/造化仙府/server
+   cd server
    node index.js
    ```
+   > 服务端监听地址/端口由 `server/config.json`（或本地覆盖 `server/config.local.json`、环境变量 `ZH_HOST`/`ZH_PORT`）控制，默认 `0.0.0.0:5300`。客户端补丁默认连接 `127.0.0.1:5300`；若改了端口，请在登录界面填写对应服务器地址。
 2. 用本目录运行小游戏（仍需微信/开发者工具提供小游戏运行时；本补丁去掉的是**登录依赖**，不是微信运行时本身）。
 3. 登录界面：
    - 直接登录：会以 `~uid` 或 123456 作为本地账号，连 `ws://127.0.0.1:5300/ws`；
@@ -46,7 +47,7 @@
 ## 重新生成副本
 
 ```bash
-cd D:/造化仙府
+# 在项目根目录执行
 rm -rf client_nologin
 cp -r unpacked client_nologin
 node tools/apply_no_wechat_login.js      # 4 处替换，带唯一性断言

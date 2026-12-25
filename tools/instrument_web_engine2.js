@@ -2,7 +2,8 @@
 /* Add tywx / import-map markers to the web engine entry. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/engine/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/engine/game.js");
 
 const PAIRS = [
   [

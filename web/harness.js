@@ -581,7 +581,7 @@
   };
 
   // Stable build tag lets mobile browsers cache JS subpackages + V8 bytecode across reloads.
-  var BUILD_TAG = "4.6.3.0-opt15";
+  var BUILD_TAG = "4.6.3.0-opt16";
 
   var isMobileDevice = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || "") ||
     !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
@@ -3101,10 +3101,36 @@
     }, delayMs || 1500);
   }
 
+  var leakedTowerBlockerLogged = false;
+  // Self-heal a leaked full-screen blocker left by re-entrant tower entry
+  // (e.g. two SCNotifyCommonEventResp pushes opening the same stage).
+  function releaseLeakedTowerPreEnterBlocker() {
+    try {
+      var cc = window.cc;
+      if (!cc || !cc.find) return false;
+      var inst = globalThis.__towerMainInstance;
+      if (!inst || inst.battleSetupPending) return false;
+      var frozen = cc.find("Canvas/Groups/Group-Toast/TowerRushFrozenLobbyFrame");
+      if (frozen && frozen.activeInHierarchy) return false;
+      var blocker = cc.find("Canvas/Groups/Group-Toast/TowerRushPreEnterInputBlocker");
+      if (blocker && blocker.activeInHierarchy) {
+        try { blocker.active = false; } catch (e) {}
+        try { blocker.destroy(); } catch (e) {}
+        if (!leakedTowerBlockerLogged) {
+          leakedTowerBlockerLogged = true;
+          console.log("@@ released leaked TowerRushPreEnterInputBlocker");
+        }
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function dismissStuckGuide(reason) {
     try {
       var cc = window.cc;
       if (!cc || !cc.find) return false;
+      releaseLeakedTowerPreEnterBlocker();
       var g = cc.find("Canvas/Groups/Group-Guide/Guide");
       var b = cc.find("Canvas/Groups/Group-Guide/GuideBlockInputLayer");
       var lb = cc.find("Canvas/Groups/Group-Status/LobbyBlockInput");
@@ -3995,6 +4021,7 @@
       try {
         var cc = window.cc;
         if (cc && cc.find) {
+          releaseLeakedTowerPreEnterBlocker();
           try { patchGuideBlockInput(); } catch (e) {}
           prepareBuildInfo();
           patchRewardItemIcons();

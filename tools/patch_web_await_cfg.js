@@ -2,7 +2,8 @@
 /* Make AwaitConfigLoaded resolve immediately so the login request can proceed. */
 "use strict";
 const fs = require("fs");
-const TARGET = "D:/造化仙府/web/subpackages/main_game/game.js";
+const path = require("path");
+const TARGET = path.resolve(__dirname, "..", "web/subpackages/main_game/game.js");
 let src = fs.readFileSync(TARGET, "utf8");
 
 const startMark = "r.AwaitConfigLoaded=function(){";
