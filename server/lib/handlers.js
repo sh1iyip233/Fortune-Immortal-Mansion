@@ -1109,6 +1109,19 @@ function itemConfigById(itemId) {
   }
   return itemCfgMap.get(Number(itemId)) || null;
 }
+let levelGiftByItem = null;
+function levelGiftRowsByItem(itemId) {
+  if (!levelGiftByItem) {
+    levelGiftByItem = new Map();
+    (config.rawTable("item_tblevelgift") || []).forEach(function (row) {
+      const iid = Number(row.item_id);
+      if (!iid) return;
+      if (!levelGiftByItem.has(iid)) levelGiftByItem.set(iid, []);
+      levelGiftByItem.get(iid).push(row);
+    });
+  }
+  return levelGiftByItem.get(Number(itemId)) || null;
+}
 function discipleConfigById(cfgId) {
   if (!discipleCfgMap) {
     discipleCfgMap = new Map();
@@ -13792,6 +13805,29 @@ const explicit = {
       addItem(s, cid, count);
       rewards.push({ ItemId: cid, ItemNum: count });
     });
+    // func_type=9 礼包类道具（如修仙炸炸炸魂匣 1001007~1001010）：
+    // 每个道具对应 item_tblevelgift 一行，开启后获得 reward 中全部奖励。
+    if (Number(cfg.func_type) === 9) {
+      const giftRows = levelGiftRowsByItem(itemId) || [];
+      const grantGift = function (rid, rnum) {
+        if (!(rid > 0) || !(rnum > 0)) return;
+        const total = rnum * count;
+        addItem(s, rid, total);
+        const hit = rewards.find(function (it) { return Number(it.ItemId) === rid; });
+        if (hit) hit.ItemNum += total;
+        else rewards.push({ ItemId: rid, ItemNum: total });
+      };
+      giftRows.forEach(function (row) {
+        const raw = Array.isArray(row.reward) ? row.reward : [];
+        if (raw.length && Array.isArray(raw[0])) {
+          raw.forEach(function (pair) {
+            if (Array.isArray(pair)) grantGift(Number(pair[0]) || 0, Number(pair[1]) || 0);
+          });
+        } else {
+          for (let i = 0; i + 1 < raw.length; i += 2) grantGift(Number(raw[i]) || 0, Number(raw[i + 1]) || 0);
+        }
+      });
+    }
     // Auto-convert consumables (fairy/pet/disciple tokens) also have an effect.
     if (Number(cfg.auto_type) > 0) tryAutoConvertItem(s, itemId, count, Date.now());
     evaluateTasks(s);

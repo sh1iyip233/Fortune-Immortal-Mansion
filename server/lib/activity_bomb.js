@@ -12,6 +12,7 @@
 
 const ACTIVITY_TYPE = 100;
 const TILE_COUNT = 36;
+const MERGE_RATIO = 3;
 
 function createBomb(api, C) {
   function bombRow(activityId) {
@@ -62,6 +63,8 @@ function createBomb(api, C) {
         IsBigReward: !!b.IsBigReward
       };
     });
+    // 一整盘 36 格结算后棋盘落档为空盘（本轮完整棋盘仅随当次响应下发）。
+    if (st.board.length >= TILE_COUNT) st.board = [];
     if (!Number.isFinite(Number(st.consumed))) st.consumed = 0;
     if (!Number.isFinite(Number(st.finishedCount))) st.finishedCount = 0;
     if (!Number.isFinite(Number(st.score))) st.score = 0;
@@ -142,6 +145,7 @@ function createBomb(api, C) {
       const items = [];
       const rounds = [];
       let isEnd = false;
+      let finalBoard = null;
       const out = [];
       if (t.row && t.shows.length) {
         // 上一轮 36 格已揭开：本次请求自动开新盘。
@@ -188,20 +192,25 @@ function createBomb(api, C) {
             }
             t.st.consumed = (Number(t.st.consumed) || 0) + costNum;
             if (t.st.board.length >= TILE_COUNT) {
+              // 保留本轮完整棋盘用于本次响应（客户端据此结算总奖励），
+              // 落档与活动信息推送改为空盘，客户端下一次点击可开启新盘。
+              finalBoard = t.st.board.slice();
               t.st.finishedCount = (Number(t.st.finishedCount) || 0) + 1;
+              t.st.board = [];
               isEnd = true;
             }
             api.store.save();
           }
         }
         const cur = bombState(s, activityId);
+        const respBoard = isEnd && finalBoard ? finalBoard : cur.st.board;
         out.push({
           name: "SCActBombBlockV2Resp",
           obj: {
             ActivityId: activityId,
             RoundResult: rounds,
             BombInfo: {
-              BlockItems: cur.st.board.map(function (b) {
+              BlockItems: respBoard.map(function (b) {
                 return { Pos: b.Pos, Item: { ItemId: b.Item.ItemId, ItemNum: b.Item.ItemNum }, IsBigReward: !!b.IsBigReward };
               }),
               ConsumedItemCount: Number(cur.st.consumed) || 0,
@@ -236,13 +245,15 @@ function createBomb(api, C) {
       const s = api.store.get();
       const activityId = Number(body && body.ActivityId) || 0;
       const itemId = Number(body && body.ItemId) || 0;
-      const count = Math.max(1, Number(body && body.ItemCount) || 1);
+      const inputCount = Math.max(0, Number(body && body.ItemCount) || 0);
+      // 客户端 ItemCount 为投入的宝箱总数（已按 3 的倍数发起）；每 3 个低级宝箱合成 1 个高级宝箱。
+      const merges = Math.floor(inputCount / MERGE_RATIO);
       const t = bombState(s, activityId);
       const got = [];
       const map = combineMap(t.row);
       const outputs = map[itemId];
-      if (t.row && outputs && outputs.length && api.consumeItems(s, itemId, count)) {
-        for (let i = 0; i < count; i++) {
+      if (t.row && outputs && outputs.length && merges > 0 && api.consumeItems(s, itemId, merges * MERGE_RATIO)) {
+        for (let i = 0; i < merges; i++) {
           const idx = C.weightedIndex(outputs.map(function (o) { return o.Weight; }), outputs.length);
           const pick = outputs[idx >= 0 ? idx : 0];
           if (!pick || pick.ItemId <= 0) continue;

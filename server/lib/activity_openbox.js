@@ -52,7 +52,7 @@ function createOpenBox(api, C) {
     for (let i = 0; i < SLOT_COUNT; i++) {
       const box = pickSlotBox(boxes);
       slots.push({
-        Index: i,
+        Index: i + 1,
         RewardConfigId: box ? Number(box.id) || 0 : 0,
         ItemId: 0,
         ItemCount: 0
@@ -80,9 +80,10 @@ function createOpenBox(api, C) {
       st.freeRefreshTime = Math.floor(Date.now() / 1000);
       st.configCount = configCounts(st.items);
     }
+    // 客户端宝莲 _index 为 1..9（Lotus1..Lotus9），按位置统一归一化为 1 基索引。
     st.items = st.items.map(function (it, i) {
       return {
-        Index: it && Number.isFinite(Number(it.Index)) ? Number(it.Index) : i,
+        Index: i + 1,
         RewardConfigId: Number(it && it.RewardConfigId) || 0,
         ItemId: Number(it && it.ItemId) || 0,
         ItemCount: Number(it && it.ItemCount) || 0
@@ -141,31 +142,40 @@ function createOpenBox(api, C) {
   }
 
   function findSlotIndex(st, idx) {
-    let i = st.items.findIndex(function (it) { return Number(it.Index) === Number(idx); });
-    if (i >= 0) return i;
-    i = st.items.findIndex(function (it) { return Number(it.Index) === Number(idx) - 1; });
-    if (i >= 0) return i;
-    i = st.items.findIndex(function (it) { return Number(it.Index) === Number(idx) + 1; });
-    return i;
+    return st.items.findIndex(function (it) { return Number(it.Index) === Number(idx); });
   }
 
   const handlers = {
     CSActivityOpenBoxOpenReq: function (ctx, body) {
       const s = api.store.get();
       const activityId = Number(body && body.ActivityId) || 0;
-      const index = Number(body && body.Index) || 0;
+      const index = Number(body && body.Index);
+      const openAll = index < 0;
       const t = openBoxState(s, activityId);
       const items = [];
       let ok = t.boxes.length > 0;
-      const slotIdx = ok ? findSlotIndex(t.st, index) : -1;
-      if (slotIdx < 0) ok = false;
-      const slot = slotIdx >= 0 ? t.st.items[slotIdx] : null;
-      if (ok && (!slot || Number(slot.ItemId) !== 0)) ok = false;
+      let slots = [];
       if (ok) {
-        const box = boxRow(slot.RewardConfigId);
-        if (!box) ok = false;
-        else if (t.params.costItem > 0 && !api.consumeItems(s, t.params.costItem, t.params.openCost)) ok = false;
-        if (ok) {
+        if (openAll) {
+          // 客户端「一键全开」传 Index=-1：开启所有未开宝莲。
+          slots = t.st.items.filter(function (it) { return Number(it.ItemId) === 0; });
+          if (!slots.length) ok = false;
+        } else {
+          const slotIdx = findSlotIndex(t.st, index);
+          if (slotIdx < 0) ok = false;
+          else {
+            const slot = t.st.items[slotIdx];
+            if (!slot || Number(slot.ItemId) !== 0) ok = false;
+            else slots = [slot];
+          }
+        }
+      }
+      if (ok && slots.some(function (slot) { return !boxRow(slot.RewardConfigId); })) ok = false;
+      if (ok && t.params.costItem > 0 && !api.consumeItems(s, t.params.costItem, slots.length * t.params.openCost)) ok = false;
+      if (ok) {
+        slots.forEach(function (slot) {
+          const box = boxRow(slot.RewardConfigId);
+          if (!box) return;
           const got = C.pickFlatPair(box.reward_id, box.random);
           if (got && got.ItemId > 0 && got.ItemNum > 0) {
             C.grantItems(s, [got], items);
@@ -178,8 +188,8 @@ function createOpenBox(api, C) {
           t.st.openBoxCount = (Number(t.st.openBoxCount) || 0) + 1;
           const boxId = Number(box.id) || 0;
           t.st.count[boxId] = (Number(t.st.count[boxId]) || 0) + 1;
-          api.store.save();
-        }
+        });
+        api.store.save();
       }
       const out = [{
         name: "SCActivityOpenBoxOpenResp",

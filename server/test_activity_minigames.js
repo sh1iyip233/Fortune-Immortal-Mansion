@@ -142,6 +142,7 @@ store.runWithSave(saveKey, function () {
   info = pushInfo(r, 106031);
   assert(info && info.OpenBoxInfo && (info.OpenBoxInfo.Items || []).length === 9, "openbox info did not seed 9 lotus slots");
   assert(info.OpenBoxInfo.Items.every(function (it) { return Number(it.ItemId) === 0 && Number(it.RewardConfigId) > 0; }), "openbox slots should be unopened with configured box");
+  assert(info.OpenBoxInfo.Items.map(function (it) { return Number(it.Index); }).join(",") === "1,2,3,4,5,6,7,8,9", "openbox slot Index must be 1-based (client Lotus1..9)");
   let openCount = 0;
   for (let i = 0; i < 5; i++) {
     const idx = Number(info.OpenBoxInfo.Items[i].Index);
@@ -169,7 +170,18 @@ store.runWithSave(saveKey, function () {
   s.items["2"] = 100;
   r = call("CSActivityOpenBoxRefreshReq", { ActivityId: 106031 });
   assert(Number(s.items["2"]) === 100, "openbox refresh consumed item without enough cost");
-  log("活动开箱：9格初始化、开格发奖与累计进度、重复开格拒绝、刷新扣道具与重置、进度档位奖励");
+  // 一键全开（Index=-1）：开启全部未开宝莲，按未开数量扣费。
+  s.items["122"] = 20;
+  r = call("CSActivityOpenBoxOpenReq", { ActivityId: 106031, Index: -1 });
+  info = pushInfo(r, 106031);
+  assert((first(r).Items || []).length === 9, "openbox open-all reward count mismatch: " + (first(r).Items || []).length);
+  assert(info.OpenBoxInfo.Items.every(function (it) { return Number(it.ItemId) !== 0; }), "openbox open-all did not open every slot");
+  assert(Number(info.OpenBoxInfo.OpenBoxCount) === 14, "openbox open-all open count mismatch: " + info.OpenBoxInfo.OpenBoxCount);
+  assert(Number(s.items["122"]) === 11, "openbox open-all cost mismatch: " + s.items["122"]);
+  // 已全部开启时再一键全开不扣费不发奖。
+  r = call("CSActivityOpenBoxOpenReq", { ActivityId: 106031, Index: -1 });
+  assert((first(r).Items || []).length === 0 && Number(s.items["122"]) === 11, "openbox open-all allowed when all opened");
+  log("活动开箱：9格初始化、开格发奖与累计进度、重复开格拒绝、刷新扣道具与重置、一键全开、进度档位奖励");
 
   // ================= 4) 炸弹寻宝（活动 1092301，act_type 100）=================
   s.items["1001006"] = 100;
@@ -201,8 +213,12 @@ store.runWithSave(saveKey, function () {
     if (first(lastBlock).IsEnd) { reachedEnd = true; break; }
   }
   assert(reachedEnd, "bomb board did not complete after clicking all tiles");
+  const bombDoneResp = first(lastBlock);
+  assert(bombDoneResp.IsEnd === true, "bomb final response IsEnd not set");
+  assert(bombDoneResp.BombInfo && bombDoneResp.BombInfo.BlockItems.length === 36, "bomb final response should carry completed 36-tile board");
+  assert(Number(bombDoneResp.BombInfo.FinishedCount) >= 1, "bomb response FinishedCount not incremented");
   const bombDone = pushInfo(lastBlock, 1092301);
-  assert(bombDone && bombDone.BombInfo.BlockItems.length === 36, "bomb board final tile count mismatch");
+  assert(bombDone && bombDone.BombInfo.BlockItems.length === 0, "bomb activity info should reset board after finished round");
   assert(Number(bombDone.BombInfo.FinishedCount) >= 1, "bomb FinishedCount not incremented");
   assert(Number(bombDone.ProgressDict.Score) >= 10, "bomb progress score lower than 10 after full board");
   // 新的一盘在下次点击时自动重置。
@@ -215,24 +231,37 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length > 0, "bomb progress reward 10 not granted");
   r = call("CSGetActivityRewardReq", { ActivityId: 1092301, RewardId: 10 });
   assert((first(r).Items || []).length === 0, "bomb progress reward granted twice");
-  // 宝箱合成：1001007 -> 1001008；1001008 -> 1001009/1001010。
+  // 宝箱合成：每 3 个低级宝箱合成 1 个高级宝箱（1001007 -> 1001008；1001008 -> 1001009/1001010）。
   s.items["1001007"] = 10;
   const before1008 = Number(s.items["1001008"]) || 0;
   r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001007, ItemCount: 3 });
   const comb3 = first(r).Items || [];
-  assert(comb3.length > 0 && comb3.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 3 && Number(s.items["1001007"]) === 7, "bomb combine 1001007 failed");
+  assert(comb3.length > 0 && comb3.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 1 && Number(s.items["1001007"]) === 7, "bomb combine 3->1 failed");
   assert(comb3.every(function (it) { return Number(it.ItemId) === 1001008; }), "bomb combine 1001007 wrong output");
-  assert(Number(s.items["1001008"]) === before1008 + 3, "bomb combine output not added to inventory");
-  s.items["1001008"] = Math.max(2, Number(s.items["1001008"]) || 0);
-  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001008, ItemCount: 2 });
+  assert(Number(s.items["1001008"]) === before1008 + 1, "bomb combine output not added to inventory");
+  // 非 3 倍数不合成且不消耗。
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001007, ItemCount: 2 });
+  assert((first(r).Items || []).length === 0 && Number(s.items["1001007"]) === 7, "bomb combine accepted non-multiple input");
+  s.items["1001008"] = Math.max(6, Number(s.items["1001008"]) || 0);
+  const before1008b = Number(s.items["1001008"]);
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 1001008, ItemCount: 6 });
   const comb2 = first(r).Items || [];
-  assert(comb2.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 2, "bomb combine 1001008 failed");
+  assert(comb2.reduce(function (a, it) { return a + Number(it.ItemNum || 0); }, 0) === 2, "bomb combine 1001008 6->2 failed");
+  assert((Number(s.items["1001008"]) || 0) === before1008b - 6, "bomb combine 1001008 input not consumed: got " + s.items["1001008"] + " expected " + (before1008b - 6));
   assert(comb2.every(function (it) { return Number(it.ItemId) === 1001009 || Number(it.ItemId) === 1001010; }), "bomb combine 1001008 wrong output");
   // 无效合成输入不消耗道具。
   s.items["123456"] = 3;
-  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 123456, ItemCount: 2 });
+  r = call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 123456, ItemCount: 3 });
   assert((first(r).Items || []).length === 0 && Number(s.items["123456"]) === 3, "bomb combine unknown item consumed inventory");
-  log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成");
+  // 开启魂匣（func_type=9）：按 item_tblevelgift 发放该档位全部奖励。
+  s.items["1001007"] = 2;
+  r = call("CSUseItemReq", { ItemId: 1001007, Count: 1 });
+  const openResp = first(r);
+  const openMap = {};
+  (openResp.RewardItems || []).forEach(function (it) { openMap[Number(it.ItemId)] = (openMap[Number(it.ItemId)] || 0) + Number(it.ItemNum); });
+  assert(Number(s.items["1001007"]) === 1, "bomb treasure use did not consume item");
+  assert(openMap[80007] === 1 && openMap[2102] === 1 && openMap[1000229] === 3, "bomb treasure 1001007 reward mismatch: " + JSON.stringify(openResp.RewardItems));
+  log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成/魂匣开启");
 
   // ================= 5) 大富翁（活动 107011，act_type 63）=================
   s.items["990033"] = 100;
