@@ -1640,16 +1640,18 @@ function pveStageBattleBundle(s, stageId, rowOverride) {
   };
 }
 
+function taskStruct(t) {
+  return {
+    TaskId: t.taskId,
+    Progress: t.progress || 0,
+    Status: t.status || 0,
+    CreateTime: t.createTime || 0,
+    ExpiredTime: t.expiredTime || 0
+  };
+}
+
 function taskListObj(s) {
-  return (s.tasks || []).map(function (t) {
-    return {
-      TaskId: t.taskId,
-      Progress: t.progress || 0,
-      Status: t.status || 0,
-      CreateTime: t.createTime || 0,
-      ExpiredTime: t.expiredTime || 0
-    };
-  });
+  return (s.tasks || []).map(taskStruct);
 }
 
 function battleStageObj(s) {
@@ -14091,11 +14093,13 @@ const explicit = {
     const s = store.get();
     const ids = ((body && body.TaskIds) || []).map(Number);
     const granted = [];
+    const claimed = [];
     (s.tasks || []).forEach(function (t) {
       if (t.status !== 1) return;
       if (ids.length && ids.indexOf(t.taskId) < 0) return;
       t.status = 2;
       t.progress = Math.max(1, t.progress || 0);
+      claimed.push(taskStruct(t));
       // 奖励严格按 task_tbtask.reward 发，不写死数值。
       config.taskRewards(t.taskId).forEach(function (it) {
         addItem(s, it.ItemId, it.ItemNum);
@@ -14107,7 +14111,8 @@ const explicit = {
     const changed = evaluateTasks(s);
     store.save();
     const out = [
-      { name: "SCTaskGetRewardResp", obj: { RoleId: s.player.roleId, Tasks: taskListObj(s) } }
+      // 只回传本次领取的任务；客户端 OnRewardGet 会按 Tasks 展开奖励弹窗/飞行动画。
+      { name: "SCTaskGetRewardResp", obj: { RoleId: s.player.roleId, Tasks: claimed } }
     ];
     const push = taskChangedPush(s, changed);
     if (push) out.push(push);
@@ -14115,12 +14120,15 @@ const explicit = {
     return out;
   },
 
-  // 章节领奖：客户端 TaskChapterEffectView 依赖 ChapterId/Tasks/CurChapterId，
-  // 空包会让它抛 `reading 'chapterId'` 并留下永久全屏遮罩。
+  // 章节领奖：客户端 OnChapterRewardGet 通过 GetRewardContent(Tasks, ChapterId)
+  // 展示“章节奖励 + Tasks 中各任务的奖励”。因此 Tasks 只能包含本次领章节奖励时
+  // 顺带补领的本章已完成任务；新章节任务改由 SCTaskChangedNotifyResp 单独同步，
+  // 不能回传全量任务快照，否则弹窗会把全部章节/日常/成长任务奖励重复展开。
   CSTaskGetChapterRewardReq: function (ctx, body) {
     const s = store.get();
     const p = s.player;
-    const chapterId = Number(body && body.ChapterId) || Number(s.chapterId) || 101;
+    const currentId = Number(s.chapterId) || 101;
+    const chapterId = Number(body && body.ChapterId) || currentId;
     const chapter = config.taskChapter(chapterId);
     const group = chapter ? (chapter.task_group || []).map(Number) : [];
     const tasks = s.tasks || [];
@@ -14132,42 +14140,69 @@ const explicit = {
       return !t || Number(t.status) < 1;
     });
     if (!s.chapterReceived || typeof s.chapterReceived !== "object") s.chapterReceived = {};
-    let received = !!s.chapterReceived[String(chapterId)];
-    let taskChanged = [];
-    if (chapter && group.length && unfinished.length === 0 && !received) {
-      config.pairsToItems(chapter.reward).forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
-      s.chapterReceived[String(chapterId)] = true;
-      received = true;
-      const nextId = Number(chapter.next_chapter_id) || chapterId;
-      if (nextId !== chapterId) {
-        s.chapterId = nextId;
-        const nextChapter = config.taskChapter(nextId);
-        const existing = new Set(tasks.map(function (t) { return Number(t.taskId); }));
-        const sandbox = store.sandboxMode();
-        ((nextChapter && nextChapter.task_group) || []).forEach(function (id, i) {
-          if (existing.has(Number(id))) return;
-          if (sandbox) {
-            tasks.push({ taskId: Number(id), progress: 1, status: 1, createTime: Date.now(), expiredTime: 0, order: 300 + i });
-          } else {
-            tasks.push({ taskId: Number(id), progress: 0, status: 0, createTime: Date.now(), expiredTime: 0, order: 300 + i });
-          }
-        });
-        if (!sandbox) taskChanged = evaluateTasks(s);
-      }
-      store.save();
+    const alreadyReceived = !!s.chapterReceived[String(chapterId)];
+    // 非法/重复请求（如双击重复领、旧章节重放、还有未完成任务）：
+    // 不重复发奖、不推进章节，也不回带 ChapterId 的空壳响应（客户端收到会误弹奖励/特效）。
+    if (!chapter || !group.length || unfinished.length > 0 || alreadyReceived || chapterId !== currentId) {
+      return [];
     }
+    const claimed = [];
+    let claimedAny = false;
+    // 章节按钮允许在任务“已完成未领奖(status=1)”时点击；顺带领取这些任务奖励，
+    // 避免章节推进后旧任务在客户端章节页不可见而漏发奖励。
+    group.forEach(function (id) {
+      const t = tasks.find(function (x) { return Number(x.taskId) === Number(id); });
+      if (!t || Number(t.status) !== 1) return;
+      t.status = 2;
+      t.progress = Math.max(1, Number(t.progress) || 0);
+      claimed.push(taskStruct(t));
+      claimedAny = true;
+      config.taskRewards(t.taskId).forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
+    });
+    if (claimedAny) battlePassAddExp(s, 1);
+    config.pairsToItems(chapter.reward).forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
+    s.chapterReceived[String(chapterId)] = true;
+    const nextId = Number(chapter.next_chapter_id) || chapterId;
+    const syncMap = new Map();
+    let taskChanged = [];
+    if (nextId !== chapterId) {
+      s.chapterId = nextId;
+      const nextChapter = config.taskChapter(nextId);
+      const existing = new Set(tasks.map(function (t) { return Number(t.taskId); }));
+      const sandbox = store.sandboxMode();
+      ((nextChapter && nextChapter.task_group) || []).forEach(function (id, i) {
+        const nid = Number(id);
+        let nt = existing.has(nid) ? tasks.find(function (x) { return Number(x.taskId) === nid; }) : null;
+        if (!nt) {
+          nt = {
+            taskId: nid,
+            progress: sandbox ? 1 : 0,
+            status: sandbox ? 1 : 0,
+            createTime: Date.now(),
+            expiredTime: 0,
+            order: 300 + i
+          };
+          tasks.push(nt);
+          existing.add(nid);
+        }
+        syncMap.set(nid, taskStruct(nt));
+      });
+      if (!sandbox) taskChanged = evaluateTasks(s);
+    }
+    taskChanged.forEach(function (t) { syncMap.set(Number(t.TaskId), t); });
+    store.save();
     const out = [{
       name: "SCTaskGetChapterRewardResp",
       obj: {
         RoleId: p.roleId,
         ChapterId: chapterId,
-        Tasks: taskListObj(s),
+        Tasks: claimed,
         CurChapterId: Number(s.chapterId) || chapterId,
         // Only the chapter just claimed is "received"; the new current one is not.
-        CurChapterReceived: received && Number(s.chapterId) === chapterId
+        CurChapterReceived: Number(s.chapterId) === chapterId
       }
     }];
-    const push = taskChangedPush(s, taskChanged);
+    const push = taskChangedPush(s, Array.from(syncMap.values()));
     if (push) out.push(push);
     out.push({ name: "SCItemListResp", obj: { RoleId: p.roleId, ItemList: itemListObj(s) } });
     return out;
@@ -16092,6 +16127,7 @@ const explicit = {
     const ids = ((body && body.TaskIds) || []).map(Number);
     const gainedIds = [];
     const rewards = [];
+    const claimed = [];
     (s.tasks || []).forEach(function (t) {
       if (t.status !== 1) return;
       if (ids.length && ids.indexOf(t.taskId) < 0) return;
@@ -16101,6 +16137,7 @@ const explicit = {
       t.status = 2;
       t.progress = Math.max(1, t.progress || 0);
       gainedIds.push(t.taskId);
+      claimed.push(taskStruct(t));
       // 日常任务奖励同样读配置，不写死。
       config.taskRewards(t.taskId).forEach(function (it) {
         addItem(s, it.ItemId, it.ItemNum);
@@ -16117,7 +16154,7 @@ const explicit = {
           RoleId: s.player.roleId,
           DailyRewardIds: gainedIds,
           Rewards: rewards,
-          Tasks: taskListObj(s)
+          Tasks: claimed
         }
       }
     ];
