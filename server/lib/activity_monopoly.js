@@ -8,11 +8,17 @@
  *
  * 26 格环形棋盘：每次掷骰按点数前进，落在不同格子类型上获得对应奖励
  * （type1 地产：按格子等级发奖并累计格子经验；type2 抽奖格；type3 随机事件格；
- * 越过起点触发 end_reward）。TotalMoved 用于进度档位奖励。
+ * type4 福签格；越过起点触发 end_reward）。TotalMoved 用于进度档位奖励。
+ *
+ * 随机事件（monopoly_tbmonopolyrandomevent）：
+ *   type 1 / 2：前进 / 后退 parameter 格（追加一条 IsRandomEvent=true 的移动日志，
+ *               落到新格继续按格子类型结算，递归层数受 MAX_EVENT_CHAIN 限制）；
+ *   type 3 / 4 / 5：直接发放 reward 道具 × parameter 个。
  */
 
 const ACTIVITY_TYPE = 63;
 const TILE_COUNT = 26;
+const MAX_EVENT_CHAIN = 6;
 
 function createMonopoly(api, C) {
   function monopolyRow(activityId) {
@@ -121,6 +127,205 @@ function createMonopoly(api, C) {
     });
   }
 
+  // 发放 pairs 并把本次新获得的道具作为独立快照返回（不复用共享 allItems 引用，
+  // 避免多连掷骰时各日志 Reward.Items 互相串入后续奖励）。
+  function grantNewPairs(s, pairs, allItems) {
+    const before = allItems.length;
+    C.grantPairs(s, pairs || [], allItems);
+    return allItems.slice(before);
+  }
+
+  function passingGoEntry(items) {
+    return {
+      RewardPos: 1,
+      RewardPosOriginExp: 0,
+      RewardPosExp: 0,
+      Items: items,
+      RandomRewardIndex: 0,
+      LotteyNumber: 0,
+      RandomEvent: 0,
+      PassingGo: true,
+      Lottery: false
+    };
+  }
+
+  // 结算落在 pos 格的全部效果（不顺带处理普通掷骰的 FromPos 过起点；事件移动
+  // 自身过起点在移动日志的 Rewards 中追加 PassingGo 条目）。
+  // 返回 { rewards, extraLogs, finalPos, isRandomEvent }。
+  function settleTile(s, st, activityId, rowObj, pos, allItems, depth) {
+    const result = { rewards: [], extraLogs: [], finalPos: pos, isRandomEvent: false };
+    const rows = tileRows(activityId, pos);
+    const expBefore = Number(st.blockExp[String(pos)]) || 0;
+    const base = rows.length ? tileRowForExp(rows, expBefore) : null;
+    if (!base) return result;
+    const tileType = Number(base.type) || 0;
+
+    if (tileType === 1) {
+      const granted = grantNewPairs(s, base.reward || [], allItems);
+      const expAfter = expBefore + 1;
+      st.blockExp[String(pos)] = expAfter;
+      result.rewards.push({
+        RewardPos: pos,
+        RewardPosOriginExp: expBefore,
+        RewardPosExp: expAfter,
+        Items: granted,
+        RandomRewardIndex: 0,
+        LotteyNumber: 0,
+        RandomEvent: 0,
+        PassingGo: false,
+        Lottery: false
+      });
+      return result;
+    }
+
+    if (tileType === 2) {
+      const points = Array.isArray(base.point) ? base.point.map(Number) : [];
+      const weights = Array.isArray(base.random_1) ? base.random_1.map(Number) : [];
+      const pairCount = Math.floor(points.length / 2);
+      const idx = pairCount > 0 ? C.weightedIndex(weights, pairCount) : -1;
+      const granted = [];
+      if (idx >= 0) {
+        const it = { ItemId: Number(points[idx * 2]) || 0, ItemNum: Number(points[idx * 2 + 1]) || 0 };
+        if (it.ItemId > 0 && it.ItemNum > 0) {
+          api.addItem(s, it.ItemId, it.ItemNum);
+          granted.push(it);
+          allItems.push(it);
+        }
+        st.randomRewardIndex = idx + 1;
+      }
+      result.rewards.push({
+        RewardPos: pos,
+        RewardPosOriginExp: expBefore,
+        RewardPosExp: expBefore,
+        Items: granted,
+        RandomRewardIndex: idx + 1,
+        LotteyNumber: idx + 1,
+        RandomEvent: 0,
+        PassingGo: false,
+        Lottery: true
+      });
+      return result;
+    }
+
+    if (tileType === 3) {
+      const events = Array.isArray(base.event) ? base.event.map(Number) : [];
+      const weights = Array.isArray(base.random_2) ? base.random_2.map(Number) : [];
+      const idx = events.length > 0 ? C.weightedIndex(weights, events.length) : -1;
+      const eventId = idx >= 0 ? Number(events[idx]) || 0 : 0;
+      result.isRandomEvent = true;
+      const ev = eventId > 0 ? eventRow(eventId) : null;
+      const evType = ev ? Number(ev.type) || 0 : 0;
+      const evParam = ev ? Number(ev.parameter) || 0 : 0;
+      const evReward = ev ? Number(ev.reward) || 0 : 0;
+
+      if (evType === 1 || evType === 2) {
+        const step = Math.max(0, evParam);
+        let finalPos = pos;
+        if (step > 0 && depth < MAX_EVENT_CHAIN) {
+          const from2 = pos;
+          let to2 = pos;
+          let pass2 = false;
+          let dice2 = 0;
+          if (evType === 1) {
+            const raw2 = (from2 - 1) + step;
+            pass2 = raw2 >= TILE_COUNT;
+            to2 = (raw2 % TILE_COUNT) + 1;
+            dice2 = step;
+            st.totalMoved = (Number(st.totalMoved) || 0) + step;
+          } else {
+            const raw2 = (from2 - 1) - step;
+            to2 = ((raw2 % TILE_COUNT) + TILE_COUNT) % TILE_COUNT + 1;
+            dice2 = -step;
+          }
+          const totalAfterMove = Number(st.totalMoved) || 0;
+          // 先记录移动项事件本身（无道具），随后追加移动日志与递归落点结算。
+          result.rewards.push({
+            RewardPos: pos,
+            RewardPosOriginExp: expBefore,
+            RewardPosExp: expBefore,
+            Items: [],
+            RandomRewardIndex: 0,
+            LotteyNumber: 0,
+            RandomEvent: eventId,
+            PassingGo: false,
+            Lottery: false
+          });
+          const sub = settleTile(s, st, activityId, rowObj, to2, allItems, depth + 1);
+          const moveRewards = sub.rewards.slice();
+          if (pass2 && rowObj) {
+            const endItems = grantNewPairs(s, rowObj.end_reward || [], allItems);
+            moveRewards.push(passingGoEntry(endItems));
+          }
+          const moveLog = {
+            DicePoint: dice2,
+            Rewards: moveRewards,
+            TotalMoved: totalAfterMove,
+            FinalPos: to2,
+            FromPos: from2,
+            IsRandomEvent: true
+          };
+          result.extraLogs = [moveLog].concat(sub.extraLogs);
+          finalPos = sub.finalPos;
+        } else {
+          result.rewards.push({
+            RewardPos: pos,
+            RewardPosOriginExp: expBefore,
+            RewardPosExp: expBefore,
+            Items: [],
+            RandomRewardIndex: 0,
+            LotteyNumber: 0,
+            RandomEvent: eventId,
+            PassingGo: false,
+            Lottery: false
+          });
+        }
+        result.finalPos = finalPos;
+        return result;
+      }
+
+      // type 3/4/5：reward 为道具 id，parameter 为数量（直接发奖，不走 reward_tbnewreward）。
+      const granted = [];
+      if (evReward > 0 && evParam > 0) {
+        api.addItem(s, evReward, evParam);
+        const it = { ItemId: evReward, ItemNum: evParam };
+        granted.push(it);
+        allItems.push(it);
+      }
+      result.rewards.push({
+        RewardPos: pos,
+        RewardPosOriginExp: expBefore,
+        RewardPosExp: expBefore,
+        Items: granted,
+        RandomRewardIndex: 0,
+        LotteyNumber: 0,
+        RandomEvent: eventId,
+        PassingGo: false,
+        Lottery: false
+      });
+      return result;
+    }
+
+    if (tileType === 4) {
+      const granted = grantNewPairs(s, base.reward || [], allItems);
+      if (granted.length) {
+        result.rewards.push({
+          RewardPos: pos,
+          RewardPosOriginExp: expBefore,
+          RewardPosExp: expBefore,
+          Items: granted,
+          RandomRewardIndex: 0,
+          LotteyNumber: 0,
+          RandomEvent: 0,
+          PassingGo: false,
+          Lottery: false
+        });
+      }
+      return result;
+    }
+
+    return result;
+  }
+
   const handlers = {
     CSActivityMonopolyRollDiceReq: function (ctx, body) {
       const s = api.store.get();
@@ -131,136 +336,43 @@ function createMonopoly(api, C) {
       const allItems = [];
       let ok = !!row;
       if (ok) {
-        const maxCount = Math.max(1, Math.min(10, Number(row.num) || 5));
-        const rollCount = Math.max(1, Math.min(maxCount, Number(body && body.RollCount) || 1));
+        const multiBase = Math.max(1, Number(row.num) || 5);
+        const maxCount = multiBase * 10;
         const fixed = Math.max(0, Math.min(6, Number(body && body.DicePoint) || 0));
+        const rollCount = fixed > 0
+          ? 1
+          : Math.max(1, Math.min(maxCount, Number(body && body.RollCount) || 1));
         const costItem = Number(fixed > 0 ? row.cost2 : row.cost1) || 0;
         ok = costItem > 0 && api.consumeItems(s, costItem, rollCount);
         if (ok) {
           for (let i = 0; i < rollCount; i++) {
+            const itemsBeforeRoll = allItems.length;
             const fromPos = Number(t.st.currentPos) || 1;
             const dice = fixed > 0 ? fixed : 1 + Math.floor(Math.random() * 6);
             const raw = (fromPos - 1) + dice;
             const passingGo = raw >= TILE_COUNT;
             const toPos = (raw % TILE_COUNT) + 1;
-            const rewards = [];
-            const rows = tileRows(activityId, toPos);
-            const expBefore = Number(t.st.blockExp[String(toPos)]) || 0;
-            let expAfter = expBefore;
-            let isRandomEvent = false;
-            const base = rows.length ? tileRowForExp(rows, expBefore) : null;
-            const tileType = base ? Number(base.type) || 0 : -1;
-            if (base && tileType === 1) {
-              const granted = C.grantPairs(s, base.reward || [], allItems);
-              expAfter = expBefore + 1;
-              t.st.blockExp[String(toPos)] = expAfter;
-              rewards.push({
-                RewardPos: toPos,
-                RewardPosOriginExp: expBefore,
-                RewardPosExp: expAfter,
-                Items: granted,
-                RandomRewardIndex: 0,
-                LotteyNumber: 0,
-                RandomEvent: 0,
-                PassingGo: false,
-                Lottery: false
-              });
-            } else if (base && tileType === 2) {
-              const points = Array.isArray(base.point) ? base.point.map(Number) : [];
-              const weights = Array.isArray(base.random_1) ? base.random_1.map(Number) : [];
-              const pairCount = Math.floor(points.length / 2);
-              const idx = pairCount > 0 ? C.weightedIndex(weights, pairCount) : -1;
-              const granted = [];
-              if (idx >= 0) {
-                const it = { ItemId: Number(points[idx * 2]) || 0, ItemNum: Number(points[idx * 2 + 1]) || 0 };
-                if (it.ItemId > 0 && it.ItemNum > 0) {
-                  api.addItem(s, it.ItemId, it.ItemNum);
-                  granted.push(it);
-                  allItems.push(it);
-                }
-                t.st.randomRewardIndex = idx + 1;
-              }
-              rewards.push({
-                RewardPos: toPos,
-                RewardPosOriginExp: expBefore,
-                RewardPosExp: expAfter,
-                Items: granted,
-                RandomRewardIndex: idx + 1,
-                LotteyNumber: idx + 1,
-                RandomEvent: 0,
-                PassingGo: false,
-                Lottery: true
-              });
-            } else if (base && tileType === 3) {
-              const events = Array.isArray(base.event) ? base.event.map(Number) : [];
-              const weights = Array.isArray(base.random_2) ? base.random_2.map(Number) : [];
-              const idx = events.length > 0 ? C.weightedIndex(weights, events.length) : -1;
-              const eventId = idx >= 0 ? Number(events[idx]) || 0 : 0;
-              isRandomEvent = true;
-              const granted = [];
-              const ev = eventId > 0 ? eventRow(eventId) : null;
-              const rewId = Number(ev && ev.reward) || 0;
-              if (rewId > 0) {
-                const items = api.config.rewardItems(rewId);
-                items.forEach(function (it) {
-                  api.addItem(s, it.ItemId, it.ItemNum);
-                  granted.push(it);
-                  allItems.push(it);
-                });
-              }
-              rewards.push({
-                RewardPos: toPos,
-                RewardPosOriginExp: expBefore,
-                RewardPosExp: expBefore,
-                Items: granted,
-                RandomRewardIndex: 0,
-                LotteyNumber: 0,
-                RandomEvent: eventId,
-                PassingGo: false,
-                Lottery: false
-              });
-            } else if (base && tileType === 4) {
-              const granted = C.grantPairs(s, base.reward || [], allItems);
-              if (granted.length) {
-                rewards.push({
-                  RewardPos: toPos,
-                  RewardPosOriginExp: expBefore,
-                  RewardPosExp: expAfter,
-                  Items: granted,
-                  RandomRewardIndex: 0,
-                  LotteyNumber: 0,
-                  RandomEvent: 0,
-                  PassingGo: false,
-                  Lottery: false
-                });
-              }
-            }
-            if (passingGo) {
-              const endItems = C.grantPairs(s, row.end_reward || [], allItems);
-              rewards.push({
-                RewardPos: 1,
-                RewardPosOriginExp: 0,
-                RewardPosExp: 0,
-                Items: endItems,
-                RandomRewardIndex: 0,
-                LotteyNumber: 0,
-                RandomEvent: 0,
-                PassingGo: true,
-                Lottery: false
-              });
-            }
-            collectMap(t.st, rewards.reduce(function (acc, rw) { return acc.concat(rw.Items || []); }, []));
-            t.st.currentPos = toPos;
             t.st.totalMoved = (Number(t.st.totalMoved) || 0) + dice;
             t.st.totalDiceCount = (Number(t.st.totalDiceCount) || 0) + 1;
-            logs.push({
+            const totalAfterDice = Number(t.st.totalMoved) || 0;
+            const landed = settleTile(s, t.st, activityId, row, toPos, allItems, 0);
+            const rewards = landed.rewards.slice();
+            if (passingGo) {
+              const endItems = grantNewPairs(s, row.end_reward || [], allItems);
+              rewards.push(passingGoEntry(endItems));
+            }
+            const logObj = {
               DicePoint: dice,
               Rewards: rewards,
-              TotalMoved: Number(t.st.totalMoved) || 0,
+              TotalMoved: totalAfterDice,
               FinalPos: toPos,
               FromPos: fromPos,
-              IsRandomEvent: isRandomEvent
-            });
+              IsRandomEvent: !!landed.isRandomEvent
+            };
+            logs.push(logObj);
+            (landed.extraLogs || []).forEach(function (extra) { logs.push(extra); });
+            t.st.currentPos = landed.finalPos;
+            collectMap(t.st, allItems.slice(itemsBeforeRoll));
           }
           api.store.save();
         }

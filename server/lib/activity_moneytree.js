@@ -14,6 +14,7 @@
 
 const ACTIVITY_TYPE = 80;
 const MAX_REWARD_HISTORY = 60;
+const TREE_PROGRESS_MAX = 10;
 
 function createMoneyTree(api, C) {
   function setRow(activityId) {
@@ -149,6 +150,11 @@ function createMoneyTree(api, C) {
         const costItem = Number(set.cost_item) || 0;
         const costNum = Math.max(1, Number(set.use_times) || 1);
         if (costItem <= 0 || api.consumeItems(s, costItem, costNum)) {
+          // 客户端以 Progress / 10 渲染进度条；切树动画仅在下一次提交前保留一次，
+          // 后续普通提交把 lastCfgId 对齐当前树，避免重复播放 Upgrade/Downgrade。
+          if (Number(t.st.lastCfgId) && Number(t.st.lastCfgId) !== Number(t.st.cfgId)) {
+            t.st.lastCfgId = Number(t.st.cfgId);
+          }
           const curType = typeRow(t.st.cfgId) || t.rows[0] || null;
           const boxId = curType ? Number(curType.tree_bloom) : 0;
           const rew = rewardRow(boxId);
@@ -175,9 +181,9 @@ function createMoneyTree(api, C) {
             t.st.bowlScore = 0;
           }
 
-          // 树形态推进：每攒满 use_times 次提交，切换到下一棵树（普通/珍稀）。
-          const limit = Math.max(1, Number(set.use_times) || 1);
-          if (t.st.progress >= limit) {
+          // 树形态推进：每攒满 10 次提交切换到下一棵树（客户端进度条按 Progress/10 渲染，
+          // 每次提交扣 cost_item × use_times(20) 与积分 +20 的口径保持不变）。
+          if (t.st.progress >= TREE_PROGRESS_MAX) {
             const curId = curType ? Number(curType.tree_id) : 0;
             const idx = t.rows.findIndex(function (r) { return Number(r.tree_id) === curId; });
             const next = t.rows.length > 1 ? t.rows[(idx + 1 + t.rows.length) % t.rows.length] : null;
@@ -188,13 +194,16 @@ function createMoneyTree(api, C) {
           api.store.save();
         }
       }
-      const out = [{
-        name: "SCActMoneyTreeCommitResp",
-        obj: { Items: items, IsJuBaoPenHit: hit, JuBaoPenReward: hit ? juItems : [] }
-      }];
-      if (items.length || juItems.length) out.push(api.itemListPush(s));
+      // 先推活动信息（更新客户端 GetTreeData），再回响应触发 ON_COMMIT_TREASURE_BOWL
+      // 回调，确保回调内同步读取到切树后的最新 CfgId/LastTreeCfgId/Progress。
+      const out = [];
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
+      out.push({
+        name: "SCActMoneyTreeCommitResp",
+        obj: { Items: items, IsJuBaoPenHit: hit, JuBaoPenReward: hit ? juItems : [] }
+      });
+      if (items.length || juItems.length) out.push(api.itemListPush(s));
       return out;
     },
 

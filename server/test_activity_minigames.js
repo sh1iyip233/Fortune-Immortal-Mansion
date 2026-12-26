@@ -18,6 +18,13 @@ function assert(cond, msg) {
 }
 function log(msg) { console.log("  [ok] " + msg); }
 
+function withRandom(values, fn) {
+  const orig = Math.random;
+  const list = Array.isArray(values) ? values.slice() : [values];
+  Math.random = function () { return list.length ? list.shift() : 0; };
+  try { return fn(); } finally { Math.random = orig; }
+}
+
 const saveKey = "u_" + (940000000 + Math.floor(Math.random() * 5000000)) + "_s_1";
 const userId = Number(saveKey.split("_")[1]);
 
@@ -86,7 +93,8 @@ store.runWithSave(saveKey, function () {
   // ================= 1) 元宝树（活动 360，act_type 80）=================
   s.items["1000020"] = 1000;
   let r = call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 });
-  let resp = first(r);
+  assert(r[0].name === "SCNotifyActivityInfo", "money tree commit should push activity info before response callback");
+  let resp = find(r, "SCActMoneyTreeCommitResp").obj;
   assert((resp.Items || []).length > 0, "money tree commit yielded no items");
   assert(!resp.IsJuBaoPenHit, "money tree unexpectedly hit pity on first commit");
   assert(Number(s.items["1000020"]) === 980, "money tree did not consume use_times*20 cost items: " + s.items["1000020"]);
@@ -94,6 +102,7 @@ store.runWithSave(saveKey, function () {
   assert(info && info.MTreeActInfo, "money tree info missing MTreeActInfo");
   assert(Number(info.MTreeActInfo.MTreeList[0].CfgId) === 10001, "money tree initial CfgId mismatch");
   assert(Number(info.MTreeActInfo.MTreeList[0].Progress) === 1, "money tree progress not persisted");
+  assert(Number(info.MTreeActInfo.MTreeList[0].LastTreeCfgId) === 0, "money tree initial LastTreeCfgId should be 0");
   assert(Number(info.MTreeActInfo.DailyScore) === 20, "money tree daily score not accumulated");
   assert(info.MTreeActInfo.RewardHistoryUnRead && Object.keys(info.MTreeActInfo.RewardHistoryUnRead).length > 0, "money tree unread reward history missing");
   // 客户端实际发送的通用历史已读请求 CSActCheckRewardHistoryReq 也接入元宝树。
@@ -115,12 +124,18 @@ store.runWithSave(saveKey, function () {
   info = pushInfo(r, 360);
   assert(info && Object.keys(info.MTreeActInfo.RewardHistoryUnRead).length === 0, "money tree history not marked read");
   assert(Object.keys(info.MTreeActInfo.RewardHistoryRead).length > 0, "money tree read history missing");
-  // 再提交 15 次（累计 20 次 = use_times）后切换到珍稀树 10002。
-  for (let i = 0; i < 15; i++) r = call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 });
+  // 再提交 5 次（累计 10 次，客户端进度条 Progress/10）后切换到珍稀树 10002（仍每次扣 20 道具）。
+  for (let i = 0; i < 5; i++) r = call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 });
   info = pushInfo(r, 360);
-  assert(Number(info.MTreeActInfo.MTreeList[0].CfgId) === 10002 && Number(info.MTreeActInfo.MTreeList[0].LastTreeCfgId) === 10001, "money tree did not switch to type-2 tree after use_times commits");
+  assert(Number(info.MTreeActInfo.MTreeList[0].CfgId) === 10002 && Number(info.MTreeActInfo.MTreeList[0].LastTreeCfgId) === 10001, "money tree did not switch to type-2 tree after 10 commits");
   assert(Number(info.MTreeActInfo.MTreeList[0].Progress) === 0, "money tree progress did not reset after switch");
-  log("元宝树：提交扣道具/聚宝盆积分/每日奖励/历史已读/树形态切换");
+  assert(Number(s.items["1000020"]) === 800, "money tree switch should keep consuming use_times*20 per commit: " + s.items["1000020"]);
+  // 切树后的下一次非切树提交：lastCfgId 应清理对齐当前树（避免客户端重复播 Upgrade/Downgrade 动画）。
+  r = call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 2 });
+  info = pushInfo(r, 360);
+  assert(Number(info.MTreeActInfo.MTreeList[0].CfgId) === 10002 && Number(info.MTreeActInfo.MTreeList[0].LastTreeCfgId) === 10002, "lastCfgId not cleared/aligned on non-switch commit");
+  assert(Number(info.MTreeActInfo.MTreeList[0].Progress) === 1, "money tree progress should be 1 after post-switch commit");
+  log("元宝树：提交扣道具/聚宝盆积分/每日奖励/历史已读/10次切树与lastCfgId清理");
 
   // ================= 2) 赐福/福袋（活动 1080501，act_type 90）=================
   s.items["2"] = 5000;
@@ -300,11 +315,14 @@ store.runWithSave(saveKey, function () {
   // ================= 5) 大富翁（活动 107011，act_type 63）=================
   s.items["990033"] = 100;
   s.items["990034"] = 100;
-  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 0 });
+  // 固定随机值 0 -> 骰点 1（1→2 地产格，无随机事件），保证首轮日志确定。
+  r = withRandom(0, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 0 });
+  });
   resp = first(r);
   assert((resp.Logs || []).length === 1, "monopoly roll returned no logs");
   let log0 = resp.Logs[0];
-  assert(Number(log0.FromPos) === 1 && Number(log0.FinalPos) >= 2 && Number(log0.FinalPos) <= 7, "monopoly first roll position mismatch");
+  assert(Number(log0.FromPos) === 1 && Number(log0.FinalPos) === 2, "monopoly first roll position mismatch");
   assert(Number(log0.DicePoint) >= 1 && Number(log0.DicePoint) <= 6, "monopoly dice out of range");
   assert(Number(log0.TotalMoved) === Number(log0.DicePoint), "monopoly TotalMoved mismatch");
   assert(Number(s.items["990033"]) === 99, "monopoly did not consume cost1 dice item");
@@ -335,7 +353,214 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length > 0, "monopoly progress reward 100 not granted");
   r = call("CSGetActivityRewardReq", { ActivityId: 107011, RewardId: 100 });
   assert((first(r).Items || []).length === 0, "monopoly progress reward granted twice");
-  log("大富翁：随机/固定骰子扣道具、环形前进与过起点奖励、格子经验/抽奖/事件落档、进度档位奖励");
+
+  // 5b) RollCount 上限放开为 num*10=50；固定骰子（DicePoint>0）强制只执行 1 次。
+  const specialTiles = [4, 5, 10, 13, 17, 23, 25];
+  function makeSafeDice(startPos, count) {
+    const values = [];
+    let pos = startPos;
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+      let d = 1;
+      while (specialTiles.indexOf(((pos - 1 + d) % 26) + 1) >= 0) d++;
+      pos = ((pos - 1 + d) % 26) + 1;
+      sum += d;
+      values.push((d - 0.5) / 6);
+    }
+    return { values: values, finalPos: pos, sum: sum };
+  }
+  const safe50 = makeSafeDice(1, 50);
+  s.items["990033"] = 1000;
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  const beforeDice50 = Number(s.activities["107011"].data.monopoly.totalDiceCount) || 0;
+  const beforeMoved50 = Number(s.activities["107011"].data.monopoly.totalMoved) || 0;
+  const before50Items = { "2": Number(s.items["2"]) || 0, "67": Number(s.items["67"]) || 0, "71": Number(s.items["71"]) || 0 };
+  r = withRandom(safe50.values, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 50, DicePoint: 0 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 50, "monopoly 50-roll should return 50 logs, got " + (resp.Logs || []).length);
+  assert(Number(s.items["990033"]) === 950, "monopoly 50-roll did not consume 50 cost1 dice: " + s.items["990033"]);
+  const log50Sum = { "2": 0, "67": 0, "71": 0 };
+  (resp.Logs || []).forEach(function (lg, li) {
+    (lg.Rewards || []).forEach(function (rw) {
+      const its = rw.Items || [];
+      if (rw.PassingGo === true) {
+        assert(its.length === 1 && Number(its[0].ItemId) === 2 && Number(its[0].ItemNum) === 1, "monopoly 50-roll passing-go reward items must be snapshot [2x1], log " + li + ": " + JSON.stringify(its));
+      } else {
+        assert(its.length === 2, "monopoly 50-roll per-roll reward items must be isolated snapshot of 2 entries, log " + li + ": " + JSON.stringify(its));
+      }
+      its.forEach(function (it) {
+        const k = String(Number(it.ItemId));
+        if (k in log50Sum) log50Sum[k] += Number(it.ItemNum) || 0;
+      });
+    });
+  });
+  Object.keys(log50Sum).forEach(function (k) {
+    assert(log50Sum[k] === (Number(s.items[k]) || 0) - before50Items[k], "monopoly 50-roll log reward sum mismatch for item " + k + ": logs=" + log50Sum[k] + " delta=" + ((Number(s.items[k]) || 0) - before50Items[k]));
+  });
+  info = pushInfo(r, 107011);
+  assert(Number(info.MonopolyInfo.TotalDiceCount) === beforeDice50 + 50, "monopoly 50-roll TotalDiceCount mismatch");
+  assert(Number(info.MonopolyInfo.TotalMoved) === beforeMoved50 + safe50.sum, "monopoly 50-roll TotalMoved mismatch");
+  assert(Number(info.MonopolyInfo.CurrentPos) === safe50.finalPos, "monopoly 50-roll final pos mismatch");
+  assert(Number(resp.Logs[49].FinalPos) === safe50.finalPos, "monopoly 50-roll last log pos mismatch");
+  const safe5 = makeSafeDice(1, 5);
+  s.items["990033"] = 100;
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  r = withRandom(safe5.values, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 5, DicePoint: 0 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 5 && Number(s.items["990033"]) === 95, "monopoly 5-roll mismatch: logs=" + (resp.Logs || []).length + " dice=" + s.items["990033"]);
+  s.items["990033"] = 100;
+  s.items["990034"] = 10;
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 50, DicePoint: 6 });
+  resp = first(r);
+  assert((resp.Logs || []).length === 1 && Number(resp.Logs[0].DicePoint) === 6, "monopoly fixed dice must force one roll");
+  assert(Number(s.items["990034"]) === 9 && Number(s.items["990033"]) === 100, "monopoly fixed dice should consume only 1 cost2");
+
+  // 5c) 随机事件 type1 前进 / type2 后退：追加移动 Log 并结算落点。
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  s.activities["107011"].data.monopoly.blockExp = {};
+  s.items["990034"] = 10;
+  const beforeForwardMoved = Number(s.activities["107011"].data.monopoly.totalMoved) || 0;
+  const beforeItem2101 = Number(s.items["2101"]) || 0;
+  const beforeItem2 = Number(s.items["2"]) || 0;
+  r = withRandom(11 / 65, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 4 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 2, "monopoly forward event should append move log, got " + (resp.Logs || []).length);
+  const fwd0 = resp.Logs[0];
+  const fwd1 = resp.Logs[1];
+  assert(fwd0.IsRandomEvent === true && Number(fwd0.FromPos) === 1 && Number(fwd0.FinalPos) === 5 && Number(fwd0.DicePoint) === 4, "monopoly event tile log mismatch");
+  assert((fwd0.Rewards || []).some(function (rw) { return Number(rw.RandomEvent) === 10002; }), "monopoly event 10002 not reported");
+  assert(fwd1.IsRandomEvent === true && Number(fwd1.FromPos) === 5 && Number(fwd1.FinalPos) === 7 && Number(fwd1.DicePoint) === 2, "monopoly forward move log mismatch: " + JSON.stringify(fwd1));
+  const fwdReward = (fwd1.Rewards || []).find(function (rw) { return Number(rw.RewardPos) === 7; });
+  assert(fwdReward && Number(fwdReward.RewardPosOriginExp) === 0 && Number(fwdReward.RewardPosExp) === 1, "monopoly forward event landing exp not settled");
+  assert((fwdReward.Items || []).some(function (it) { return Number(it.ItemId) === 2101 && Number(it.ItemNum) === 1; }), "monopoly forward event landing reward missing 2101x1");
+  assert(Number(s.items["2101"]) === beforeItem2101 + 1 && Number(s.items["2"]) === beforeItem2 + 2, "monopoly forward event landing rewards not granted");
+  info = pushInfo(r, 107011);
+  assert(Number(info.MonopolyInfo.CurrentPos) === 7 && Number(info.MonopolyInfo.BlockExp[7]) === 1, "monopoly forward event state mismatch");
+  assert(Number(info.MonopolyInfo.TotalMoved) === beforeForwardMoved + 4 + 2, "monopoly forward event TotalMoved mismatch");
+
+  s.activities["107011"].data.monopoly.currentPos = 10;
+  s.activities["107011"].data.monopoly.blockExp = {};
+  s.items["990034"] = 10;
+  r = withRandom(42 / 65, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 3 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 2, "monopoly backward event should append move log, got " + (resp.Logs || []).length);
+  const back0 = resp.Logs[0];
+  const back1 = resp.Logs[1];
+  assert(Number(back0.FinalPos) === 13 && Number(back0.DicePoint) === 3, "monopoly backward event tile log mismatch");
+  assert((back0.Rewards || []).some(function (rw) { return Number(rw.RandomEvent) === 10007; }), "monopoly event 10007 not reported");
+  assert(back1.IsRandomEvent === true && Number(back1.FromPos) === 13 && Number(back1.FinalPos) === 12 && Number(back1.DicePoint) === -1, "monopoly backward move log mismatch: " + JSON.stringify(back1));
+  assert(Number(back1.TotalMoved) === Number(back0.TotalMoved), "monopoly backward event should not advance TotalMoved");
+  const backReward = (back1.Rewards || []).find(function (rw) { return Number(rw.RewardPos) === 12; });
+  assert(backReward && (backReward.Items || []).some(function (it) { return Number(it.ItemId) === 67 && Number(it.ItemNum) === 5; }), "monopoly backward event landing tile reward missing");
+  info = pushInfo(r, 107011);
+  assert(Number(info.MonopolyInfo.CurrentPos) === 12 && Number(info.MonopolyInfo.BlockExp[12]) === 1, "monopoly backward event state mismatch");
+
+  // 5d) 随机事件 type4/5 直接发奖：10017 普通骰子×3、10019 定制骰子×1。
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  s.items["990033"] = 100;
+  s.items["990034"] = 10;
+  r = withRandom(64 / 65, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 4 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 1, "monopoly non-move event should not append move log");
+  const ev4Reward = (resp.Logs[0].Rewards || []).find(function (rw) { return Number(rw.RandomEvent) === 10017; });
+  assert(ev4Reward && (ev4Reward.Items || []).some(function (it) { return Number(it.ItemId) === 990033 && Number(it.ItemNum) === 3; }), "monopoly event 10017 reward mismatch");
+  assert(Number(s.items["990033"]) === 103, "monopoly event 10017 did not grant 990033x3: " + s.items["990033"]);
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  s.items["990033"] = 100;
+  s.items["990034"] = 10;
+  r = withRandom(61 / 65, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 4 });
+  });
+  resp = first(r);
+  const ev5Reward = (resp.Logs[0].Rewards || []).find(function (rw) { return Number(rw.RandomEvent) === 10019; });
+  assert(ev5Reward && (ev5Reward.Items || []).some(function (it) { return Number(it.ItemId) === 990034 && Number(it.ItemNum) === 1; }), "monopoly event 10019 reward mismatch");
+  assert(Number(s.items["990034"]) === 10, "monopoly event 10019 should consume 1 cost2 and grant 990034x1: " + s.items["990034"]);
+
+  // 5e) 每轮日志 Rewards[].Items 必须为当次独立快照（不共享 allItems 引用导致多连/过起点串奖）。
+  s.activities["107011"].data.monopoly.currentPos = 1;
+  s.activities["107011"].data.monopoly.blockExp = {};
+  s.items["990033"] = 1000;
+  s.items["990034"] = 1000;
+  const before2e = Number(s.items["2"]) || 0;
+  const before67e = Number(s.items["67"]) || 0;
+  const before71e = Number(s.items["71"]) || 0;
+  r = withRandom([0, 0], function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 2, DicePoint: 0 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 2, "monopoly 2-roll snapshot test logs mismatch");
+  assert((resp.Logs[0].Rewards || []).length === 1 && (resp.Logs[0].Rewards[0].Items || []).length === 2, "monopoly 2-roll log0 items leaked: " + JSON.stringify(resp.Logs[0].Rewards));
+  assert((resp.Logs[1].Rewards || []).length === 1 && (resp.Logs[1].Rewards[0].Items || []).length === 2, "monopoly 2-roll log1 items leaked: " + JSON.stringify(resp.Logs[1].Rewards));
+  const l0Items = resp.Logs[0].Rewards[0].Items;
+  assert(l0Items.some(function (it) { return Number(it.ItemId) === 67 && Number(it.ItemNum) === 5; }) && l0Items.some(function (it) { return Number(it.ItemId) === 2 && Number(it.ItemNum) === 5; }), "monopoly 2-roll log0 items mismatch: " + JSON.stringify(l0Items));
+  const l1Items = resp.Logs[1].Rewards[0].Items;
+  assert(l1Items.some(function (it) { return Number(it.ItemId) === 71 && Number(it.ItemNum) === 20; }) && l1Items.some(function (it) { return Number(it.ItemId) === 2 && Number(it.ItemNum) === 5; }), "monopoly 2-roll log1 items mismatch: " + JSON.stringify(l1Items));
+  assert(Number(s.items["67"]) === before67e + 5 && Number(s.items["71"]) === before71e + 20 && Number(s.items["2"]) === before2e + 10,
+    "monopoly 2-roll inventory delta mismatch: " + JSON.stringify({ i2: s.items["2"], i67: s.items["67"], i71: s.items["71"] }));
+  // 过起点：落点地产项只含地产奖励(2 项)，PassingGo 项只含 end_reward(1 项 [2x1])。
+  s.activities["107011"].data.monopoly.currentPos = 25;
+  s.activities["107011"].data.monopoly.blockExp = {};
+  s.items["990034"] = 1000;
+  const before67g = Number(s.items["67"]) || 0;
+  const before2g = Number(s.items["2"]) || 0;
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 3 });
+  resp = first(r);
+  assert((resp.Logs || []).length === 1 && Number(resp.Logs[0].FinalPos) === 2, "monopoly passing-go snapshot roll mismatch");
+  const goRewards = resp.Logs[0].Rewards || [];
+  const landReward = goRewards.find(function (rw) { return Number(rw.RewardPos) === 2 && rw.PassingGo !== true; });
+  const goReward = goRewards.find(function (rw) { return rw.PassingGo === true; });
+  assert(landReward && (landReward.Items || []).length === 2, "monopoly passing-go landing reward items leaked: " + JSON.stringify(landReward));
+  assert((landReward.Items || []).some(function (it) { return Number(it.ItemId) === 67 && Number(it.ItemNum) === 5; }) && (landReward.Items || []).some(function (it) { return Number(it.ItemId) === 2 && Number(it.ItemNum) === 5; }), "monopoly passing-go landing reward content mismatch");
+  assert(goReward && (goReward.Items || []).length === 1 && Number(goReward.Items[0].ItemId) === 2 && Number(goReward.Items[0].ItemNum) === 1, "monopoly passing-go end_reward items leaked: " + JSON.stringify(goReward));
+  assert(Number(s.items["67"]) === before67g + 5 && Number(s.items["2"]) === before2g + 6,
+    "monopoly passing-go inventory delta mismatch: " + JSON.stringify({ i2: s.items["2"], i67: s.items["67"] }));
+  // type4 福签格 reward=[]（格 21）不发奖也不继承前面的 allItems。
+  s.activities["107011"].data.monopoly.currentPos = 20;
+  s.items["990034"] = 1000;
+  const before2Type4 = Number(s.items["2"]) || 0;
+  r = call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 1 });
+  resp = first(r);
+  assert((resp.Logs || []).length === 1 && Number(resp.Logs[0].FinalPos) === 21 && (resp.Logs[0].Rewards || []).length === 0,
+    "monopoly type4 empty reward tile should emit no reward entry: " + JSON.stringify(resp.Logs && resp.Logs[0]));
+  assert(Number(s.items["2"]) === before2Type4, "monopoly type4 empty reward tile should not grant items");
+  // 随机事件前进跨起点（格 23 + 事件 10006 前进 6 -> 格 3）：移动日志内落点地产奖励与 PassingGo 奖励各自独立。
+  s.activities["107011"].data.monopoly.currentPos = 20;
+  s.activities["107011"].data.monopoly.blockExp = {};
+  s.items["990034"] = 1000;
+  const before71ev = Number(s.items["71"]) || 0;
+  const before2ev = Number(s.items["2"]) || 0;
+  const beforeMovedEv = Number(s.activities["107011"].data.monopoly.totalMoved) || 0;
+  r = withRandom(39 / 65, function () {
+    return call("CSActivityMonopolyRollDiceReq", { ActivityId: 107011, RollCount: 1, DicePoint: 3 });
+  });
+  resp = first(r);
+  assert((resp.Logs || []).length === 2, "monopoly event passing-go should append 1 move log, got " + (resp.Logs || []).length);
+  const evMain = resp.Logs[0];
+  const evMove = resp.Logs[1];
+  assert(evMain.IsRandomEvent === true && Number(evMain.FinalPos) === 23 && (evMain.Rewards || []).some(function (rw) { return Number(rw.RandomEvent) === 10006 && (rw.Items || []).length === 0; }),
+    "monopoly event passing-go main log mismatch: " + JSON.stringify(evMain));
+  assert(evMove.IsRandomEvent === true && Number(evMove.FromPos) === 23 && Number(evMove.FinalPos) === 3 && Number(evMove.DicePoint) === 6, "monopoly event passing-go move log mismatch: " + JSON.stringify(evMove));
+  assert(Number(evMove.TotalMoved) === Number(evMain.TotalMoved) + 6 && Number(evMove.TotalMoved) === beforeMovedEv + 3 + 6, "monopoly event passing-go TotalMoved mismatch");
+  const evLand = (evMove.Rewards || []).find(function (rw) { return Number(rw.RewardPos) === 3 && rw.PassingGo !== true; });
+  const evGo = (evMove.Rewards || []).find(function (rw) { return rw.PassingGo === true; });
+  assert(evLand && (evLand.Items || []).length === 2, "monopoly event passing-go landing reward items leaked: " + JSON.stringify(evLand));
+  assert((evLand.Items || []).some(function (it) { return Number(it.ItemId) === 71 && Number(it.ItemNum) === 20; }) && (evLand.Items || []).some(function (it) { return Number(it.ItemId) === 2 && Number(it.ItemNum) === 5; }), "monopoly event passing-go landing reward mismatch");
+  assert(evGo && (evGo.Items || []).length === 1 && Number(evGo.Items[0].ItemId) === 2 && Number(evGo.Items[0].ItemNum) === 1, "monopoly event passing-go end_reward items leaked: " + JSON.stringify(evGo));
+  info = pushInfo(r, 107011);
+  assert(Number(info.MonopolyInfo.CurrentPos) === 3 && Number(s.items["71"]) === before71ev + 20 && Number(s.items["2"]) === before2ev + 6,
+    "monopoly event passing-go state/inventory mismatch: " + JSON.stringify({ pos: info.MonopolyInfo.CurrentPos, i71: s.items["71"], i2: s.items["2"] }));
+  log("大富翁：随机/固定骰子扣道具、50连上限与日志、过起点奖励、随机事件前进/后退移动与积分/道具发奖、进度档位奖励、日志奖励独立快照");
 
   // ================= 6) 宾果（活动 389，act_type 81）=================
   function bingoT(id) { return (s.tasks || []).find(function (t) { return Number(t.taskId) === id; }); }
