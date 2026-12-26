@@ -3652,6 +3652,11 @@ function gearForgeRow(groupId, star, stage) {
   }) || null;
 }
 
+function gearLevel(g) {
+  const n = Number(g && g.level);
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
+}
+
 function gearAttrsFor(g) {
   const props = {};
   const cfg = gearCfgById(g.cfgId);
@@ -3666,7 +3671,7 @@ function gearAttrsFor(g) {
   };
   const enhRows = gearEnhRows(cfg.enhanceGroup);
   if (enhRows.length) {
-    const lv = Math.max(0, (Number(g.level) || 1) - 1);
+    const lv = gearLevel(g);
     const row = gearEnhRow(cfg.enhanceGroup, lv) || enhRows[Math.min(lv, enhRows.length - 1)];
     if (row) addPairs(row.attr);
   }
@@ -3692,7 +3697,7 @@ function gear3ListObj(s) {
       Uid: g.uid,
       CfgId: g.cfgId,
       Exp: 0,
-      ForgeLevel: g.level || 1,
+      ForgeLevel: gearLevel(g),
       Locked: false,
       FairyCfgId: g.fairyCfgId || 0,
       Combat: at.combat
@@ -3705,7 +3710,7 @@ function gearObj(g) {
   return {
     Uid: g.uid,
     CfgId: g.cfgId,
-    Level: g.level || 1,
+    Level: gearLevel(g),
     ForgeStar: g.star || 0,
     ForgeStage: g.stage || 0,
     Attrs: { Props: at.props },
@@ -13547,16 +13552,26 @@ const explicit = {
     if (g) {
       const cfg = gearCfgById(g.cfgId);
       const enhRows = cfg ? gearEnhRows(cfg.enhanceGroup) : [];
-      const maxLevel = enhRows.length ? (Math.max.apply(null, enhRows.map(function (r) { return Number(r.level) || 0; })) + 1) : 1000;
+      const maxLevel = enhRows.length ? Math.max.apply(null, enhRows.map(function (r) { return Number(r.level) || 0; })) : 0;
       let added = 0;
-      while (added < add) {
-        if ((Number(g.level) || 1) >= maxLevel) break;
-        const cost = 50;
-        if ((Number(s.items["3"]) || 0) < cost) break;
-        s.items["3"] = Number(s.items["3"]) - cost;
-        if (!s.items["3"]) delete s.items["3"];
-        progressTrack.trackItemSpent(s, 3, cost);
-        g.level = (Number(g.level) || 1) + 1;
+      let curLv = gearLevel(g);
+      while (added < add && curLv < maxLevel) {
+        const row = gearEnhRow(cfg.enhanceGroup, curLv);
+        if (!row) break;
+        const cost = config.pairsToItems(row.cost || []);
+        if (!cost.length) break;
+        const afford = cost.every(function (it) {
+          return (Number(s.items[String(it.ItemId)]) || 0) >= Number(it.ItemNum);
+        });
+        if (!afford) break;
+        cost.forEach(function (it) {
+          const key = String(it.ItemId);
+          const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
+          if (left > 0) s.items[key] = left; else delete s.items[key];
+          progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
+        });
+        curLv += 1;
+        g.level = curLv;
         added += 1;
       }
       if (added > 0) {
@@ -13630,7 +13645,7 @@ const explicit = {
           progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
         });
         const nextUid = (s.gears || []).reduce(function (m, g) { return Math.max(m, g.uid); }, 0) + 1;
-        s.gears.push({ uid: nextUid, cfgId: cfgId, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
+        s.gears.push({ uid: nextUid, cfgId: cfgId, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
         store.save();
       }
     }

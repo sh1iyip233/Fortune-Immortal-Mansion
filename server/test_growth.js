@@ -12,6 +12,9 @@
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
+const config = require("./lib/config");
+const fs = require("fs");
+const path = require("path");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -32,7 +35,8 @@ store.runWithSave(saveKey, function () {
   // 测试用资源与弟子（真实游戏里通过主线/任务获得）。
   s.items = Object.assign({}, s.items, {
     2: 100000, 3: 100000, 14: 100, 41: 1000, 39: 1000, 70: 1000,
-    1403: 20, 1203: 20, 1424: 20, 1301: 100000, 1501: 100000, 1901: 1000, 80001: 100000, 85: 1000, 952001: 100
+    1403: 20, 1203: 20, 1424: 20, 1301: 100000, 1501: 100000, 1901: 1000, 80001: 100000, 85: 1000, 952001: 100,
+    63: 30, 64: 30, 65: 400, 66: 30, 67: 30, 71: 5000, 6: 20000, 84: 10
   });
   s.apprentices = [
     { id: 2001, configId: 1, name: "弟子甲", realm: 1001, exp: 0, age: 18, lifetime: 100, deathTime: now + 1000000000, buildingId: 0, createTime: now, potential: 0, produce: 0, manage: 0, outdoor: 0, ability: 0, species: 1, attrs: [11] },
@@ -232,18 +236,208 @@ store.runWithSave(saveKey, function () {
 
   // ================= 装备 / 法宝 / 至宝 =================
   const gUid = s.gears[0].uid;
+  // ---- 仙友装备 0 基等级与配置驱动强化 ----
+  const starterGear = s.gears.find(function (g) { return g.uid === gUid; });
+  assert(starterGear && Number(starterGear.level) === 0, "starter gear level should start at 0");
+  const before201 = { i71: Number(s.items["71"]) || 0, i6: Number(s.items["6"]) || 0 };
+  r = call("CSFairyGearEnhReq", { GearUid: gUid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 0, "700201 (group 201 maxLevel=0) must not be enhanceable");
+  assert((Number(s.items["71"]) || 0) === before201.i71 && (Number(s.items["6"]) || 0) === before201.i6, "700201 enhance must not consume items");
   r = call("CSGearEnhanceReq", { GearUid: gUid, Materials: [], Items: { 3: 10 } });
-  assert(first(r).Gear.ForgeLevel >= 2, "gear enhance");
+  assert(first(r).Gear.ForgeLevel === 1, "gear enhance should go 0 -> 1, got " + first(r).Gear.ForgeLevel);
   r = call("CSGearForgeReq", { GearUid: gUid, Materials: [] });
   assert(Number(s.gears.find(function (g) { return g.uid === gUid; }).stage) >= 1, "gear forge");
   r = call("CSGearLockReq", { GearUid: gUid, Lock: true });
   r = call("CSGearReforgeReq", { GearUid: gUid, Enhance: true, Forge: true });
-  assert(Number(first(r).Gear.ForgeLevel) === 1, "gear reforge");
+  assert(Number(first(r).Gear.ForgeLevel) === 0, "gear reforge should reset to 0, got " + first(r).Gear.ForgeLevel);
 
+  // 打造 700301（enhanceGroup=301）后验证 0→1→2→3 配置扣费、上限 15 与属性行。
+  const beforeCraftCount = (s.gears || []).length;
+  const before65 = Number(s.items["65"]) || 0;
+  r = call("CSFairyGearCraftReq", { CfgId: 700301 });
+  const craftList = find(r, "SCFairyGearListResp");
+  assert(craftList && craftList.obj.Gears.length === beforeCraftCount + 1, "craft 700301 failed");
+  assert((Number(s.items["65"]) || 0) === before65 - 40, "craft 700301 should consume 65x40");
+  const crafted = s.gears[s.gears.length - 1];
+  assert(Number(crafted.cfgId) === 700301 && Number(crafted.level) === 0, "crafted 700301 must start at level 0");
+  assert(Number((craftList.obj.Gears.find(function (g) { return Number(g.Uid) === Number(crafted.uid); }) || {}).Level) === 0, "crafted gear response Level must be 0");
+  s.items["71"] = 5000;
+  s.items["6"] = 20000;
+  const before3Enh = Number(s.items["3"]) || 0;
+  const spent71Before = Number((s.counters.itemSpent || {})["71"]) || 0;
+  const spent6Before = Number((s.counters.itemSpent || {})["6"]) || 0;
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 1, "700301 enhance should go 0 -> 1");
+  assert(Number(s.items["71"]) === 4950 && Number(s.items["6"]) === 18750, "700301 enhance 0->1 cost should be 71x50 + 6x1250, items=" + s.items["71"] + "/" + s.items["6"]);
+  assert(Number(s.items["3"]) === before3Enh, "700301 enhance must not consume item 3");
+  assert((Number((s.counters.itemSpent || {})["71"]) || 0) === spent71Before + 50 && (Number((s.counters.itemSpent || {})["6"]) || 0) === spent6Before + 1250, "700301 enhance itemSpent counters mismatch");
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 2 && Number(s.items["71"]) === 4900 && Number(s.items["6"]) === 17500, "700301 enhance 1->2 cost should be 71x50 + 6x1250");
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 3 && Number(s.items["71"]) === 4850 && Number(s.items["6"]) === 16250, "700301 enhance 2->3 cost should be row2 71x50 + 6x1250");
+  const enhAt3 = first(r).Gear;
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 4 && Number(s.items["71"]) === 4750 && Number(s.items["6"]) === 13750, "700301 enhance 3->4 cost should be row3 71x100 + 6x2500");
+  s.items["71"] = 49;
+  s.items["6"] = 10000;
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 4 && Number(s.items["71"]) === 49 && Number(s.items["6"]) === 10000, "700301 enhance insufficient must not level or consume");
+  crafted.level = 14;
+  s.items["71"] = 1000;
+  s.items["6"] = 10000;
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 5 });
+  assert(Number(first(r).Gear.Level) === 15 && Number(s.items["71"]) === 850 && Number(s.items["6"]) === 6250, "700301 enhance 14->15 should consume row14 71x150 + 6x3750 and cap at 15");
+  r = call("CSFairyGearEnhReq", { GearUid: crafted.uid, AddLv: 1 });
+  assert(Number(first(r).Gear.Level) === 15 && Number(s.items["71"]) === 850 && Number(s.items["6"]) === 6250, "700301 at max level 15 must not consume or level");
+  const enh301 = config.table("fairygear_tbfairygearenhance").filter(function (r2) { return Number(r2.groupid) === 301; });
+  const row3c = enh301.find(function (r2) { return Number(r2.level) === 3; });
+  const expProps3 = {};
+  (row3c.attr || []).forEach(function (p) { expProps3[Number(p[0])] = Number(p[1]); });
+  assert(enhAt3 && enhAt3.Attrs && Number(enhAt3.Attrs.Props["22002"]) === Number(expProps3["22002"]) && Number(enhAt3.Attrs.Props["23002"]) === Number(expProps3["23002"]), "gear level 3 attrs must read enhance row level=3: " + JSON.stringify(enhAt3 && enhAt3.Attrs));
+  const before3Dis = Number(s.items["3"]) || 0;
+  r = call("CSFairyGearDisassembleReq", { GearUid: [crafted.uid] });
+  assert((Number(s.items["3"]) || 0) === before3Dis + Math.max(50, 15 * 30), "gear disassemble level15 should refund 450 lingshi");
+
+  // ---- 百炼坊材料转化（fairygear_tbfairygearmaterial 63..67）----
+  s.items["63"] = 20; s.items["64"] = 20; s.items["65"] = 20; s.items["66"] = 20; s.items["67"] = 20;
+  const before67Spent = Number((s.counters.itemSpent || {})["67"]) || 0;
+  r = call("CSFairyMatAssembleReq", { CfgId: 67, Num: 4 });
+  let matResp = find(r, "SCFairyMatAssembleResp");
+  assert(matResp && matResp.obj.Items.length === 1 && Number(matResp.obj.Items[0].ItemId) === 66 && Number(matResp.obj.Items[0].ItemNum) === 1, "mat assemble 67x4 -> 66x1 items mismatch");
+  assert(Number(s.items["67"]) === 16 && Number(s.items["66"]) === 21, "mat assemble 67x4 inventory mismatch");
+  assert(find(r, "SCItemListResp"), "mat assemble must push SCItemListResp");
+  assert(!find(r, "SCFairyQuery"), "mat assemble must not push SCFairyQuery");
+  assert((Number((s.counters.itemSpent || {})["67"]) || 0) === before67Spent + 4, "mat assemble must track itemSpent 67");
+  // 非 4 倍数向下取整：Num=6 只消耗 4 产 1。
+  r = call("CSFairyMatAssembleReq", { CfgId: 67, Num: 6 });
+  matResp = find(r, "SCFairyMatAssembleResp");
+  assert(matResp.obj.Items.length === 1 && Number(matResp.obj.Items[0].ItemNum) === 1 && Number(s.items["67"]) === 12, "mat assemble Num=6 should floor to 4 consumed");
+  // 数量不足 / 品质 5 不可合成，拒绝且不扣。
+  r = call("CSFairyMatAssembleReq", { CfgId: 67, Num: 16 });
+  assert(find(r, "SCFairyMatAssembleResp").obj.Items.length === 0 && Number(s.items["67"]) === 12, "mat assemble insufficient must reject");
+  r = call("CSFairyMatAssembleReq", { CfgId: 63, Num: 4 });
+  assert(find(r, "SCFairyMatAssembleResp").obj.Items.length === 0 && Number(s.items["63"]) === 20, "mat assemble quality 5 must reject");
+  // 4:1 正向链 67->66->65->64->63。
+  s.items["63"] = 20; s.items["64"] = 20; s.items["65"] = 20; s.items["66"] = 20; s.items["67"] = 20;
+  r = call("CSFairyMatAssembleReq", { CfgId: 67, Num: 8 });
+  assert(Number(find(r, "SCFairyMatAssembleResp").obj.Items[0].ItemNum) === 2 && Number(s.items["67"]) === 12 && Number(s.items["66"]) === 22, "chain 67x8 -> 66x2");
+  r = call("CSFairyMatAssembleReq", { CfgId: 66, Num: 16 });
+  assert(Number(find(r, "SCFairyMatAssembleResp").obj.Items[0].ItemNum) === 4 && Number(s.items["66"]) === 6 && Number(s.items["65"]) === 24, "chain 66x16 -> 65x4");
+  r = call("CSFairyMatAssembleReq", { CfgId: 65, Num: 20 });
+  assert(Number(find(r, "SCFairyMatAssembleResp").obj.Items[0].ItemNum) === 5 && Number(s.items["65"]) === 4 && Number(s.items["64"]) === 25, "chain 65x20 -> 64x5");
+  r = call("CSFairyMatAssembleReq", { CfgId: 64, Num: 24 });
+  assert(Number(find(r, "SCFairyMatAssembleResp").obj.Items[0].ItemNum) === 6 && Number(s.items["64"]) === 1 && Number(s.items["63"]) === 26, "chain 64x24 -> 63x6");
+  // 反向 1:4 分解链 63->64->65->66->67。
+  s.items["63"] = 2; s.items["64"] = 1; s.items["65"] = 1; s.items["66"] = 1; s.items["67"] = 0;
+  r = call("CSFairyMatDisassembleReq", { CfgId: 63, Num: 1 });
+  let disResp = find(r, "SCFairyMatDisassembleResp");
+  assert(disResp && disResp.obj.Items.length === 1 && Number(disResp.obj.Items[0].ItemId) === 64 && Number(disResp.obj.Items[0].ItemNum) === 4, "mat disassemble 63x1 -> 64x4 items mismatch");
+  assert(Number(s.items["63"]) === 1 && Number(s.items["64"]) === 5, "mat disassemble 63x1 inventory mismatch");
+  assert(find(r, "SCItemListResp") && !find(r, "SCFairyQuery"), "mat disassemble must push item list only");
+  r = call("CSFairyMatDisassembleReq", { CfgId: 64, Num: 1 });
+  assert(Number(find(r, "SCFairyMatDisassembleResp").obj.Items[0].ItemNum) === 4 && Number(s.items["64"]) === 4 && Number(s.items["65"]) === 5, "chain disassemble 64x1 -> 65x4");
+  r = call("CSFairyMatDisassembleReq", { CfgId: 65, Num: 1 });
+  assert(Number(s.items["65"]) === 4 && Number(s.items["66"]) === 5, "chain disassemble 65x1 -> 66x4");
+  r = call("CSFairyMatDisassembleReq", { CfgId: 66, Num: 1 });
+  assert(Number(s.items["66"]) === 4 && Number(s.items["67"]) === 4, "chain disassemble 66x1 -> 67x4");
+  r = call("CSFairyMatDisassembleReq", { CfgId: 67, Num: 1 });
+  assert(find(r, "SCFairyMatDisassembleResp").obj.Items.length === 0 && Number(s.items["67"]) === 4, "mat disassemble quality 1 must reject");
+  r = call("CSFairyMatDisassembleReq", { CfgId: 63, Num: 5 });
+  assert(find(r, "SCFairyMatDisassembleResp").obj.Items.length === 0 && Number(s.items["63"]) === 1, "mat disassemble insufficient must reject");
+  // 保留仙友碎片 fallback（传仙友 CfgId 时仍走原逻辑并推 SCFairyQuery）。
+  const fbFairy = config.table("character_tbfairy").find(function (x) {
+    return Number(x.id) > 0 && Number(x.debris_id) > 0 && Number(x.debris_num) > 0;
+  });
+  if (fbFairy) {
+    s.items[String(fbFairy.debris_id)] = Math.max(Number(s.items[String(fbFairy.debris_id)]) || 0, Number(fbFairy.debris_num));
+    r = call("CSFairyMatAssembleReq", { CfgId: Number(fbFairy.id), Num: 1 });
+    assert(find(r, "SCFairyMatAssembleResp") && find(r, "SCFairyQuery"), "legacy fairy debris assemble fallback must stay intact");
+  }
+
+  // ---- 本命法宝登录/请求契约 ----
   r = call("CSFaBaoInfoReq", { RoleId: s.player.roleId });
-  assert(Number(first(r).FaBao.CfgId) === 100001, "fabao info");
+  let fb = first(r);
+  assert(Number(fb.FaBao.CfgId) === 100001 && Number(fb.FaBao.Schedule) === 0, "fabao info default cfg/schedule mismatch: " + JSON.stringify(fb.FaBao));
+  assert(Array.isArray(fb.FaBaoDiamondList), "fabao info FaBaoDiamondList must be array");
+  assert(Number(fb.Attrs.Props["21002"]) === 216 && Number(fb.Attrs.Props["22002"]) === 25 && Number(fb.Attrs.Props["23002"]) === 1, "fabao info attrs mismatch: " + JSON.stringify(fb.Attrs));
+  assert(fb.AttrDetails && fb.AttrDetails["1"] && Number(fb.AttrDetails["1"].Props["21002"]) === 216, "fabao info AttrDetails[1] mismatch");
+  assert(fb.AttrToFairyRate && Number(fb.AttrToFairyRate["21002"]) === 1000 && Number(fb.AttrToFairyRate["22002"]) === 1000 && Number(fb.AttrToFairyRate["23002"]) === 1000, "fabao AttrToFairyRate must be object map: " + JSON.stringify(fb.AttrToFairyRate));
+  assert(Object.keys(fb.Skins || {}).length === 7 && fb.Skins["1"] && fb.Skins["1"].IsOwned === true && fb.Skins["2"] && fb.Skins["2"].IsOwned === false, "fabao skin ownership mismatch");
+  r = call("CSFaBaoSwitchSkinReq", { SkinId: 2 });
+  assert(Number(first(r).FaBao.SkinInUse) === 0, "fabao switch to unowned skin 2 must be rejected");
+  r = call("CSFaBaoSwitchSkinReq", { SkinId: 1 });
+  assert(Number(first(r).FaBao.SkinInUse) === 1, "fabao default skin 1 should be owned and switchable");
+  let fbInfo = find(r, "SCFaBaoInfoResp");
+  assert(fbInfo && fbInfo.obj.Skins["1"].IsOwned === true && fbInfo.obj.AttrDetails["1"] && fbInfo.obj.AttrToFairyRate["21002"] !== undefined, "fabao switch must push full SCFaBaoInfoResp");
+  // 升级 100001 -> 100002 需 85x100；不足不升级不扣费。
+  s.items["85"] = 99;
   r = call("CSFaBaoUpgradeReq", { RoleId: s.player.roleId });
-  assert(Number(first(r).FaBao.CfgId) === 100002, "fabao upgrade");
+  assert(Number(first(r).FaBao.CfgId) === 100001 && Number(s.items["85"]) === 99, "fabao upgrade must reject when 85 insufficient");
+  s.items["85"] = 1000;
+  r = call("CSFaBaoUpgradeReq", { RoleId: s.player.roleId });
+  assert(Number(first(r).FaBao.CfgId) === 100002 && Number(s.items["85"]) === 900, "fabao upgrade 100001->100002 should consume 85x100");
+  fbInfo = find(r, "SCFaBaoInfoResp");
+  assert(fbInfo && Number(fbInfo.obj.Attrs.Props["21002"]) === 657 && fbInfo.obj.AttrDetails["1"] && Number(fbInfo.obj.AttrDetails["1"].Props["21002"]) === 657 && Number(fbInfo.obj.AttrToFairyRate["21002"]) === 1000, "fabao upgrade SCFaBaoInfoResp full fields mismatch");
+  // 法宝满阶（100002 schedule=2）时主角突破应推进到下一 stage 首行（100003, schedule=0）并推 SCFaBaoInfoResp。
+  s.fabao.cfgId = 100002;
+  s.fabao.schedule = 2;
+  const realmBeforeBreak = Number(s.player.realm);
+  r = call("CSRoleRealmUpReq", {});
+  assert(Number(s.player.realm) === realmBeforeBreak + 1, "role realm up for fabao breakthrough failed");
+  const fbBreakInfo = find(r, "SCFaBaoInfoResp");
+  assert(fbBreakInfo && Number(fbBreakInfo.obj.FaBao.CfgId) === 100003 && Number(fbBreakInfo.obj.FaBao.Schedule) === 0, "fabao breakthrough should advance 100002 -> 100003 schedule 0, got " + JSON.stringify(fbBreakInfo && fbBreakInfo.obj.FaBao));
+  // 未满阶时普通境界突破不得推进法宝。
+  s.fabao.cfgId = 100001;
+  s.fabao.schedule = 0;
+  const realmBeforeBreak2 = Number(s.player.realm);
+  r = call("CSRoleRealmUpReq", {});
+  assert(Number(s.player.realm) === realmBeforeBreak2 + 1 && Number(s.fabao.cfgId) === 100001 && Number(s.fabao.schedule) === 0, "fabao must not advance when current stage is not max");
+  // stage_cost：100010 cost=85x100 + stage_cost=84x2；任一不足都不升级不扣费。
+  s.fabao.cfgId = 100010;
+  s.fabao.schedule = 5;
+  s.items["85"] = 100;
+  s.items["84"] = 1;
+  r = call("CSFaBaoUpgradeReq", { RoleId: s.player.roleId });
+  assert(Number(first(r).FaBao.CfgId) === 100010 && Number(s.items["85"]) === 100 && Number(s.items["84"]) === 1, "fabao upgrade must reject when stage_cost 84 insufficient");
+  s.items["84"] = 2;
+  r = call("CSFaBaoUpgradeReq", { RoleId: s.player.roleId });
+  assert(Number(first(r).FaBao.CfgId) === 100011 && (Number(s.items["85"]) || 0) === 0 && (Number(s.items["84"]) || 0) === 0, "fabao upgrade 100010->100011 should consume cost+stage_cost");
+  // 已满阶（100250 next_id=0）不再升级也不扣费。
+  s.fabao.cfgId = 100250;
+  s.fabao.schedule = 5;
+  s.items["85"] = 100;
+  r = call("CSFaBaoUpgradeReq", { RoleId: s.player.roleId });
+  assert(Number(first(r).FaBao.CfgId) === 100250 && Number(s.items["85"]) === 100, "max fabao must not upgrade or consume");
+
+  // ---- 旧存档一次性 0 基迁移（1 基 level4 -> 0 基 level3，属性行不变）----
+  const oldKey = "u_" + (930000000 + Math.floor(Math.random() * 9000000)) + "_s_1";
+  const oldPath = store.savePathFor(oldKey);
+  fs.mkdirSync(path.dirname(oldPath), { recursive: true });
+  const row201 = config.table("fairygear_tbfairygearenhance").find(function (r2) { return Number(r2.groupid) === 201 && Number(r2.level) === 0; });
+  fs.writeFileSync(oldPath, JSON.stringify({
+    version: 2,
+    player: { userId: Number(oldKey.split("_")[1]), roleId: 10001, serverId: 1, name: "旧档迁移", realm: 1, level: 1 },
+    items: {},
+    gears: [
+      { uid: 1, cfgId: 700301, level: 4, star: 0, stage: 0, fairyCfgId: 0 },
+      { uid: 2, cfgId: 700201, level: 1, star: 0, stage: 0, fairyCfgId: 0 }
+    ]
+  }), "utf8");
+  const oldState = store.loadSave(oldKey, { userId: Number(oldKey.split("_")[1]), serverId: 1, roleId: 10001, name: "旧档迁移" });
+  assert(oldState.gearLevelZeroBased === true, "old save migration flag gearLevelZeroBased missing");
+  assert(Number(oldState.gears[0].level) === 3 && Number(oldState.gears[1].level) === 0, "old save gear levels should migrate 4->3 and 1->0: " + JSON.stringify(oldState.gears.map(function (g) { return g.level; })));
+  const migResps = store.runWithSave(oldKey, function () {
+    return handlers.handle(ctx, { name: "CSFairyGearListReq", body: {} });
+  });
+  const migList = migResps.find(function (x) { return x.name === "SCFairyGearListResp"; });
+  const migG301 = migList && migList.obj.Gears.find(function (g) { return Number(g.Uid) === 1; });
+  const migG201 = migList && migList.obj.Gears.find(function (g) { return Number(g.Uid) === 2; });
+  assert(migG301 && Number(migG301.Level) === 3 && Number(migG301.Attrs.Props["22002"]) === Number(expProps3["22002"]) && Number(migG301.Attrs.Props["23002"]) === Number(expProps3["23002"]), "migrated 700301 level3 attrs should remain row3: " + JSON.stringify(migG301));
+  const exp201 = {};
+  (row201.attr || []).forEach(function (p) { exp201[Number(p[0])] = Number(p[1]); });
+  assert(migG201 && Number(migG201.Level) === 0 && Number(migG201.Attrs.Props["22002"]) === Number(exp201["22002"]) && Number(migG201.Attrs.Props["23002"]) === Number(exp201["23002"]), "migrated 700201 level0 should use row0 attrs: " + JSON.stringify(migG201));
+  try { fs.unlinkSync(oldPath); } catch (e) {}
+
   r = call("CSFaBaoDiamondUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
   r = call("CSFaBaoDiamondPromoteReq", { DiamondType: 1, CostDiamonds: {} });
   r = call("CSFaBaoSelectedDiamondReq", { RoleId: s.player.roleId, CfgIds: [1] });
@@ -255,6 +449,17 @@ store.runWithSave(saveKey, function () {
   assert(first(r).IsSucceed === true, "fabao refine skin");
   r = call("CSFaBaoChangeNameReq", { SkinId: 1, NickName: "玄天" });
   assert(first(r).SkinData.SkinNickName === "玄天", "fabao skin name");
+  // 二次改名消耗 TbConstant.fabao_rename_cost（灵玉 2×200）；不足或超长拒绝且不改名不扣费。
+  const lyBeforeRename2 = Number(s.items["2"]) || 0;
+  r = call("CSFaBaoChangeNameReq", { SkinId: 1, NickName: "玄天剑" });
+  assert(first(r).ErrCode === 0 && first(r).SkinData.SkinNickName === "玄天剑" && Number(first(r).SkinData.NameChangeCnt) === 2, "second fabao rename failed");
+  assert(Number(s.items["2"]) === lyBeforeRename2 - 200, "second fabao rename should consume 2x200 lingyu, got " + s.items["2"] + " from " + lyBeforeRename2);
+  s.items["2"] = 199;
+  r = call("CSFaBaoChangeNameReq", { SkinId: 1, NickName: "玄天剑二" });
+  assert(first(r).ErrCode !== 0 && first(r).SkinData.SkinNickName === "玄天剑" && Number(s.items["2"]) === 199, "rename insufficient lingyu must reject without change/charge");
+  s.items["2"] = lyBeforeRename2 - 200;
+  r = call("CSFaBaoChangeNameReq", { SkinId: 1, NickName: "七个字的法宝名" });
+  assert(first(r).ErrCode !== 0 && first(r).SkinData.SkinNickName === "玄天剑", "rename over max length should reject");
   r = call("CSFaBaoSwitchSkinReq", { SkinId: 1 });
   assert(Number(first(r).FaBao.SkinInUse) === 1, "fabao switch skin");
   r = call("CSFaBaoStartRefineSkinReq", { SkinId: 2 });

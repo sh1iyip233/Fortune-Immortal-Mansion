@@ -158,8 +158,10 @@ function defaultFairies() {
 
 function defaultGears() {
   // Four starter gear pieces (slots 1..4) are part of the opening kit.
+  // Gear enhance levels are 0-based to match fairygear_tbfairygearenhance rows
+  // and the client FairyGearVO.Enhance lookup.
   return [700201, 700202, 700203, 700204].map(function (cfgId, i) {
-    return { uid: i + 1, cfgId: cfgId, level: 1, star: 0, stage: 0, fairyCfgId: 0 };
+    return { uid: i + 1, cfgId: cfgId, level: 0, star: 0, stage: 0, fairyCfgId: 0 };
   });
 }
 
@@ -561,6 +563,17 @@ function normalizeState(state, opts) {
 
   if (!Array.isArray(state.fairies)) state.fairies = sb ? defaultFairies() : [];
   if (!Array.isArray(state.gears)) state.gears = sb ? defaultGears() : [];
+  // One-time migration: gear enhance levels moved from 1-based (starter 1,
+  // first enhance 2) to the client's 0-based row index (starter 0, first
+  // enhance 1). Old saves with level 4 become 3 and keep the same attr row.
+  if (!state.gearLevelZeroBased) {
+    state.gears.forEach(function (g) {
+      if (!g || typeof g !== "object") return;
+      const lv = Number.isFinite(Number(g.level)) ? Number(g.level) : 1;
+      g.level = Math.max(0, lv - 1);
+    });
+    state.gearLevelZeroBased = true;
+  }
   if (!Array.isArray(state.artifacts)) state.artifacts = sb ? defaultArtifacts() : [];
   if (!Array.isArray(state.pets)) state.pets = sb ? defaultPets(now) : [];
   if (!Array.isArray(state.apprentices)) state.apprentices = sb ? defaultApprentices(now) : [];

@@ -5,9 +5,14 @@ module.exports = function createEquipHandlers(api, C) {
   const store = C.store;
   const num = C.num;
 
+  function gearLevel(g) {
+    const n = Number(g && g.level);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  }
+
   function gear3Obj(g) {
     const list = api.gear3ListObj({ gears: [g] });
-    return list[0] || { Uid: num(g.uid), CfgId: num(g.cfgId), Exp: 0, ForgeLevel: num(g.level, 1), Locked: false, FairyCfgId: num(g.fairyCfgId), Combat: 0 };
+    return list[0] || { Uid: num(g.uid), CfgId: num(g.cfgId), Exp: 0, ForgeLevel: gearLevel(g), Locked: false, FairyCfgId: num(g.fairyCfgId), Combat: 0 };
   }
 
   function consumeEnhanceInputs(s, body, materials, targetGear) {
@@ -40,10 +45,13 @@ module.exports = function createEquipHandlers(api, C) {
     const f = C.fabaoState(s);
     return {
       CfgId: num(f.cfgId, 100001),
-      Schedule: num(f.schedule, 2),
+      Schedule: num(f.schedule, 0),
       SkinInUse: num(f.skinInUse),
       RefineCntLeft: num(f.refineCntLeft)
     };
+  }
+  function isDefaultSkin(skinId) {
+    return num(skinId) === 0 || num(skinId) === 1;
   }
   function skinState(s, skinId) {
     const f = C.fabaoState(s);
@@ -53,7 +61,7 @@ module.exports = function createEquipHandlers(api, C) {
       f.skins[key] = {
         skinId: num(skinId),
         nickName: row ? (row.name || "") : "",
-        owned: num(skinId) === 0,
+        owned: isDefaultSkin(skinId),
         successRate: 100,
         refineTimes: 0,
         refineEndTS: 0,
@@ -61,13 +69,14 @@ module.exports = function createEquipHandlers(api, C) {
         refineSuccessCnt: 0
       };
     }
+    if (isDefaultSkin(skinId)) f.skins[key].owned = true;
     return f.skins[key];
   }
   function skinObj(sk) {
     return {
       SkinId: num(sk.skinId),
       SkinNickName: sk.nickName || "",
-      IsOwned: !!sk.owned,
+      IsOwned: isDefaultSkin(sk.skinId) || !!sk.owned,
       SuccessRate: num(sk.successRate, 100),
       RefineTimes: num(sk.refineTimes),
       RefineEndTS: num(sk.refineEndTS),
@@ -96,7 +105,35 @@ module.exports = function createEquipHandlers(api, C) {
       if (Array.isArray(p) && num(p[0]) > 0) props[num(p[0])] = num(p[1]);
     });
     const details = {};
-    return { props: props, details: details, rate: (row && row.attr_to_fairy_rate) || {} };
+    // attr_to_fairy_rate 在配置里是 [[attrId, rate], ...] 数组，proto 字段是
+    // map<int32,int64>，必须转换为对象 map，否则客户端查不到率值。
+    const rate = {};
+    const rawRate = row && row.attr_to_fairy_rate;
+    if (Array.isArray(rawRate)) {
+      rawRate.forEach(function (p) {
+        if (Array.isArray(p) && num(p[0]) > 0) rate[num(p[0])] = num(p[1]);
+      });
+    } else if (rawRate && typeof rawRate === "object") {
+      Object.keys(rawRate).forEach(function (k) {
+        if (num(k) > 0) rate[num(k)] = num(rawRate[k]);
+      });
+    }
+    return { props: props, details: details, rate: rate };
+  }
+  function faBaoInfoObj(s) {
+    const f = C.fabaoState(s);
+    const attrs = faBaoAttrs(s);
+    const detailMap = {};
+    detailMap[1] = { Props: attrs.props };
+    return {
+      RoleId: num(s.player && s.player.roleId),
+      FaBao: faBaoStruct(s),
+      FaBaoDiamondList: diamondListObj(f),
+      Attrs: { Props: attrs.props },
+      AttrDetails: detailMap,
+      Skins: allSkins(s),
+      AttrToFairyRate: attrs.rate
+    };
   }
 
   // ---------- ZhiBao helpers ----------
@@ -192,7 +229,7 @@ module.exports = function createEquipHandlers(api, C) {
           if (!hasInput) {
             if (C.hasItem(s, 3, 50)) C.consumeItem(s, 3, 50);
           }
-          g.level = num(g.level, 1) + 1;
+          g.level = gearLevel(g) + 1;
           api.evaluateTasks(s);
           store.save();
         }
@@ -246,9 +283,9 @@ module.exports = function createEquipHandlers(api, C) {
           const enhance = !!body.Enhance;
           const forge = !!body.Forge;
           if (enhance) {
-            const lv = num(g.level, 1);
-            g.level = 1;
-            const back = Math.max(0, lv - 1) * 25;
+            const lv = gearLevel(g);
+            g.level = 0;
+            const back = lv * 25;
             if (back > 0) C.grantItems(s, [{ ItemId: 3, ItemNum: back }], items);
           }
           if (forge) {
@@ -271,22 +308,7 @@ module.exports = function createEquipHandlers(api, C) {
       // ================= 本命法宝 =================
       CSFaBaoInfoReq: function (ctx, body) {
         const s = store.get();
-        const f = C.fabaoState(s);
-        const attrs = faBaoAttrs(s);
-        const detailMap = {};
-        detailMap[1] = { Props: attrs.props };
-        return [{
-          name: "SCFaBaoInfoResp",
-          obj: {
-            RoleId: s.player.roleId,
-            FaBao: faBaoStruct(s),
-            FaBaoDiamondList: diamondListObj(f),
-            Attrs: { Props: attrs.props },
-            AttrDetails: detailMap,
-            Skins: allSkins(s),
-            AttrToFairyRate: attrs.rate
-          }
-        }];
+        return [{ name: "SCFaBaoInfoResp", obj: faBaoInfoObj(s) }];
       },
 
       CSFaBaoUpgradeReq: function (ctx, body) {
@@ -296,15 +318,17 @@ module.exports = function createEquipHandlers(api, C) {
         let upgraded = false;
         if (cur) {
           const next = cur.next_id ? faBaoRowById(cur.next_id) : null;
-          const costs = C.pairListToItems(cur.cost);
+          const merged = {};
+          C.pairListToItems(cur.cost || []).concat(C.pairListToItems(cur.stage_cost || [])).forEach(function (it) {
+            if (it.ItemId > 0 && it.ItemNum > 0) merged[it.ItemId] = (merged[it.ItemId] || 0) + it.ItemNum;
+          });
+          const costs = Object.keys(merged).map(function (k) { return { ItemId: num(k), ItemNum: merged[k] }; });
           const affordable = costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); });
-          if (affordable) costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
-          if (next) {
+          if (next && costs.length && affordable) {
+            costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
             f.cfgId = num(next.id);
-            f.schedule = num(next.schedule, num(f.schedule) + 1);
+            f.schedule = num(next.schedule, num(f.schedule, 0) + 1);
             upgraded = true;
-          } else if (!faBaoRowById(num(f.cfgId) + 1)) {
-            // 已是最高阶，保持原样。
           }
           if (upgraded) {
             api.evaluateTasks(s);
@@ -313,7 +337,7 @@ module.exports = function createEquipHandlers(api, C) {
         }
         return [
           { name: "SCFaBaoUpgradeResp", obj: { RoleId: s.player.roleId, FaBao: faBaoStruct(s), IsCritical: false } },
-          { name: "SCFaBaoInfoResp", obj: { RoleId: s.player.roleId, FaBao: faBaoStruct(s), FaBaoDiamondList: diamondListObj(f), Attrs: { Props: faBaoAttrs(s).props }, AttrDetails: {}, Skins: allSkins(s), AttrToFairyRate: faBaoAttrs(s).rate } },
+          { name: "SCFaBaoInfoResp", obj: faBaoInfoObj(s) },
           api.itemListPush(s)
         ];
       },
@@ -371,7 +395,7 @@ module.exports = function createEquipHandlers(api, C) {
         store.save();
         return [
           { name: "SCFaBaoDiamondAutoComposeResp", obj: {} },
-          { name: "SCFaBaoInfoResp", obj: { RoleId: s.player.roleId, FaBao: faBaoStruct(s), FaBaoDiamondList: diamondListObj(f), Attrs: { Props: faBaoAttrs(s).props }, AttrDetails: {}, Skins: allSkins(s), AttrToFairyRate: faBaoAttrs(s).rate } }
+          { name: "SCFaBaoInfoResp", obj: faBaoInfoObj(s) }
         ];
       },
 
@@ -430,12 +454,25 @@ module.exports = function createEquipHandlers(api, C) {
       CSFaBaoChangeNameReq: function (ctx, body) {
         const s = store.get();
         const sk = skinState(s, num(body && body.SkinId) || 1);
-        const nick = String((body && body.NickName) || "").slice(0, 16);
-        if (nick) {
-          sk.nickName = nick;
-          sk.nameChangeCnt = num(sk.nameChangeCnt) + 1;
-          store.save();
+        const nick = String((body && body.NickName) || "").trim();
+        const constRows = C.table("constant_tbconstant");
+        const constRow = (Array.isArray(constRows) ? constRows[0] : constRows) || {};
+        const maxLen = Math.max(1, num(constRow.fabao_rename_length, 6));
+        if (!nick || nick.length > maxLen) {
+          return [{ name: "SCFaBaoChangeNameResp", obj: { SkinData: skinObj(sk), ErrCode: 1 } }];
         }
+        const cnt = num(sk.nameChangeCnt);
+        if (cnt > 0) {
+          const renameCosts = C.pairListToItems(constRow.fabao_rename_cost || []);
+          const affordable = renameCosts.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); });
+          if (!affordable) {
+            return [{ name: "SCFaBaoChangeNameResp", obj: { SkinData: skinObj(sk), ErrCode: 2 } }];
+          }
+          renameCosts.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+        }
+        sk.nickName = nick;
+        sk.nameChangeCnt = cnt + 1;
+        store.save();
         return [{ name: "SCFaBaoChangeNameResp", obj: { SkinData: skinObj(sk), ErrCode: 0 } }];
       },
 
@@ -443,11 +480,11 @@ module.exports = function createEquipHandlers(api, C) {
         const s = store.get();
         const f = C.fabaoState(s);
         const skinId = num(body && body.SkinId);
-        if (skinId === 0 || skinState(s, skinId).owned) f.skinInUse = skinId;
+        if (skinId === 0 || isDefaultSkin(skinId) || skinState(s, skinId).owned) f.skinInUse = skinId;
         store.save();
         return [
           { name: "SCFabaoSwitchSkinResp", obj: { FaBao: faBaoStruct(s) } },
-          { name: "SCFaBaoInfoResp", obj: { RoleId: s.player.roleId, FaBao: faBaoStruct(s), FaBaoDiamondList: diamondListObj(f), Attrs: { Props: faBaoAttrs(s).props }, AttrDetails: {}, Skins: allSkins(s), AttrToFairyRate: faBaoAttrs(s).rate } }
+          { name: "SCFaBaoInfoResp", obj: faBaoInfoObj(s) }
         ];
       },
 
@@ -619,6 +656,7 @@ module.exports = function createEquipHandlers(api, C) {
     },
     responseNames: {
       CSZhiBaoChargeEnergyReq: "SCZhiBaoEnergyUpdateResp"
-    }
+    },
+    infoObj: faBaoInfoObj
   };
 };

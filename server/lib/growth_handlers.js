@@ -40,6 +40,8 @@ function createGrowthHandlers(api) {
 
   const cultivation = modules[1];
   const alchimia = modules[2];
+  const equip = modules[5];
+  if (equip && typeof equip.infoObj === "function") api.faBaoInfoObj = equip.infoObj;
 
   // 兼容文档/旧命名里的拼写差异（真实协议名为 CSAppRealmCdSpeedUpReq）。
   if (handlers.CSAppRealmCdSpeedUpReq) {
@@ -52,6 +54,7 @@ function createGrowthHandlers(api) {
   function loginPushes(s) {
     const out = [];
     try { out.push({ name: "SCAlchimiaInfoResp", obj: alchimia.infoObj(s) }); } catch (e) {}
+    try { if (equip && typeof equip.infoObj === "function") out.push({ name: "SCFaBaoInfoResp", obj: equip.infoObj(s) }); } catch (e) {}
     try { out.push({ name: "SCPlayerPathInfoResp", obj: { PathInfo: cultivation.pathInfoObj(s) } }); } catch (e) {}
     try { out.push({ name: "SCRoleSutraListResp", obj: cultivation.sutraListObj(s) }); } catch (e) {}
     try { out.push({ name: "SCNtfVinculoInfo", obj: { VinculoMap: cultivation.vinculoMapObj(s) } }); } catch (e) {}

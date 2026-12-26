@@ -355,7 +355,10 @@ function createCommon(api) {
     if (!s.fabao || typeof s.fabao !== "object") s.fabao = {};
     const f = s.fabao;
     if (!(num(f.cfgId) > 0) || num(f.cfgId) <= 1) f.cfgId = 100001;
-    if (!f.schedule) f.schedule = 2;
+    // 客户端通过 FaBaoSt.Schedule < e.schedule 判断是否可继续祭炼；初值 0 才能
+    // 让 100001（stage1 schedule=2）显示祭炼按钮，而不是直接进入突破态。
+    if (f.schedule === undefined || f.schedule === null || f.schedule === "" || !Number.isFinite(Number(f.schedule))) f.schedule = 0;
+    else f.schedule = Number(f.schedule);
     if (!Number.isFinite(Number(f.skinInUse))) f.skinInUse = 0;
     if (!Number.isFinite(Number(f.refineCntLeft))) f.refineCntLeft = 0;
     if (!Array.isArray(f.diamonds)) f.diamonds = [];

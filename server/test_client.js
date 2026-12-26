@@ -174,6 +174,15 @@ async function main() {
   assert(loginPush("SCNotifyAllActivityInfo"), "missing SCNotifyAllActivityInfo on login");
   assert(loginPush("SCNotifyCommonEventResp"), "missing SCNotifyCommonEventResp on login");
   assert(loginPush("SCApprenticeInfo"), "missing SCApprenticeInfo on login");
+  const fbPush = loginPush("SCFaBaoInfoResp");
+  assert(fbPush && fbPush.obj, "missing SCFaBaoInfoResp on login");
+  const fb0 = fbPush.obj;
+  assert(Number(fb0.FaBao.CfgId) === 100001 && Number(fb0.FaBao.Schedule) === 0, "login SCFaBaoInfoResp default cfg/schedule mismatch: " + JSON.stringify(fb0.FaBao));
+  assert(Array.isArray(fb0.FaBaoDiamondList), "login SCFaBaoInfoResp FaBaoDiamondList must be array");
+  assert(fb0.Attrs && Number(fb0.Attrs.Props["21002"]) === 216 && Number(fb0.Attrs.Props["22002"]) === 25 && Number(fb0.Attrs.Props["23002"]) === 1, "login SCFaBaoInfoResp Attrs mismatch: " + JSON.stringify(fb0.Attrs));
+  assert(fb0.AttrDetails && fb0.AttrDetails["1"] && Number(fb0.AttrDetails["1"].Props["21002"]) === 216, "login SCFaBaoInfoResp AttrDetails[1] mismatch");
+  assert(fb0.AttrToFairyRate && Number(fb0.AttrToFairyRate["21002"]) === 1000 && Number(fb0.AttrToFairyRate["22002"]) === 1000 && Number(fb0.AttrToFairyRate["23002"]) === 1000, "login SCFaBaoInfoResp AttrToFairyRate map mismatch: " + JSON.stringify(fb0.AttrToFairyRate));
+  assert(Object.keys(fb0.Skins || {}).length === 7 && fb0.Skins["1"] && fb0.Skins["1"].IsOwned === true && fb0.Skins["2"] && fb0.Skins["2"].IsOwned === false, "login SCFaBaoInfoResp skins ownership mismatch");
 
   const buildings0 = loginPush("SCBuildingInfoV2").obj.Buildings || [];
   const bIds0 = buildings0.map(function (b) { return Number(b.Id); });
@@ -207,6 +216,30 @@ async function main() {
   const bingoInfo = await pushed(bingoClaim.cid, "SCNotifyActivityInfo");
   assert(bingoInfo && Array.isArray(bingoInfo.obj.Infos), "bingo claim missing SCNotifyActivityInfo");
   log("bingo claim ok (group 35 -> task 8310005 Received, 2x50 + 2513x1)");
+
+  // 5b) FaBao info/switch/upgrade-insufficient + gear 0-based + material convert contract over real WS.
+  const fbInfoReq = await call("CSFaBaoInfoReq", { RoleId: roleId }, "SCFaBaoInfoResp");
+  assert(Number(fbInfoReq.obj.FaBao.CfgId) === 100001 && Number(fbInfoReq.obj.FaBao.Schedule) === 0, "CSFaBaoInfoReq default cfg/schedule mismatch");
+  assert(fbInfoReq.obj.AttrDetails && fbInfoReq.obj.AttrDetails["1"] && Number(fbInfoReq.obj.AttrDetails["1"].Props["21002"]) === 216, "CSFaBaoInfoReq AttrDetails missing");
+  assert(fbInfoReq.obj.AttrToFairyRate && Number(fbInfoReq.obj.AttrToFairyRate["21002"]) === 1000, "CSFaBaoInfoReq AttrToFairyRate map missing");
+  const fbSw = await call("CSFaBaoSwitchSkinReq", { SkinId: 1 }, "SCFabaoSwitchSkinResp");
+  assert(Number(fbSw.obj.FaBao.SkinInUse) === 1, "default skin 1 should be switchable");
+  const fbUpReq = await call("CSFaBaoUpgradeReq", { RoleId: roleId }, "SCFaBaoUpgradeResp");
+  assert(Number(fbUpReq.obj.FaBao.CfgId) === 100001, "clean account without item 85 must not upgrade fabao");
+  const fbUpInfo = await pushed(fbUpReq.cid, "SCFaBaoInfoResp");
+  assert(fbUpInfo && fbUpInfo.obj.AttrDetails["1"] && Number(fbUpInfo.obj.AttrToFairyRate["21002"]) === 1000, "CSFaBaoUpgradeReq should push full SCFaBaoInfoResp");
+  const glWs = await call("CSFairyGearListReq", {}, "SCFairyGearListResp");
+  const gearsWs = glWs.obj.Gears || [];
+  assert(gearsWs.length >= 4 && Number(gearsWs[0].CfgId) === 700201 && Number(gearsWs[0].Level) === 0, "starter gear must report 0-based level 0: " + JSON.stringify(gearsWs[0]));
+  const loginItem3 = ((loginPush("SCItemListResp").obj.ItemList || []).find(function (it) { return Number(it.ItemId) === 3; }) || {}).Count || 0;
+  const enhWs = await call("CSFairyGearEnhReq", { GearUid: gearsWs[0].Uid, AddLv: 1 }, "SCFairyGearEnhResp");
+  assert(Number(enhWs.obj.Gear.Level) === 0, "starter 700201 (maxLevel 0) must not enhance");
+  const enhItemsWs = await pushed(enhWs.cid, "SCItemListResp");
+  const item3Ws = ((enhItemsWs.obj.ItemList || []).find(function (it) { return Number(it.ItemId) === 3; }) || {}).Count || 0;
+  assert(Number(item3Ws) === Number(loginItem3), "unenhanceable starter gear must not consume item 3");
+  const matWs = await call("CSFairyMatAssembleReq", { CfgId: 67, Num: 4 }, "SCFairyMatAssembleResp");
+  assert((matWs.obj.Items || []).length === 0, "clean account without material 67 must get empty Items");
+  log("fabao push/contract + 0-based gear + material convert ok");
 
   // 5) Claim first finished task (1001 Lv1 -> 32101).
   const claim = await call("CSTaskGetRewardReq", { TaskIds: [32101] }, "SCTaskGetRewardResp");

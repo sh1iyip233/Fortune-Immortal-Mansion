@@ -209,7 +209,30 @@ module.exports = function createFairyHandlers(api, C) {
       CSFairyMatAssembleReq: function (ctx, body) {
         const s = store.get();
         const cfgId = num(body && body.CfgId);
-        const count = Math.max(1, num(body && body.Num, 1));
+        const rawNum = Math.floor(num(body && body.Num));
+        // 百炼坊材料转化：CfgId 为源材料 ItemId(63..67)，Num 为消耗个数。
+        // 规则按 fairygear_tbfairygearmaterial：create_cost 个源材料合成 1 个 quality+1。
+        const matTable = C.table("fairygear_tbfairygearmaterial");
+        const matRow = matTable.find(function (r) { return num(r.id) === cfgId; }) || null;
+        if (matRow) {
+          const quality = num(matRow.quality);
+          const unit = num(matRow.create_cost);
+          const target = matTable.find(function (r) { return num(r.quality) === quality + 1 && num(r.id) > 0; }) || null;
+          let items = [];
+          if (unit > 0 && quality < 5 && target && rawNum >= unit) {
+            const need = Math.floor(rawNum / unit) * unit;
+            if (C.hasItem(s, cfgId, need) && C.consumeItem(s, cfgId, need)) {
+              items = C.grantItems(s, [{ ItemId: num(target.id), ItemNum: need / unit }]);
+              store.save();
+            }
+          }
+          return [
+            { name: "SCFairyMatAssembleResp", obj: { Items: items } },
+            api.itemListPush(s)
+          ];
+        }
+        // 兼容旧语义：传入仙友 CfgId 时仍按仙友碎片合成（无其他调用方）。
+        const count = Math.max(1, rawNum || 1);
         const row = fairyCfg(cfgId);
         if (row && num(row.debris_id) > 0) {
           const need = Math.max(1, num(row.debris_num, 10)) * count;
@@ -230,7 +253,27 @@ module.exports = function createFairyHandlers(api, C) {
       CSFairyMatDisassembleReq: function (ctx, body) {
         const s = store.get();
         const cfgId = num(body && body.CfgId);
-        const count = Math.max(1, num(body && body.Num, 1));
+        const rawNum = Math.floor(num(body && body.Num));
+        // 百炼坊材料分解：消耗 Num 个源材料，产出 Num * tanslate_item 个 quality-1。
+        const matTable = C.table("fairygear_tbfairygearmaterial");
+        const matRow = matTable.find(function (r) { return num(r.id) === cfgId; }) || null;
+        if (matRow) {
+          const quality = num(matRow.quality);
+          const ratio = num(matRow.tanslate_item);
+          const target = matTable.find(function (r) { return num(r.quality) === quality - 1 && num(r.id) > 0; }) || null;
+          let items = [];
+          const n = Math.max(1, rawNum);
+          if (ratio > 0 && quality > 1 && target && C.hasItem(s, cfgId, n) && C.consumeItem(s, cfgId, n)) {
+            items = C.grantItems(s, [{ ItemId: num(target.id), ItemNum: n * ratio }]);
+            store.save();
+          }
+          return [
+            { name: "SCFairyMatDisassembleResp", obj: { Items: items } },
+            api.itemListPush(s)
+          ];
+        }
+        // 兼容旧语义：传入仙友 CfgId 时仍按仙友分解（无其他调用方）。
+        const count = Math.max(1, rawNum || 1);
         const row = fairyCfg(cfgId);
         const idx = (s.fairies || []).findIndex(function (f) { return num(f.cfgId) === cfgId; });
         if (row && idx >= 0 && (s.fairies || []).length > 1) {
@@ -306,7 +349,7 @@ module.exports = function createFairyHandlers(api, C) {
         const rewards = [];
         s.gears = (s.gears || []).filter(function (g) {
           if (uids.indexOf(num(g.uid)) >= 0) {
-            rewards.push({ ItemId: 3, ItemNum: Math.max(50, num(g.level, 1) * 30) });
+            rewards.push({ ItemId: 3, ItemNum: Math.max(50, num(g.level, 0) * 30) });
             return false;
           }
           return true;

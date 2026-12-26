@@ -300,17 +300,25 @@ async function main() {
   await waitFor(function (f) { return f.cSerialId === idUq && f.name === "SCFairyTakeOffGear"; }, 5000);
   console.log("gear equip/unequip ok");
 
-  // 2f3) gear enhance / forge / craft
-  const idEnh = await send("CSFairyGearEnhReq", { GearUid: gearUid, AddLv: 1 });
-  const enh = await waitFor(function (f) { return f.cSerialId === idEnh && f.name === "SCFairyGearEnhResp"; }, 5000);
-  console.log("SCFairyGearEnhResp: level=" + (enh.obj.Gear ? enh.obj.Gear.Level : "?"));
-  if (!enh.obj.Gear || !(enh.obj.Gear.Level >= 2)) throw new Error("bad gear enhance");
-  const idFg = await send("CSFairyGearForgeReq", { GearUid: gearUid });
-  await waitFor(function (f) { return f.cSerialId === idFg && f.name === "SCFairyGearForgeResp"; }, 5000);
+  // 2f3) gear craft 700301 -> enhance 0->1 (configured cost 71x50 + 6x1250) -> forge
+  if (Number((gl.obj.Gears[0] || {}).Level) !== 0) throw new Error("starter gear must be 0-based level 0");
   const idCr = await send("CSFairyGearCraftReq", { CfgId: 700301 });
   const cr = await waitFor(function (f) { return f.cSerialId === idCr && f.name === "SCFairyGearCraftResp"; }, 5000);
   const crList = await waitFor(function (f) { return f.cSerialId === idCr && f.name === "SCFairyGearListResp"; }, 5000);
-  console.log("gear forge/craft ok, gears=" + (crList.obj.Gears || []).length);
+  await waitFor(function (f) { return f.cSerialId === idCr && f.name === "SCItemListResp"; }, 5000);
+  const craftedGear = (crList.obj.Gears || []).find(function (g) { return Number(g.CfgId) === 700301 && Number(g.Level) === 0; });
+  if (!craftedGear) throw new Error("bad gear craft 700301");
+  const before71 = itemCount(71);
+  const before6 = itemCount(6);
+  const idEnh = await send("CSFairyGearEnhReq", { GearUid: craftedGear.Uid, AddLv: 1 });
+  const enh = await waitFor(function (f) { return f.cSerialId === idEnh && f.name === "SCFairyGearEnhResp"; }, 5000);
+  console.log("SCFairyGearEnhResp: level=" + (enh.obj.Gear ? enh.obj.Gear.Level : "?") + " cfg=" + (enh.obj.Gear ? enh.obj.Gear.CfgId : "?"));
+  if (!enh.obj.Gear || Number(enh.obj.Gear.Level) !== 1) throw new Error("bad gear enhance 0->1");
+  await waitFor(function (f) { return f.cSerialId === idEnh && f.name === "SCItemListResp"; }, 5000);
+  if (itemCount(71) !== before71 - 50 || itemCount(6) !== before6 - 1250) throw new Error("bad gear enhance cost: 71 " + before71 + "->" + itemCount(71) + ", 6 " + before6 + "->" + itemCount(6));
+  const idFg = await send("CSFairyGearForgeReq", { GearUid: craftedGear.Uid });
+  await waitFor(function (f) { return f.cSerialId === idFg && f.name === "SCFairyGearForgeResp"; }, 5000);
+  console.log("gear craft/enhance/forge ok, gears=" + (crList.obj.Gears || []).length);
 
   // 2f4) artifact push + star up
   const art = await waitFor(function (f) { return f.cSerialId === id2 && f.name === "SCArtifactQuery"; }, 5000);

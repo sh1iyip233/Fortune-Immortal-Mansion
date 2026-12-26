@@ -134,12 +134,34 @@ module.exports = function createRoleHandlers(api, C) {
           p.pillBonus = 0;
           p.realmStage = num(p.realmStage, 1) + 1;
           const added = unlockRealmShentong(s, realmRow(nextId));
+          // 法宝突破：仅在当前法宝阶段已满级且进度达到当前行 schedule 时，
+          // 随主角境界突破推进到下一 stage 首行并清零进度，保证客户端突破后能继续祭炼。
+          const fb = C.fabaoState(s);
+          const fbRows = C.table("majorrole_tbmrolelevel");
+          const curFb = fbRows.find(function (r) { return num(r.id) === num(fb.cfgId); }) || null;
+          if (curFb) {
+            const stage = num(curFb.stage);
+            const stageRows = fbRows.filter(function (r) { return num(r.stage) === stage; });
+            const stageMax = stageRows.reduce(function (m, r) { return Math.max(m, num(r.level)); }, 0);
+            const reachMax = num(curFb.level) >= stageMax && num(fb.schedule, 0) >= num(curFb.schedule);
+            if (reachMax) {
+              const nextStageRow = fbRows.filter(function (r) { return num(r.stage) > stage; })
+                .sort(function (a, b) { return num(a.stage) - num(b.stage) || num(a.level) - num(b.level); })[0] || null;
+              if (nextStageRow) {
+                fb.cfgId = num(nextStageRow.id);
+                fb.schedule = 0;
+              }
+            }
+          }
           api.evaluateTasks(s);
           store.save();
           const out = [
             { name: "SCRoleRealmUpResp", obj: {} },
             { name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p) } }
           ];
+          if (typeof api.faBaoInfoObj === "function") {
+            try { out.push({ name: "SCFaBaoInfoResp", obj: api.faBaoInfoObj(s) }); } catch (e) {}
+          }
           if (added.length) {
             const st = api.ensureShentong(s);
             out.push({
