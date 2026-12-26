@@ -355,8 +355,22 @@ function pushBuildingCompletionSideEffects(s, out, id, oldLevel, newLevel) {
     out.push({ name: "SCNotifyCommonEventResp", obj: { EventStatus: commonEventStatusList(s) } });
   }
   if (Number(id) === 8001) {
-    ensureRecruitCandidates(s, now);
-    store.save();
+    // First completion grants the initial batch immediately; later triggers
+    // only respect the cooldown/refresh schedule instead of refilling.
+    const recruit = syncRecruitCandidates(s, now);
+    if (recruit.changed) store.save();
+    if (recruit.added.length) {
+      out.push({
+        name: "SCApprenticeUpdate",
+        obj: {
+          Apprentices: [],
+          Removed: [],
+          RemovedBuildingApprentice: [],
+          BuildingApprentices: recruit.added.map(apprenticeObj),
+          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+        }
+      });
+    }
     out.push({ name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) });
   }
 }
@@ -3672,26 +3686,86 @@ function recruitCandidateConfigIds() {
   return recruitCfgIdsCache;
 }
 
-// TbConstant.discipleQueueVolume = 2 waiting candidates at the spirit-root stele.
-function ensureRecruitCandidates(s, now) {
-  if (!s) return false;
-  const stele = (s.buildings || []).find(function (b) {
+// TbConstant.disciple_queue_volume = 2 waiting candidates at the spirit-root
+// stele (8001). The client treats SCApprenticeInfo/SCApprenticeUpdate's
+// BuildingLastCreateTime as the absolute millisecond timestamp when the NEXT
+// batch of candidates arrives (DiscipleMountainGatePureComp countdown/toast).
+function recruitQueueVolume() {
+  const row = config.constant() || {};
+  const n = Math.floor(Number(row.disciple_queue_volume) || 0);
+  return n > 0 ? n : 2;
+}
+
+function recruitRefreshCycleSec(index) {
+  const row = config.constant() || {};
+  const cycles = Array.isArray(row.disciple_refresh_cycle) && row.disciple_refresh_cycle.length
+    ? row.disciple_refresh_cycle
+    : [800, 500, 700, 1000, 1200, 2400, 3600, 7200, 86400];
+  const idx = Math.max(0, Math.min(cycles.length - 1, Math.floor(Number(index) || 0)));
+  const sec = Number(cycles[idx]);
+  return Number.isFinite(sec) && sec > 0 ? sec : 800;
+}
+
+function recruitRefreshDayKey(now) {
+  return new Date(now || Date.now()).toISOString().slice(0, 10);
+}
+
+function hasRecruitStele(s) {
+  return !!(s && Array.isArray(s.buildings) && s.buildings.some(function (b) {
     return Number(b.id) === 8001 && (Number(b.level) || 0) >= 1;
-  });
-  if (!stele) return false;
+  }));
+}
+
+// Keeps the daily refresh counter (client: total_disciple_refresh +
+// disciple_refresh_times) and migrates legacy saves whose
+// buildingLastCreateTime used to be a past "last generated" stamp. A legacy
+// waiting pool gets a real future deadline so clients do not immediately
+// re-query and refill.
+function normalizeRecruitSchedule(s, now) {
+  if (!s || typeof s !== "object") return false;
+  const ts = now || Date.now();
+  let changed = false;
+  if (!Array.isArray(s.buildingApprentices)) { s.buildingApprentices = []; changed = true; }
+  if (!s.counters || typeof s.counters !== "object") { s.counters = {}; changed = true; }
+  if (!Number.isFinite(Number(s.buildingLastCreateTime))) { s.buildingLastCreateTime = 0; changed = true; }
+  if (typeof s.discipleRefreshDay !== "string") { s.discipleRefreshDay = ""; changed = true; }
+  if (!Number.isFinite(Number(s.discipleRefreshCount))) { s.discipleRefreshCount = 0; changed = true; }
+  const today = recruitRefreshDayKey(ts);
+  if (!s.discipleRefreshDay) {
+    s.discipleRefreshDay = today;
+    s.discipleRefreshCount = 0;
+    if (s.buildingApprentices.length > 0 && !(Number(s.buildingLastCreateTime) > ts)) {
+      s.buildingLastCreateTime = ts + recruitRefreshCycleSec(0) * 1000;
+    }
+    changed = true;
+  } else if (s.discipleRefreshDay !== today) {
+    s.discipleRefreshDay = today;
+    s.discipleRefreshCount = 0;
+    changed = true;
+  }
+  return changed;
+}
+
+function addRecruitCandidates(s, count, now) {
+  if (!s) return [];
   if (!Array.isArray(s.buildingApprentices)) s.buildingApprentices = [];
-  const maxCount = 2;
-  if (s.buildingApprentices.length >= maxCount) return false;
+  if (!s.counters || typeof s.counters !== "object") s.counters = {};
+  const maxCount = recruitQueueVolume();
+  const room = Math.max(0, maxCount - s.buildingApprentices.length);
+  const want = Math.min(room, Math.max(0, Math.floor(Number(count) || 0)));
+  if (want <= 0) return [];
   const cfgs = recruitCandidateConfigIds();
-  if (!cfgs.length) return false;
+  if (!cfgs.length) return [];
   const usedIds = new Set();
   (s.apprentices || []).forEach(function (a) { usedIds.add(Number(a.id)); });
   s.buildingApprentices.forEach(function (a) { usedIds.add(Number(a.id)); });
-  if (!s.counters || typeof s.counters !== "object") s.counters = {};
-  let seq = Number(s.counters.candidateSeq) || 50000;
-  if (seq < 50000) seq = 50000;
-  const changed = s.buildingApprentices.length < maxCount;
-  while (s.buildingApprentices.length < maxCount) {
+  let seq = Number(s.counters.candidateSeq) || 0;
+  if (!Number.isFinite(seq) || seq < 50000) seq = 50000;
+  usedIds.forEach(function (id) {
+    if (Number.isFinite(id) && id > seq) seq = id;
+  });
+  const added = [];
+  for (let i = 0; i < want; i++) {
     const cfgId = cfgs[Math.floor(Math.random() * cfgs.length)];
     const a = buildDiscipleFromConfig(s, cfgId, now || Date.now());
     if (!a) break;
@@ -3701,12 +3775,41 @@ function ensureRecruitCandidates(s, now) {
     a.buildingId = 0;
     a.createTime = now || Date.now();
     s.buildingApprentices.push(a);
+    added.push(a);
   }
-  if (s.buildingApprentices.length) {
-    s.counters.candidateSeq = seq;
-    s.buildingLastCreateTime = now || Date.now();
+  if (added.length) s.counters.candidateSeq = seq;
+  return added;
+}
+
+// Generates candidates only when the stele exists, the waiting pool is empty
+// and the next-arrival deadline has elapsed (or was never scheduled). Used by
+// login, 8001 completion and CSQueryBuildingApprenticeReq. Never tops up a
+// partially filled pool and never refills inside recruit/dismiss handlers.
+function syncRecruitCandidates(s, now) {
+  if (!s || typeof s !== "object") return { added: [], changed: false, legacy: false };
+  const ts = now || Date.now();
+  const legacy = !(typeof s.discipleRefreshDay === "string" && s.discipleRefreshDay);
+  const normalized = normalizeRecruitSchedule(s, ts);
+  const result = { added: [], changed: normalized, legacy: legacy };
+  if (!hasRecruitStele(s)) return result;
+  if (s.buildingApprentices.length > 0) return result;
+  const deadline = Number(s.buildingLastCreateTime) || 0;
+  let isRefresh = false;
+  if (deadline <= 0) {
+    isRefresh = false; // first batch for a newly built stele
+  } else if (ts >= deadline) {
+    isRefresh = !legacy; // legacy empty pool with stale stamp gets a fresh initial batch
+  } else {
+    return result; // cooldown still running
   }
-  return changed;
+  const nextCount = isRefresh ? (Number(s.discipleRefreshCount) || 0) + 1 : 0;
+  const batch = addRecruitCandidates(s, recruitQueueVolume(), ts);
+  if (!batch.length) return result;
+  if (isRefresh) s.discipleRefreshCount = nextCount;
+  s.buildingLastCreateTime = ts + recruitRefreshCycleSec(nextCount) * 1000;
+  result.added = batch;
+  result.changed = true;
+  return result;
 }
 
 function apprenticeObjCandidates(s) {
@@ -3735,7 +3838,6 @@ function apprenticeWorkingMap(s) {
 }
 
 function apprenticeInfoObj(s) {
-  ensureRecruitCandidates(s, Date.now());
   const list = s.apprentices || [];
   // Apprentices = owned disciples; WorkingBuildingID/WorkingPosIndex come from
   // the buildings they are assigned to. BuildingApprentices are candidates
@@ -6413,7 +6515,7 @@ const explicit = {
       }
       if (repairApprentices(state)) store.save();
       syncAllBuildingModules(state);
-      ensureRecruitCandidates(state, Date.now());
+      syncRecruitCandidates(state, Date.now());
       ensurePrestige(state);
       ensurePrestigeTasks(state);
       store.save();
@@ -9521,6 +9623,7 @@ const explicit = {
     const s = store.get();
     const wantId = Number(body && body.ApprenticeId) || 0;
     const nowRecruit = Date.now();
+    if (normalizeRecruitSchedule(s, nowRecruit)) store.save();
     // Recruiting from the spirit-root stele waiting pool (BuildingApprentices).
     if (Array.isArray(s.buildingApprentices)) {
       const ci = s.buildingApprentices.findIndex(function (x) { return Number(x.id) === wantId; });
@@ -9531,7 +9634,6 @@ const explicit = {
             { name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) }
           ];
         }
-        const beforeCandIds = new Set(s.buildingApprentices.map(function (x) { return Number(x.id); }));
         const cand = s.buildingApprentices.splice(ci, 1)[0];
         cand.buildingId = 0;
         cand.createTime = cand.createTime || nowRecruit;
@@ -9540,13 +9642,13 @@ const explicit = {
         s.apprentices.sort(function (x, y) { return Number(x.id) - Number(y.id); });
         bumpCounter(s, "recruits", 1);
         bumpCounter(s, "recruitOrReject", 1);
-        store.save();
+        // Never immediately refill the waiting pool: the next batch only
+        // arrives through the cooldown-gated CSQueryBuildingApprenticeReq path.
+        if (!s.buildingApprentices.length && !(Number(s.buildingLastCreateTime) > 0)) {
+          s.buildingLastCreateTime = nowRecruit + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
+        }
         const changedCand = evaluateTasks(s);
-        ensureRecruitCandidates(s, Date.now());
         store.save();
-        const addedCands = (s.buildingApprentices || []).filter(function (x) {
-          return !beforeCandIds.has(Number(x.id));
-        });
         const outCand = [
           { name: "SCApprenticeRecruitResp", obj: { ApprenticeId: cand.id, HashConverted: false, ConvertedItems: [] } },
           {
@@ -9554,7 +9656,7 @@ const explicit = {
             obj: {
               Apprentices: [apprenticeObj(cand)],
               RemovedBuildingApprentice: [Number(cand.id)],
-              BuildingApprentices: addedCands.map(apprenticeObj),
+              BuildingApprentices: [],
               BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
             }
           }
@@ -9595,6 +9697,8 @@ const explicit = {
     const s = store.get();
     const id = Number(body && body.ApprenticeId) || 0;
     const bid = Number(body && body.BuildingId) || 0;
+    const now = Date.now();
+    const scheduleChanged = normalizeRecruitSchedule(s, now);
     let removedCand = false;
     let removedOwned = false;
     if (Array.isArray(s.buildingApprentices)) {
@@ -9617,13 +9721,12 @@ const explicit = {
         removedOwned = true;
       }
     }
-    const beforeCandIds = new Set((s.buildingApprentices || []).map(function (x) { return Number(x.id); }));
+    if (removedCand && Array.isArray(s.buildingApprentices) && !s.buildingApprentices.length
+        && !(Number(s.buildingLastCreateTime) > 0)) {
+      s.buildingLastCreateTime = now + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
+    }
     const changed = evaluateTasks(s);
-    ensureRecruitCandidates(s, Date.now());
-    if (removedCand || removedOwned) store.save(); else if (changed.length) store.save();
-    const addedCands = (s.buildingApprentices || []).filter(function (x) {
-      return !beforeCandIds.has(Number(x.id));
-    });
+    if (removedCand || removedOwned || scheduleChanged) store.save(); else if (changed.length) store.save();
     const out = [
       { name: "SCApprenticeDismissResp", obj: { ApprenticeId: id, BuildingId: bid, RewardItems: [] } },
       {
@@ -9631,7 +9734,7 @@ const explicit = {
         obj: {
           Removed: removedOwned ? [id] : [],
           RemovedBuildingApprentice: removedCand ? [id] : [],
-          BuildingApprentices: addedCands.map(apprenticeObj),
+          BuildingApprentices: [],
           BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
         }
       }
@@ -9644,6 +9747,8 @@ const explicit = {
 
   CSApprenticeBatchDismissReq: function (ctx, body) {
     const s = store.get();
+    const now = Date.now();
+    const scheduleChanged = normalizeRecruitSchedule(s, now);
     const ids = Array.from(new Set(((body && body.ApprenticeIds) || []).map(Number).filter(function (n) { return n > 0; })));
     const removedCandIds = [];
     const removedOwnedIds = [];
@@ -9670,13 +9775,12 @@ const explicit = {
         }
       }
     });
-    const beforeCandIds = new Set((s.buildingApprentices || []).map(function (x) { return Number(x.id); }));
+    if (removedCandIds.length && Array.isArray(s.buildingApprentices) && !s.buildingApprentices.length
+        && !(Number(s.buildingLastCreateTime) > 0)) {
+      s.buildingLastCreateTime = now + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
+    }
     const changed = evaluateTasks(s);
-    ensureRecruitCandidates(s, Date.now());
-    if (removedCandIds.length || removedOwnedIds.length) store.save(); else if (changed.length) store.save();
-    const addedCands = (s.buildingApprentices || []).filter(function (x) {
-      return !beforeCandIds.has(Number(x.id));
-    });
+    if (removedCandIds.length || removedOwnedIds.length || scheduleChanged) store.save(); else if (changed.length) store.save();
     const out = [
       { name: "SCApprenticeBatchDismissResp", obj: { RewardItems: [] } },
       {
@@ -9684,7 +9788,7 @@ const explicit = {
         obj: {
           Removed: removedOwnedIds,
           RemovedBuildingApprentice: removedCandIds,
-          BuildingApprentices: addedCands.map(apprenticeObj),
+          BuildingApprentices: [],
           BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
         }
       }
@@ -9875,13 +9979,31 @@ const explicit = {
 
   CSQueryBuildingApprenticeReq: function (ctx, body) {
     const s = store.get();
+    const now = Date.now();
+    const recruit = syncRecruitCandidates(s, now);
+    if (recruit.changed) store.save();
     // SCQueryBuildingApprenticeResp 本身是空消息，派驻关系统一由
-    // SCMBuildingInfoV2.Buildings[].Apprentice 下发。
-    return [
+    // SCMBuildingInfoV2.Buildings[].Apprentice 下发。刷新出的新候选先通过
+    // SCApprenticeUpdate 增量下发（客户端 append + 刷新地图/面板），再以
+    // SCApprenticeInfo 全量对齐，避免重复 add。
+    const out = [
       { name: "SCQueryBuildingApprenticeResp", obj: {} },
-      { name: "SCBuildingInfoV2", obj: buildingInfoObj(s) },
-      { name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) }
+      { name: "SCBuildingInfoV2", obj: buildingInfoObj(s) }
     ];
+    if (recruit.added.length > 0 || recruit.changed) {
+      out.push({
+        name: "SCApprenticeUpdate",
+        obj: {
+          Apprentices: [],
+          Removed: [],
+          RemovedBuildingApprentice: [],
+          BuildingApprentices: recruit.added.map(apprenticeObj),
+          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+        }
+      });
+    }
+    out.push({ name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) });
+    return out;
   },
 
   // One-click dispatch ("一键派遣") sends the whole assignment map here.

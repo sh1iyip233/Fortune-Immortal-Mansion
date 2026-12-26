@@ -393,6 +393,8 @@ function defaults(opts) {
     apprentices: defaultApprentices(now),
     buildingApprentices: [],
     buildingLastCreateTime: 0,
+    discipleRefreshDay: "",
+    discipleRefreshCount: 0,
     mails: defaultMails(now),
     tasks: defaultTasks(now),
     mine: defaultMine(now),
@@ -564,6 +566,8 @@ function normalizeState(state, opts) {
   if (!Array.isArray(state.apprentices)) state.apprentices = sb ? defaultApprentices(now) : [];
   if (!Array.isArray(state.buildingApprentices)) state.buildingApprentices = [];
   if (!Number.isFinite(Number(state.buildingLastCreateTime))) state.buildingLastCreateTime = 0;
+  if (typeof state.discipleRefreshDay !== "string") state.discipleRefreshDay = "";
+  if (!Number.isFinite(Number(state.discipleRefreshCount))) state.discipleRefreshCount = 0;
   // Cleanup for a temporary starter-disciple migration: remove that placeholder
   // so the real 灵池 reward items (11107/11109) convert into official disciples.
   if (state.starterApprenticeGranted) {
