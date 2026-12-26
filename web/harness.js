@@ -581,7 +581,7 @@
   };
 
   // Stable build tag lets mobile browsers cache JS subpackages + V8 bytecode across reloads.
-  var BUILD_TAG = "4.6.3.0-opt16";
+  var BUILD_TAG = "4.6.3.0-opt17";
 
   var isMobileDevice = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || "") ||
     !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
@@ -4012,6 +4012,421 @@
     } catch (e) { return false; }
   }
 
+  // ---------------------------------------------------------------
+  // opt17: building view sync / mIsSending safety / redundant refresh
+  // guard, and stuck tutorial guide recovery (guides 50051/50052/1085).
+  // ---------------------------------------------------------------
+  var buildingState = {
+    patched: false,
+    pending: false,
+    BD: null,
+    BCProto: null,
+    cmpProto: null,
+    cdMgr: null,
+    commonUIFacade: null,
+    eventsBound: false,
+    resumed50052: false,
+    repairGuideId: 0,
+    repairGuideSince: 0
+  };
+  function buildingViewKey(comp) {
+    try {
+      var BD = buildingState.BD;
+      if (!BD || !comp || !comp.mBuildId) return "";
+      var id = comp.mBuildId;
+      var st = BD.GetBuildingStatus(id);
+      var lv = BD.GetBuildingLv(id);
+      var info = typeof BD.GetBuildingData === "function" ? BD.GetBuildingData(id) : null;
+      var end = (info && info.UpgradeEndTime) || 0;
+      var show = typeof BD.IsShowBuilding === "function" ? (BD.IsShowBuilding(id) ? 1 : 0) : 1;
+      return show + "|" + st + "|" + lv + "|" + end;
+    } catch (e) { return ""; }
+  }
+  function findBuildingCommonById(buildId) {
+    try {
+      var cc = window.cc;
+      var scene = cc && cc.director && cc.director.getScene && cc.director.getScene();
+      if (!scene || !buildId) return null;
+      var target = "building_" + buildId;
+      var BC = buildingState.BCProto && buildingState.BCProto.constructor;
+      var found = null;
+      function walk(n) {
+        if (found || !n || !n.active) return;
+        if (n.name === target) {
+          var c = null;
+          try {
+            if (BC) c = n.getComponent(BC);
+            if (!c) c = n.getComponent("BuildingCommon");
+          } catch (e) {}
+          if (c && (!c.mBuildId || c.mBuildId === buildId)) { found = c; return; }
+        }
+        var kids = n.children || [];
+        for (var i = 0; i < kids.length; i++) walk(kids[i]);
+      }
+      walk(scene);
+      return found;
+    } catch (e) { return null; }
+  }
+  function syncBuildingViewNow(comp, force) {
+    try {
+      var BD = buildingState.BD;
+      if (!comp || !BD || !comp.mBuildId || typeof comp.UpdateBuilding !== "function") return;
+      if (typeof BD.IsShowBuilding === "function" && !BD.IsShowBuilding(comp.mBuildId)) return;
+      var st = BD.GetBuildingStatus(comp.mBuildId);
+      var key = buildingViewKey(comp);
+      var outOfSync = force || comp.mStatus !== st || !comp.__zhViewSynced || (key && comp.__zhViewKey !== key);
+      if (!outOfSync) return;
+      if (comp.__zhSyncing) return;
+      comp.__zhSyncing = true;
+      try {
+        comp.UpdateBuilding();
+      } finally {
+        comp.__zhSyncing = false;
+      }
+      if (comp.mStatus === st) {
+        comp.__zhViewSynced = true;
+        comp.__zhViewKey = buildingViewKey(comp);
+      }
+    } catch (e) {}
+  }
+  function onBuildingDataUpdate(ev) {
+    try {
+      var list = ev && ev.list;
+      if (!list || !list.length) return;
+      for (var i = 0; i < list.length; i++) {
+        var c = findBuildingCommonById(list[i]);
+        if (c) syncBuildingViewNow(c, false);
+      }
+    } catch (e) {}
+  }
+  function onBuildingGrown(ev) {
+    try {
+      var id = ev && ev.value;
+      if (!id) return;
+      var c = findBuildingCommonById(id);
+      if (c && c.mBuildingDiffusionCmp) {
+        c.mBuildingDiffusionCmp.mIsSending = false;
+        if (typeof c.mBuildingDiffusionCmp.UpdateExpandButton === "function") {
+          try { c.mBuildingDiffusionCmp.UpdateExpandButton(); } catch (e) {}
+        }
+      }
+    } catch (e) {}
+  }
+  function patchBuildingSync() {
+    if (buildingState.patched || buildingState.pending) return;
+    try {
+      var cc = window.cc;
+      if (!cc || !cc.find || !window.System || !System.import) return;
+      // Wait until the lobby panel (MainBundleScript) exists so its virtual chunks are registered.
+      if (!cc.find("Canvas/Groups/Group-Panel/LobbyPanel")) return;
+      buildingState.pending = true;
+      Promise.all([
+        System.import("chunks:///_virtual/BuildingData.ts"),
+        System.import("chunks:///_virtual/BuildingCommon.ts"),
+        System.import("chunks:///_virtual/BuildingDiffusionCmp.ts"),
+        System.import("chunks:///_virtual/BuildingCDMgr.ts"),
+        System.import("chunks:///_virtual/EventDefine.ts"),
+        System.import("chunks:///_virtual/EventManager2.ts")
+      ]).then(function (a) {
+        buildingState.pending = false;
+        var BD = a[0] && a[0].BuildingData && a[0].BuildingData.Instance;
+        var BC = a[1] && a[1].BuildingCommon;
+        var DC = a[2] && a[2].BuildingDiffusionCmp;
+        var CDM = a[3] && a[3].BuildingCDMgr;
+        var ED = a[4] && a[4].EventDefine;
+        var EM = a[5] && a[5].EventManager && a[5].EventManager.Instance;
+        if (!BD || !BC || !BC.prototype || !ED || !EM) return;
+        buildingState.BD = BD;
+        buildingState.BCProto = BC.prototype;
+        if (DC && DC.prototype) buildingState.cmpProto = DC.prototype;
+        if (CDM && CDM.prototype) buildingState.cdMgr = CDM;
+
+        // 1) BuildingCommon.UpdateBuilding bookkeeping + onEnable view reconciliation.
+        if (!BC.prototype.__zhViewSyncPatched) {
+          BC.prototype.__zhViewSyncPatched = true;
+          var origUpdate = BC.prototype.UpdateBuilding;
+          if (typeof origUpdate === "function") {
+            BC.prototype.UpdateBuilding = function () {
+              var r = origUpdate.apply(this, arguments);
+              try {
+                if (this.mBuildId) {
+                  var st = BD.GetBuildingStatus(this.mBuildId);
+                  if (this.mStatus === st) {
+                    this.__zhViewSynced = true;
+                    this.__zhViewKey = buildingViewKey(this);
+                  }
+                }
+              } catch (e) {}
+              return r;
+            };
+          }
+          var origOnEnable = BC.prototype.onEnable;
+          BC.prototype.onEnable = function () {
+            var r = typeof origOnEnable === "function" ? origOnEnable.apply(this, arguments) : undefined;
+            try {
+              if (this.mBuildId && this.__zhViewSynced && !this.__zhSyncing) {
+                if (!(typeof BD.IsShowBuilding === "function" && !BD.IsShowBuilding(this.mBuildId))) {
+                  var st = BD.GetBuildingStatus(this.mBuildId);
+                  var key = buildingViewKey(this);
+                  if (this.mStatus !== st || (key && this.__zhViewKey && key !== this.__zhViewKey)) {
+                    this.__zhSyncing = true;
+                    try { this.UpdateBuilding(); } finally { this.__zhSyncing = false; }
+                  }
+                }
+              }
+            } catch (e) {}
+            return r;
+          };
+        }
+
+        // 2) BuildingCDMgr: skip redundant immediate level-up refresh when not upgrading.
+        if (CDM && CDM.prototype && !CDM.prototype.__zhCdGuardPatched) {
+          CDM.prototype.__zhCdGuardPatched = true;
+          var origProcessCD = CDM.prototype.ProcessCD;
+          if (typeof origProcessCD === "function") {
+            CDM.prototype.ProcessCD = function (id) {
+              try {
+                if (id) {
+                  var up = typeof BD.GetIsUpgrading === "function" ? BD.GetIsUpgrading(id) : !!BD.GetBuildingUpgradeEndTime(id);
+                  if (!up) {
+                    try { if (typeof this.CleanLvUpTimer === "function") this.CleanLvUpTimer(id); } catch (e) {}
+                    return;
+                  }
+                }
+              } catch (e) {}
+              return origProcessCD.apply(this, arguments);
+            };
+          }
+        }
+
+        // 3) Global listeners: DATA_UPDATE -> refresh view only if status/level/end changed;
+        //    GROWN (SCSpiritBuildingExpand) -> clear diffusion mIsSending guard.
+        if (!buildingState.eventsBound) {
+          buildingState.eventsBound = true;
+          try { EM.on(ED.BUILD_INFO.DATA_UPDATE, onBuildingDataUpdate, null); } catch (e) {}
+          try { EM.on(ED.BUILD_INFO.GROWN, onBuildingGrown, null); } catch (e) {}
+        }
+        buildingState.patched = true;
+        console.log("@@ patched building view sync (DATA_UPDATE/onEnable), mIsSending GROWN reset, BuildingCDMgr guard");
+      }).catch(function (e) {
+        buildingState.pending = false;
+      });
+    } catch (e) { buildingState.pending = false; }
+  }
+
+  function loadCommonUIFacade(cb) {
+    if (buildingState.commonUIFacade) {
+      try { cb(buildingState.commonUIFacade); } catch (e) {}
+      return;
+    }
+    try {
+      if (!window.System || !System.import) return;
+      System.import("chunks:///_virtual/CommonUIInterface.ts").then(function (m) {
+        var C = (m && m.CommonUIInterface) || null;
+        if (C) buildingState.commonUIFacade = C;
+        if (C) { try { cb(C); } catch (e) {} }
+      }).catch(function () {});
+    } catch (e) {}
+  }
+  function getGuideComponent(g) {
+    if (!g) return null;
+    var cc = window.cc;
+    try {
+      var C = cc && cc.js && cc.js.getClassByName && cc.js.getClassByName("Guide");
+      if (C) { var c = g.getComponent(C); if (c) return c; }
+    } catch (e) {}
+    try { var c2 = g.getComponent("Guide"); if (c2) return c2; } catch (e) {}
+    try {
+      var comps = g.components || g._components || [];
+      for (var i = 0; i < comps.length; i++) {
+        var c3 = comps[i];
+        if (c3 && "mIsGuide" in c3 && typeof c3.CloseGuide === "function") return c3;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function isAnyPopupWindowOpen() {
+    try {
+      var cc = window.cc;
+      var pop = cc && cc.find && cc.find("Canvas/Groups/Group-Pop");
+      if (!pop || !pop.activeInHierarchy) return false;
+      var kids = pop.children || [];
+      for (var i = 0; i < kids.length; i++) {
+        if (kids[i] && kids[i].active && kids[i].activeInHierarchy) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  function isPopupWindowOpen(namePart) {
+    try {
+      var cc = window.cc;
+      var pop = cc && cc.find && cc.find("Canvas/Groups/Group-Pop");
+      if (!pop || !pop.activeInHierarchy) return false;
+      var stack = [pop];
+      while (stack.length) {
+        var n = stack.pop();
+        if (!n || !n.active) continue;
+        if (String(n.name || "").indexOf(namePart) >= 0) return true;
+        var kids = n.children || [];
+        for (var i = 0; i < kids.length; i++) stack.push(kids[i]);
+      }
+    } catch (e) {}
+    return false;
+  }
+  function forceCloseGuideState(g, gc, reason) {
+    var did = false;
+    try {
+      if (gc && typeof gc.CloseGuide === "function" && gc.mIsGuide) { gc.CloseGuide(); did = true; }
+    } catch (e) {}
+    try {
+      if (gc && gc.mIsGuide) { gc.mIsGuide = false; did = true; }
+      if (gc) {
+        if (gc.mBlockCount > 0) { gc.mBlockCount = 0; did = true; }
+        if (gc.mBlockWithGuideCount > 0) { gc.mBlockWithGuideCount = 0; did = true; }
+        gc.mCallback = null;
+        gc.mCallbackTimeline = null;
+      }
+    } catch (e) {}
+    if (!did) {
+      loadCommonUIFacade(function (C) { try { if (C && C.CloseGuide) C.CloseGuide(); } catch (e) {} });
+    }
+    try {
+      var root = window.cc.find("Canvas/Groups/Group-Guide");
+      if (root && root.active) root.active = false;
+      if (g && g.children) {
+        for (var i = 0; i < g.children.length; i++) if (g.children[i].active) g.children[i].active = false;
+      }
+    } catch (e) {}
+    console.log("@@ " + reason + " -> cleared stuck guide state (IsGuiding=false)");
+  }
+  function readGuideGuiding(facade, cb) {
+    try {
+      if (zhGuideClass && typeof zhGuideClass.IsGuiding === "function") {
+        cb(!!zhGuideClass.IsGuiding());
+        return;
+      }
+    } catch (e) {}
+    try {
+      var cc = window.cc;
+      var g = cc && cc.find && cc.find("Canvas/Groups/Group-Guide/Guide");
+      var gc = getGuideComponent(g);
+      if (gc) { cb(!!gc.mIsGuide); return; }
+    } catch (e) {}
+    try {
+      if (facade && typeof facade.IsGuiding === "function") {
+        var called = false;
+        var res = facade.IsGuiding(function (v) { called = true; cb(!!v); });
+        if (!called) cb(typeof res === "boolean" ? res : false);
+        return;
+      }
+    } catch (e) {}
+    cb(false);
+  }
+  function resumeGuide50052(attempt) {
+    attempt = attempt || 0;
+    nativeSetTimeout(function () {
+      loadCommonUIFacade(function (C) {
+        readGuideGuiding(C, function (still) {
+          if (still) {
+            if (attempt < 4) resumeGuide50052(attempt + 1);
+            return;
+          }
+          try {
+            if (C && typeof C.ShowCommonGuide === "function") {
+              C.ShowCommonGuide(50052);
+              console.log("@@ resumed tutorial guide 50052 after clearing stuck 5005114");
+              // Verify it actually started (ShowCommonGuide silently skips while the
+              // guide window is still loading); guide 50052 cannot finish in 900ms
+              // without the player's finger clicks, so !IsGuiding() means it was skipped.
+              if (attempt < 4) {
+                nativeSetTimeout(function () {
+                  readGuideGuiding(C, function (started) {
+                    if (!started) resumeGuide50052(attempt + 1);
+                  });
+                }, 900);
+              }
+            }
+          } catch (e) {}
+        });
+      });
+    }, 250);
+  }
+  function repairStuckGuideState() {
+    try {
+      var cc = window.cc;
+      if (!cc || !cc.find) return;
+      var g = cc.find("Canvas/Groups/Group-Guide/Guide");
+      if (!g || !g.active) { buildingState.repairGuideId = 0; buildingState.repairGuideSince = 0; return; }
+      var gc = getGuideComponent(g);
+      var isGuiding = false, guideId = 0, group = 0;
+      if (gc) {
+        isGuiding = !!gc.mIsGuide;
+        guideId = (gc.mGuide && Number(gc.mGuide.id)) || 0;
+        group = Number(gc.mGroupId) || 0;
+      } else if (zhGuideClass && typeof zhGuideClass.IsGuiding === "function") {
+        try { isGuiding = !!zhGuideClass.IsGuiding(); } catch (e) {}
+      } else if (buildingState.commonUIFacade && typeof buildingState.commonUIFacade.IsGuiding === "function") {
+        try {
+          var syncGot = false;
+          buildingState.commonUIFacade.IsGuiding(function (v) { syncGot = true; isGuiding = !!v; });
+          if (!syncGot) isGuiding = false;
+        } catch (e) { isGuiding = false; }
+      } else {
+        loadCommonUIFacade(function () {});
+      }
+      if (!isGuiding) { buildingState.repairGuideId = 0; buildingState.repairGuideSince = 0; return; }
+      if (guideHasVisibleStep(g)) { buildingState.repairGuideId = 0; buildingState.repairGuideSince = 0; return; }
+      if (isLoginPanelActive() || hasActiveTimelineOrSkillGuide()) return;
+      var t = nowMs();
+      var key = guideId || group;
+      if (buildingState.repairGuideId !== key) {
+        buildingState.repairGuideId = key;
+        buildingState.repairGuideSince = t;
+      }
+      var waited = t - buildingState.repairGuideSince;
+      if (guideId === 5005114) {
+        if (isPopupWindowOpen("GuideSelectFangYuTa")) return;
+        if (isAnyPopupWindowOpen()) return;
+        var hasBD = !!(buildingState.BD && typeof buildingState.BD.GetBuildingLv === "function");
+        var lv = 0;
+        if (hasBD) {
+          try { lv = buildingState.BD.GetBuildingLv(74001) || 0; } catch (e) {}
+        } else if (waited < 6000) {
+          return;
+        }
+        // At Lv>=1 OpenBuilding case 129 can never open GuideSelectFangYuTa, so the
+        // view-wait can never resolve; at Lv0 give slow prefab/window loads a long
+        // grace period before touching the legitimate 50051 flow.
+        var limitMs = lv >= 1 ? 2000 : 10000;
+        if (waited < limitMs) return;
+        forceCloseGuideState(g, gc, "stuck guide 5005114 waiting pop_GuideSelectFangYuTa (74001 Lv" + lv + ")");
+        buildingState.repairGuideId = 0;
+        buildingState.repairGuideSince = 0;
+        if (lv >= 1 && !buildingState.resumed50052) {
+          buildingState.resumed50052 = true;
+          resumeGuide50052(0);
+        }
+        return;
+      }
+      // Other view-wait guides may legitimately wait for the player to open a view;
+      // do not auto-close them here (dismissStuckGuide still handles real blockers).
+    } catch (e) {}
+  }
+  function guideGuardTick() {
+    if (skipGuideGuard) return;
+    if (!pageHidden) {
+      try {
+        if (!isLoginPanelActive() && !hasActiveTimelineOrSkillGuide()) {
+          // Do NOT call guideIdleGuard() here: toggling Group-Guide.active off
+          // mid-guide pauses scheduleOnce/tweens on the Guide window (model 70
+          // ShowWorldMapSimpleParent, model 8/42/66 etc.) and deadlocks the tutorial.
+          repairStuckGuideState();
+        }
+      } catch (e) {}
+    }
+    nativeSetTimeout(guideGuardTick, 400);
+  }
+
   // Runs post-lobby setup/preloads and (unless ?skipGuideGuard=1) a gentle
   // recovery that NEVER touches LoginPanel, active GuideTimeLinePlay1 /
   // GuideSelectSkillPop, or real visible guide steps; it only releases
@@ -4023,6 +4438,7 @@
         if (cc && cc.find) {
           releaseLeakedTowerPreEnterBlocker();
           try { patchGuideBlockInput(); } catch (e) {}
+          try { patchBuildingSync(); } catch (e) {}
           prepareBuildInfo();
           patchRewardItemIcons();
           patchCommonRewardPop();
@@ -4082,6 +4498,7 @@
     nativeSetTimeout(maintenanceTick, 1500);
   }
   nativeSetTimeout(maintenanceTick, 900);
+  nativeSetTimeout(guideGuardTick, 700);
 
   console.log("[harness] ready quality=" + qualityTier + " dpr=" + DPR + " aa=" + profile.antialias + " fps=" + (RAF_FPS || "auto"));
 })();

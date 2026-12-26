@@ -302,6 +302,12 @@ function speedupItemDurationMs(itemId) {
   return 0;
 }
 
+// The client computes building timers from its synced ServerTime snapshot,
+// which can run a few hundred ms ahead of the server wall clock. Allow a
+// small grace window when finalizing an upgrade so an early finish click
+// still completes instead of returning a silent no-op that wedges the client.
+const BUILDING_FINISH_GRACE_MS = 1000;
+
 // Applies a pending/finished upgrade to b (level+1, modules, level_up_reward).
 // Returns { changed, oldLevel, newLevel, items }.
 function completeBuildingUpgrade(s, b) {
@@ -12373,9 +12379,28 @@ const explicit = {
     let newLevel = oldLevel;
     let rewardItems = [];
 
-    // Already upgrading: never restart or double-charge.
+    // Already upgrading: never restart or double-charge. An explicit
+    // Instant=true request still finishes the pending upgrade (same remaining
+    // time lingyu price as CSBuildingSpeedUpV2's Lingyu path) instead of being
+    // silently ignored.
     if (b && Number(b.upgradeEnd) > 0) {
-      // Nothing to do; return current building state/timer.
+      if (instant) {
+        const now = Date.now();
+        const leftMs = Math.max(0, Number(b.upgradeEnd) - now);
+        const price = lingyuPriceForMs(leftMs);
+        if (price <= 0 || (Number(s.items["2"]) || 0) >= price) {
+          if (price > 0) {
+            const leftLingyu = (Number(s.items["2"]) || 0) - price;
+            if (leftLingyu > 0) s.items["2"] = leftLingyu; else delete s.items["2"];
+          }
+          const res = completeBuildingUpgrade(s, b);
+          completed = res.changed;
+          oldLevel = res.oldLevel;
+          newLevel = res.newLevel;
+          rewardItems = res.items;
+          store.save();
+        }
+      }
     } else if (b || sys) {
       const type = sys ? Number(sys.type) || 0 : 0;
       const curLv = b ? (Number(b.level) || 0) : 0;
@@ -12453,7 +12478,7 @@ const explicit = {
     let completed = false;
     let oldLevel = b ? (Number(b.level) || 0) : 0;
     let newLevel = oldLevel;
-    if (b && Number(b.upgradeEnd) > 0 && Number(b.upgradeEnd) <= now) {
+    if (b && Number(b.upgradeEnd) > 0 && Number(b.upgradeEnd) <= now + BUILDING_FINISH_GRACE_MS) {
       const res = completeBuildingUpgrade(s, b);
       completed = res.changed;
       oldLevel = res.oldLevel;
@@ -12506,13 +12531,14 @@ const explicit = {
       ? 0
       : Math.max(1, Math.min(maxTimes, Number(body && body.ClickCount) || 1, dailyLeft));
     let gain = 0;
+    let taskChanges = [];
     if (clickCount > 0) {
       gain = 10 * clickCount;
       addItem(s, 3, gain);
       b.clickCount = (Number(b.clickCount) || 0) + clickCount;
       b.clickDaily = (Number(b.clickDaily) || 0) + clickCount;
       b.lastClickAt = now;
-      evaluateTasks(s);
+      taskChanges = evaluateTasks(s);
       store.save();
     }
     const out = [{
@@ -12526,6 +12552,8 @@ const explicit = {
     }];
     if (clickCount > 0) out.push({ name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } });
     out.push({ name: "SCBuildingInfoV2", obj: buildingInfoObj(s) });
+    const push = taskChangedPush(s, taskChanges);
+    if (push) out.push(push);
     return out;
   },
 
@@ -14038,18 +14066,24 @@ const explicit = {
   CSBuildingRefreshV2: function (ctx, body) {
     const s = store.get();
     const id = Number(body && body.Id) || 0;
-    const out = [{
-      name: "SCBuildingRefreshV2",
-      obj: { Id: id, Reason: Number(body && body.Reason) || 0 }
-    }];
+    const reason = Number(body && body.Reason) || 0;
     if (s) {
       const changed = evaluateTasks(s);
       if (changed.length) store.save();
-      out.push({ name: "SCBuildingInfoV2", obj: buildingInfoObj(s) });
+      // Building data BEFORE the REFRESH notification: the client's
+      // OnBuildingRefresh -> UpdateBuilding() must read the fresh snapshot.
+      const out = [
+        { name: "SCBuildingInfoV2", obj: buildingInfoObj(s) },
+        { name: "SCBuildingRefreshV2", obj: { Id: id, Reason: reason } }
+      ];
       const push = taskChangedPush(s, changed);
       if (push) out.push(push);
+      return out;
     }
-    return out;
+    return [{
+      name: "SCBuildingRefreshV2",
+      obj: { Id: id, Reason: reason }
+    }];
   },
 
   // ---- tasks: claim completed task rewards ----

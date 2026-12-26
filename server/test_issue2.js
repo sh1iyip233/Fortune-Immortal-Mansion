@@ -233,14 +233,14 @@ function log(msg) { console.log("  [ok] " + msg); }
     "openStage loadingPromise guard before showPreEnterInputBlocker");
 
   const harnessSrc = fs.readFileSync(harnessFile, "utf8");
-  assert(harnessSrc.indexOf('var BUILD_TAG = "4.6.3.0-opt16";') >= 0, "BUILD_TAG bumped to 4.6.3.0-opt16");
+  assert(harnessSrc.indexOf('var BUILD_TAG = "4.6.3.0-opt17";') >= 0, "BUILD_TAG bumped to 4.6.3.0-opt17");
   assert(harnessSrc.indexOf("@@ released leaked TowerRushPreEnterInputBlocker") >= 0,
     "harness self-heal log marker present");
   assert(harnessSrc.indexOf("TowerRushFrozenLobbyFrame") >= 0 && harnessSrc.indexOf("TowerRushPreEnterInputBlocker") >= 0,
     "harness self-heal checks frozen frame and blocker nodes");
   assert((harnessSrc.match(/releaseLeakedTowerPreEnterBlocker\(\)/g) || []).length >= 3,
     "self-heal called from both dismissStuckGuide and maintenanceTick");
-  log("静态校验：TowerHostBundleScript/game.js 与 harness.js 语法通过且包含修复标记（opt16）");
+  log("静态校验：TowerHostBundleScript/game.js 与 harness.js 语法通过且包含修复标记（opt17）");
 })();
 
 console.log("\nALL ISSUE #2 CHECKS PASSED");

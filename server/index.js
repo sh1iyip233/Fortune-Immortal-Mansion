@@ -509,6 +509,58 @@ const wss = new WebSocketServer({
   perMessageDeflate: false
 });
 
+// Per-socket FIFO batch queue. Every response list (and every single push
+// frame) is sent as one atomic batch: all frames of an earlier request are
+// written before any frame of a later request on the same socket. Without
+// this, chaining socket.send callbacks per-request lets two concurrent
+// requests interleave their frames (A0,B0,A1,B1...), which can deliver a
+// stale SCBuildingInfoV2 / task snapshot after a newer one.
+function enqueueSocketBatch(socket, run) {
+  if (!socket || socket.readyState !== 1) return;
+  let queue = socket._outBatchQueue;
+  if (!queue) {
+    queue = [];
+    socket._outBatchQueue = queue;
+  }
+  queue.push(run);
+  drainSocketBatchQueue(socket);
+}
+
+function clearSocketBatchQueue(socket) {
+  if (!socket) return;
+  if (socket._outBatchQueue) socket._outBatchQueue.length = 0;
+}
+
+function drainSocketBatchQueue(socket) {
+  if (!socket || socket._outBatchBusy) return;
+  const queue = socket._outBatchQueue;
+  if (!queue || !queue.length) return;
+  if (socket.readyState !== 1) {
+    queue.length = 0;
+    return;
+  }
+  socket._outBatchBusy = true;
+  const run = queue.shift();
+  let finished = false;
+  const done = function () {
+    if (finished) return;
+    finished = true;
+    socket._outBatchBusy = false;
+    if (socket.readyState !== 1) {
+      clearSocketBatchQueue(socket);
+      return;
+    }
+    if (socket._outBatchQueue && socket._outBatchQueue.length) {
+      setImmediate(function () { drainSocketBatchQueue(socket); });
+    }
+  };
+  try {
+    run(done);
+  } catch (e) {
+    done();
+  }
+}
+
 function sendPushFrame(socket, f) {
   if (!socket || socket.readyState !== 1) return;
   const respId = proto.idByName(f.name);
@@ -521,8 +573,15 @@ function sendPushFrame(socket, f) {
     return;
   }
   const out = framing.encodeServerFrame(respId, 0, pushSerial++, payload, 0);
-  socket.send(out, { binary: true }, function (err) {
-    if (err) console.log("推送失败 " + f.name + ": " + err.message);
+  enqueueSocketBatch(socket, function (done) {
+    if (socket.readyState !== 1) {
+      done();
+      return;
+    }
+    socket.send(out, { binary: true }, function (err) {
+      if (err) console.log("推送失败 " + f.name + ": " + err.message);
+      done();
+    });
   });
   journal({ dir: "s2c", push: true, res: f.name, body: f.obj });
 }
@@ -587,47 +646,62 @@ wss.on("connection", function (socket, request) {
   const ctx = makeContext(socket);
 
   function sendResponses(list, cSerialId) {
-    function sendAt(index) {
-      if (index >= list.length) return;
-      const resp = list[index];
-      if (resp.delayMs > 0) {
-        const delay = resp.delayMs;
-        resp.delayMs = 0;
-        setTimeout(function () {
-          if (socket.readyState === 1) sendAt(index);
-        }, delay);
-        return;
-      }
-      const respId = proto.idByName(resp.name);
-      if (respId === null) {
-        ctx.log("响应类型未注册: " + resp.name);
-        return sendAt(index + 1);
-      }
-      let payload;
-      try {
-        payload = proto.encodeMessage(resp.name, resp.obj);
-      } catch (e) {
-        ctx.log("编码失败 " + resp.name + ": " + e.message);
-        return sendAt(index + 1);
-      }
-      if (socket.readyState !== 1) return;
-      socket.session.sSerialId = (socket.session.sSerialId + 1) >>> 0;
-      const sSerial = socket.session.sSerialId;
-      const out = framing.encodeServerFrame(respId, cSerialId, sSerial, payload, 0);
-      if (resp.name !== "SCPong") {
-        ctx.log(">> " + resp.name + " id=" + respId + " cserial=" + cSerialId + " bytes=" + out.length);
-      }
-      socket.send(out, { binary: true }, function (err) {
-        if (err) ctx.log("发送失败 " + resp.name + ": " + err.message);
-        if (resp.closeAfter) {
-          clients.delete(socket);
-          try { socket.close(1000, "logoff"); } catch (e) {}
+    // Queue the whole response list as one per-socket FIFO batch so frames of
+    // concurrent requests can never interleave on the wire.
+    enqueueSocketBatch(socket, function (done) {
+      let finished = false;
+      const finish = function () {
+        if (finished) return;
+        finished = true;
+        done();
+      };
+      function sendAt(index) {
+        if (finished) return;
+        if (index >= list.length) return finish();
+        const resp = list[index];
+        if (!resp) return sendAt(index + 1);
+        if (resp.delayMs > 0) {
+          const delay = resp.delayMs;
+          resp.delayMs = 0;
+          setTimeout(function () {
+            if (socket.readyState === 1) sendAt(index);
+            else finish();
+          }, delay);
           return;
         }
-        sendAt(index + 1);
-      });
-    }
-    sendAt(0);
+        const respId = proto.idByName(resp.name);
+        if (respId === null) {
+          ctx.log("响应类型未注册: " + resp.name);
+          return sendAt(index + 1);
+        }
+        let payload;
+        try {
+          payload = proto.encodeMessage(resp.name, resp.obj);
+        } catch (e) {
+          ctx.log("编码失败 " + resp.name + ": " + e.message);
+          return sendAt(index + 1);
+        }
+        if (socket.readyState !== 1) return finish();
+        socket.session.sSerialId = (socket.session.sSerialId + 1) >>> 0;
+        const sSerial = socket.session.sSerialId;
+        const out = framing.encodeServerFrame(respId, cSerialId, sSerial, payload, 0);
+        if (resp.name !== "SCPong") {
+          ctx.log(">> " + resp.name + " id=" + respId + " cserial=" + cSerialId + " bytes=" + out.length);
+        }
+        socket.send(out, { binary: true }, function (err) {
+          if (err) ctx.log("发送失败 " + resp.name + ": " + err.message);
+          if (resp.closeAfter) {
+            clearSocketBatchQueue(socket);
+            clients.delete(socket);
+            try { socket.close(1000, "logoff"); } catch (e) {}
+            return finish();
+          }
+          if (socket.readyState !== 1) return finish();
+          sendAt(index + 1);
+        });
+      }
+      sendAt(0);
+    });
   }
 
   socket.on("message", function (data, isBinary) {
@@ -707,11 +781,15 @@ wss.on("connection", function (socket, request) {
   });
 
   socket.on("close", function (code, reason) {
+    clearSocketBatchQueue(socket);
+    socket._outBatchBusy = false;
     clients.delete(socket);
     console.log("[" + ts() + "] 客户端断开: code=" + code + (reason ? " reason=" + reason.toString() : ""));
   });
 
   socket.on("error", function (err) {
+    clearSocketBatchQueue(socket);
+    socket._outBatchBusy = false;
     clients.delete(socket);
     console.log("[" + ts() + "] socket 错误: " + err.message);
   });

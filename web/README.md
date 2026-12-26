@@ -241,3 +241,23 @@
   - `SetRuntimeItemData` 时若图标已就绪直接正常显示（不再先染暗色），未就绪才进入占位，且就绪后下一轮 100ms 检查即恢复；兜底超时由 2.5s 缩短为 1.5s。
 - **验证**：真实点击触发 `CommonRewardPop`（3 物品）逐帧采样，首帧即 `color=255`、数量 `active=true`，无暗色/白格；关闭等待 9s 资源释放后再开同样首帧正常；控制台无 `reading 'width'` 异常。
 - **build tag**：`4.6.3.0-opt15`。
+
+### opt17（护宗法宝甲教程卡「未点击完成」与任务奖励兜底）
+
+- **现象**：教程建造 74001 护宗法宝甲后，有概率一直停在「封顶大吉 / 点击完成建筑」（`COMPLETE`）状态；塔防 20002 中法宝甲可正常攻击（客户端数据已是 Lv1/end0），但第二关结束后建筑仍显示未完成，且任务栏领取奖励无响应，刷新页面后恢复。
+- **根因**：
+  1. `BuildingCommon` 只在 `INIT_BUILDING` / `GROWN` / `LEVEL_UP` / `BUILD_INFO.REFRESH` 等事件调用 `UpdateBuilding()`；`SCBuildingInfoV2`/`SCBuildingInfoUpdate` 的 `DATA_UPDATE` 只刷新红点（`OnUpdateLvRedDot`）。并发 `CSBuildingRefreshV2` + `CSSpiritBuildingExpand` 响应帧交错时，视图按旧快照停在 `COMPLETE`，随后新快照写入数据（`NORMAL`）却不重建视图；塔防切场景只把 `LobbyMapNewView` 节点 `active` 关/开，`onEnable` 也不校正，于是页面刷新前一直停在「封顶大吉」。
+  2. `BuildingDiffusionCmp.mIsSending` 只在 `DATA_UPDATE`（且 `!CheckBuildNeedLvlUp`）或 `REFRESH` 重置；服务端提前点按走 no-op（回旧快照 + 成功形状 `SCSpiritBuildingExpand`）时，客户端时钟超前会保持 `mIsSending=true`，后续点击被吞。
+  3. `BuildingCDMgr.OnBuildLvUp → ProcessCD` 在升级已结束（`UpgradeEndTime === 0`，例如 `CSSpiritBuildingExpand` 成功响应附带的 `SCBuildingLevelUpV2`）仍立即发一次多余的 `CSBuildingRefreshV2(id, LEVELUP)`，正是与 Expand 并发交错的来源之一。
+  4. 引导 50051 步骤 `5005113`（FINGER 74001）→ `5005114` 等待界面 `pop_GuideSelectFangYuTa`；若玩家点的是 `COMPLETE` 态法宝甲，`OnClickBuilding` 只发 `CSSpiritBuildingExpand` 提前 return，不会打开 `GuideSelectFangYuTa`（`OpenBuilding` case 129 要求 `Lv<1`），引导永久停在 `mIsGuide=true`：`TowerBattleWin.returnToLobby` 因 `Guide.IsGuiding()` 为真跳过 1085，`DoShowGuide` 也拒绝后续 50052；同时引导根层/手指监听残留会吞掉任务栏点击。`harness.js` 的 `guideIdleGuard` 定义后未被调用，`dismissStuckGuide` 也未必触发。
+- **修复（均在 `web/harness.js`，未改分包 `game.js`）**：
+  1. `patchBuildingSync()`（进入大厅后执行一次）：
+     - `BuildingCommon.UpdateBuilding` 记录最近一次已渲染的 `状态|等级|UpgradeEndTime|可见` 键；新增全局 `BUILD_INFO.DATA_UPDATE` 监听，仅当状态/等级/结束时间/可见性与已渲染键不一致（或 `mStatus` 与 `GetBuildingStatus()` 不一致）时调用 `UpdateBuilding()`，无变化不重建。
+     - 包装 `BuildingCommon.onEnable`：从塔防返回大厅重新激活地图节点时，若已渲染 `mStatus`/键与 `BuildingData` 不一致则 `UpdateBuilding()`（`COMPLETE → NORMAL` 立即纠正，隐藏封顶大吉与完成多边形、恢复待机 Spine）。
+     - 新增全局 `BUILD_INFO.GROWN` 监听（`SCSpiritBuildingExpand` 到达时）：清 `BuildingDiffusionCmp.mIsSending=false` 并刷新按钮，避免早点击 no-op 后点击被永久吞掉。
+     - 包装 `BuildingCDMgr.ProcessCD(id)`：若建筑已不在升级中（`!GetIsUpgrading(id)` / `UpgradeEndTime === 0`），只清理定时器并直接返回，不再发多余的 `CSBuildingRefreshV2(id, LEVELUP)`；正常计时结束（`UpgradeEndTime` 非 0 且已过期）仍照常刷新。
+  2. `guideGuardTick()`（400ms 定时，`?skipGuideGuard=1` 时关闭）：只调用新增的 `repairStuckGuideState()`（**不调用** `guideIdleGuard()`：中途关闭 `Group-Guide` 根节点会暂停 `Guide` 窗口上的 `scheduleOnce`/tween，导致 105300/5005006 等无可见步骤的引导步骤永久卡死）：
+     - 仅在引导当前步骤 **正是 `5005114`** 且等待的 `pop_GuideSelectFangYuTa` 及其它弹窗均未打开、无可见步骤时：74001 已 Lv≥1（`OpenBuilding` case 129 永远无法再打开该弹窗）持续 ≥2s 即清理引导状态（`IsGuiding()` 同步读取 `Guide.IsGuiding()` 或回调式 `CommonUIInterface.IsGuiding(cb)`，归 false 并清阻塞计数/根层），250ms 后自动 `ShowCommonGuide(50052)` 继续「宗门令→推荐→保存→触发事件2」流程；74001 仍 Lv0 时保留 10s 宽限（避免慢加载误杀正常 50051 弹窗流程），超时才仅清理引导状态。
+     - 其他 `view` 等待型引导可能是在等玩家打开界面，不自动关闭（真实输入阻塞仍由 `dismissStuckGuide` 兜底）。
+- **未发现 `TaskData.IsTaskShow()` / `GetEntranceTaskId()` 相关缺陷**：`IsTaskShow() = !(GetEntranceTaskId()==0 && !GetCurLimitTaskInfo())`；新号在 32101/32102 可领、32103 未完成以及成长任务 20501–20505 存在时入口必显示，不会隐藏。
+- **build tag**：`4.6.3.0-opt17`（`index.html` 的 `harness.js?v=` 同步更新）。
