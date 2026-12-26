@@ -86,6 +86,8 @@ function createBingo(api, C) {
         const taskId = Number(gr.bingo_task) || 0;
         if (taskId <= 0) return;
         const row = api.config.taskRow(taskId);
+        const param = row && Array.isArray(row.parameter) ? row.parameter : [];
+        const target = param.length ? Math.max(1, Number(param[param.length - 1]) || 1) : 1;
         let task = s.tasks.find(function (x) { return Number(x.taskId) === taskId; });
         if (task && Number(task.status) === 2) return;
         let completed = false;
@@ -97,7 +99,7 @@ function createBingo(api, C) {
         if (!task) {
           task = {
             taskId: taskId,
-            progress: 1,
+            progress: target,
             status: 2,
             createTime: Date.now(),
             expiredTime: 0,
@@ -106,7 +108,7 @@ function createBingo(api, C) {
           s.tasks.push(task);
         } else {
           task.status = 2;
-          task.progress = Math.max(1, Number(task.progress) || 0);
+          task.progress = Math.max(target, Number(task.progress) || 0);
         }
         changed.push({
           TaskId: taskId,

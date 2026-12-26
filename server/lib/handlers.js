@@ -20,6 +20,7 @@ const config = require("./config");
 const chat = require("./chat");
 const world = require("./world_state");
 const buildQueue = require("./build_queue");
+const progressTrack = require("./progress_track");
 
 // 限时运营小游戏与灵池祝福子系统；在文件底部 require 后挂载，供活动信息
 // 构建器 / 通用领奖入口在运行时通过闭包调用。
@@ -863,8 +864,140 @@ function fairyLotteryChestInfo(s) {
   return { Score: Number(s.fairyLotterySum) || 0, OpenableCount: 0, Progress: 0, ScorePerChest: 100 };
 }
 
+// ---- 宾果（活动 act_type=81，格子任务配置于 bingo_task_tbbingotaskgroup）----
+let bingoTaskIdCache = null;
+function bingoTaskIdSet() {
+  if (!bingoTaskIdCache) {
+    bingoTaskIdCache = new Set();
+    (config.rawTable("bingo_task_tbbingotaskgroup") || []).forEach(function (r) {
+      const tid = Number(r.bingo_task) || 0;
+      if (tid > 0) bingoTaskIdCache.add(tid);
+    });
+  }
+  return bingoTaskIdCache;
+}
+
+function isBingoTaskId(taskId) {
+  return bingoTaskIdSet().has(Number(taskId) || 0);
+}
+
+function openBingoActivityIds(s) {
+  const serverId = Number(s && s.player && s.player.serverId) || 1;
+  return selectedActivityRows(s, serverId).filter(function (a) {
+    return Number(a.act_type) === 81;
+  }).map(function (a) { return Number(a.activy_id); });
+}
+
+// 将当前开放宾果活动（selectedActivityRows 中 act_type=81）的格子任务同步进
+// s.tasks；缺失时初始化为 status=0 / progress=0。
+function syncOpenBingoTasks(s) {
+  const added = [];
+  if (!s || !Array.isArray(s.tasks)) return added;
+  const ids = openBingoActivityIds(s);
+  if (!ids.length) return added;
+  const idSet = new Set(ids);
+  const now = Date.now();
+  const seen = new Set();
+  (config.rawTable("bingo_task_tbbingotaskgroup") || []).forEach(function (gr) {
+    if (!idSet.has(Number(gr.activity_id))) return;
+    const tid = Number(gr.bingo_task) || 0;
+    if (tid <= 0 || seen.has(tid)) return;
+    seen.add(tid);
+    if (s.tasks.some(function (t) { return Number(t.taskId) === tid; })) return;
+    const task = {
+      taskId: tid,
+      progress: 0,
+      status: 0,
+      createTime: now,
+      expiredTime: 0,
+      order: 600 + s.tasks.length
+    };
+    s.tasks.push(task);
+    added.push(task);
+  });
+  return added;
+}
+
+function taskShenYouCount(s) {
+  const st = s && s.extras && s.extras.newShenYou;
+  if (!st || typeof st !== "object") return 0;
+  let total = 0;
+  Object.keys(st).forEach(function (k) {
+    const rec = st[k];
+    if (rec && typeof rec === "object") total += Number(rec.NormalCnt) || 0;
+  });
+  return total;
+}
+
+function taskPaymentCount(s) {
+  let count = 0;
+  const history = s && s.recharge && s.recharge.history;
+  if (history && typeof history === "object") {
+    Object.keys(history).forEach(function (k) {
+      const n = Number(history[k]) || 0;
+      if (n > 0) count += n;
+    });
+  }
+  return count;
+}
+
+function progressResult(current, target) {
+  const tgt = Math.max(1, Number(target) || 1);
+  const raw = Math.max(0, Number(current) || 0);
+  return { raw: raw, current: Math.min(raw, tgt), target: tgt, met: raw >= tgt };
+}
+
+// 返回 { raw, current, target, met }，无累计进度映射时返回 null。
+function taskProgressInfo(s, row) {
+  if (!s || !row) return null;
+  const type = Number(row.task_type) || 0;
+  const param = Array.isArray(row.parameter) ? row.parameter.map(Number) : [];
+  const p0 = Number(param[0]) || 0;
+  const p1 = Number(param[1]) || 0;
+  const last = param.length ? (Number(param[param.length - 1]) || 0) : 1;
+  const ctr = ensureCounters(s);
+  switch (type) {
+    case 7001: // [count] 斗法台挑战次数
+      return progressResult(Number(ctr.arenaBattles) || 0, p0 || 1);
+    case 1025: // [minSoldierId, maxSoldierId, count] 训练战斗弟子
+      if (param.length > 1) return progressResult(soldiersTrainedInRange(s, p0, p1), last);
+      return progressResult(Number(ctr.soldiers) || 0, p0 || last);
+    case 21113: // [count] 仙门科技捐献次数
+      return progressResult(Number(ctr.guildTechDonate) || 0, p0 || last);
+    case 2003: // [count] 唤灵次数
+      return progressResult(Math.max(Number(ctr.draws) || 0, Number(s.fairyLotterySum) || 0), p0 || 1);
+    case 9900001: // [days] 登录天数
+      return progressResult(loginDayNum(s), p0 || last);
+    case 21109: // [count] 堪舆任务完成次数
+    case 21119: // [count] 勘舆/雷达任务
+      return progressResult(Math.max(Number(ctr.radar) || 0, Number(s.radar && s.radar.finishedTaskCnt) || 0), p0 || last);
+    case 9900004: // [count] 消耗体力（灵域行军体力）
+      return progressResult(Number(ctr.staminaSpent) || 0, p0 || last);
+    case 200001: { // [itemId, count] 使用道具
+      const need = param.length > 1 ? p1 : last;
+      return progressResult(progressTrack.itemSpent(s, p0), need);
+    }
+    case 24018: // [count] 进行古宝神游次数
+      return progressResult(taskShenYouCount(s), p0 || last);
+    case 21115: // [count] 讨伐妖王次数
+      return progressResult(Math.max(Number(ctr.bossBattleCount) || 0, Number(ctr.yaowangBattle) || 0), p0 || last);
+    case 200017: // [minutes] 使用道具加速（按分钟累计）
+      return progressResult(Math.floor((Number(ctr.speedUpMs) || 0) / 60000), p0 || last);
+    case 21005: // [count] 仙门内互助次数
+      return progressResult(Number(ctr.guildHelpCount) || 0, p0 || last);
+    case 21110: // [count] 发起集结并击败妖兽次数
+      return progressResult(Number(ctr.rallyMonsterWins) || 0, p0 || last);
+    case 9900002: // [count] 任意付费次数
+      return progressResult(taskPaymentCount(s), p0 || last);
+    default:
+      return null;
+  }
+}
+
 function taskConditionMet(s, row) {
   if (!s || !row) return false;
+  const progressKnown = taskProgressInfo(s, row);
+  if (progressKnown) return progressKnown.met;
   const type = Number(row.task_type) || 0;
   const param = Array.isArray(row.parameter) ? row.parameter.map(Number) : [];
   const p0 = param[0] || 0;
@@ -900,19 +1033,8 @@ function taskConditionMet(s, row) {
       return !!(s.td && Array.isArray(s.td.passed) && s.td.passed.indexOf(p0) >= 0);
     case 21001: // [1] joined/created guild
       return !!s.guild;
-    case 7001: // [count] arena battles
-      return (Number(ctr.arenaBattles) || 0) >= (p0 || 1);
-    case 9900001: // [days] login days (daily task 1201 etc.)
-      return (p0 || 1) <= 1;
-    case 21119: // [count] radar/堪舆 tasks
-    case 21109: { // [count] daily 堪舆
-      const radarCount = Math.max(Number(ctr.radar) || 0, Number(s.radar && s.radar.finishedTaskCnt) || 0);
-      return radarCount >= (p0 || last);
-    }
     case 23007: // [count] 仙舟押送
       return (Number(ctr.xianzhou) || 0) >= (p0 || last);
-    case 21113: // [count] guild tech donate (daily)
-      return (Number(ctr.guildTechDonate) || 0) >= (p0 || last);
     case 21103: { // [monsterLv, count] world map monsters of at least monsterLv
       const need = param.length > 1 ? p1 : 1;
       const kills = s.worldMonsterKills && typeof s.worldMonsterKills === "object" ? s.worldMonsterKills : {};
@@ -927,10 +1049,6 @@ function taskConditionMet(s, row) {
     }
     case 21121: // [count] guild tech donate (prestige task)
       return (Number(ctr.guildTechDonate) || 0) >= (p0 || last);
-    case 1025: { // [soldierMin, soldierMax, count]
-      if (param.length > 1) return soldiersTrainedInRange(s, p0, p1) >= last;
-      return Number(ctr.soldiers || 0) >= (p0 || last);
-    }
     case 22006: // [gongfaNodeId, level]
       return technologyNodeLevel(s, p0) >= (param.length > 1 ? p1 : 1);
     case 1032: { // [prestigeLevel] 宗门威望达到 N 点（按 prestige_tbprestige 阈值）
@@ -950,6 +1068,9 @@ function evaluateTasks(state) {
   if (!s || !Array.isArray(s.tasks)) return [];
   const now = Date.now();
   const dirty = new Set();
+
+  // 当前开放的宾果活动格子任务同步进任务列表（新增条目也会推送给客户端）。
+  syncOpenBingoTasks(s).forEach(function (t) { dirty.add(t); });
 
   const addTask = function (taskId) {
     const id = Number(taskId) || 0;
@@ -981,6 +1102,20 @@ function evaluateTasks(state) {
       if (!t || Number(t.status) !== 0) continue;
       const row = config.taskRow(id);
       if (!row) continue;
+      if (isBingoTaskId(id)) {
+        const prog = taskProgressInfo(s, row);
+        if (prog) {
+          const shown = prog.met ? Math.max(1, prog.target) : Math.min(prog.raw, prog.target);
+          if (Number(t.progress) !== shown) { t.progress = shown; dirty.add(t); }
+          if (prog.met) {
+            t.progress = Math.max(1, prog.target);
+            t.status = 1;
+            dirty.add(t);
+            progressed = true;
+          }
+          continue;
+        }
+      }
       const isHidden = Number(row.task_system) === 23;
       if (isHidden) {
         if (id === 2300005 && buildingLevel(s, 1001) < 4) continue;
@@ -1031,6 +1166,16 @@ function evaluateTasks(state) {
 function taskChangedPush(s, changed) {
   if (!changed || !changed.length) return null;
   return { name: "SCTaskChangedNotifyResp", obj: { RoleId: s.player.roleId, Tasks: changed } };
+}
+
+// Evaluate tasks after a real progress event, persist any changes and append
+// SCTaskChangedNotifyResp so the client updates immediately.
+function appendTaskChanges(s, out) {
+  const changed = evaluateTasks(s);
+  if (changed.length) store.save();
+  const push = taskChangedPush(s, changed);
+  if (push && Array.isArray(out)) out.push(push);
+  return changed;
 }
 
 function mailListObj(s) {
@@ -1971,6 +2116,7 @@ function consumeItems(s, itemId, count) {
   if (itemId <= 0 || count <= 0 || have < count) return false;
   const left = have - count;
   if (left > 0) s.items[String(itemId)] = left; else delete s.items[String(itemId)];
+  progressTrack.trackItemSpent(s, itemId, count);
   return true;
 }
 
@@ -2596,6 +2742,8 @@ function spendEnergy(s, cost) {
   if (have < cost) return false;
   s.items[key] = have - cost;
   if (!s.items[key]) delete s.items[key];
+  progressTrack.trackItemSpent(s, SLG_TUNING.energyItemId, cost);
+  progressTrack.trackStaminaSpent(s, cost);
   return true;
 }
 
@@ -2979,6 +3127,11 @@ function arriveAtNode(s, a, now, frames) {
     if (!s.worldMonsterKills || typeof s.worldMonsterKills !== "object") s.worldMonsterKills = {};
     s.worldMonsterKills[String(killedLv)] = (Number(s.worldMonsterKills[String(killedLv)]) || 0) + 1;
     bumpCounter(s, "worldMonsters", 1);
+    const wr = world.data();
+    const rallyRec = wr && wr.rallies ? wr.rallies[String(a.id)] : null;
+    if (rallyRec && Number(rallyRec.leaderRoleId) === Number(s.player.roleId)) {
+      progressTrack.bump(s, "rallyMonsterWins", 1);
+    }
     const monsterChanged = evaluateTasks(s);
     frames.push(scenePush(s, [{ SCMapNodeDisappear: { Id: node.id } }]));
     frames.push(itemListPush(s));
@@ -3177,6 +3330,7 @@ function worldMarch(ctx, body, defaultType) {
       out.push(itemListPush(s));
       return out;
     }
+    appendTaskChanges(s, out);
     const targetEntry = realRoleById(assistTargetId);
     const targetState = targetEntry ? targetEntry.state : null;
     const tslg = targetState ? (targetState.slg || {}) : {};
@@ -3277,6 +3431,7 @@ function worldMarch(ctx, body, defaultType) {
     out.push(itemListPush(s));
     return out;
   }
+  appendTaskChanges(s, out);
 
   const originX = Number(slg.x) || slg.homeX;
   const originY = Number(slg.y) || slg.homeY;
@@ -5247,6 +5402,7 @@ function buyGift(body, times, respName) {
       if (okLimit && cost > 0 && have >= cost) {
         s.items[String(voucherItem)] = have - cost;
         if (s.items[String(voucherItem)] <= 0) delete s.items[String(voucherItem)];
+        progressTrack.trackItemSpent(s, voucherItem, cost);
         const res = grantRechargeGift(s, gift, timesN, { payType: isPaid ? "VOUCHER_PAY" : "VOUCHER" });
         if (res.ok) {
           res.items.forEach(function (r) { items.push(r); });
@@ -5284,6 +5440,7 @@ function buyGift(body, times, respName) {
   if (queueChanged) {
     out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
   }
+  if (voucherRechargeGranted) appendTaskChanges(s, out);
   return out;
 }
 
@@ -6847,6 +7004,7 @@ const explicit = {
     cost.forEach(function (it) {
       s.items[String(it.ItemId)] = (Number(s.items[String(it.ItemId)]) || 0) - it.ItemNum;
       if (s.items[String(it.ItemId)] <= 0) delete s.items[String(it.ItemId)];
+      progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
     });
     const now = Date.now();
     const perMs = Math.max(1000, Number(cfg.produce_cost_time) || 40000);
@@ -6871,6 +7029,7 @@ const explicit = {
     const bid = Number(body && body.BuildingId) || 0;
     const rec = s.soldierTrain ? s.soldierTrain[String(bid)] : null;
     const out = [{ name: "SCSpeedUpTrainSolidersResp", obj: { BuildingId: bid, LeftItems: [] } }];
+    let taskChanged = [];
     if (!rec) return out;
     const now = Date.now();
     const left = Math.max(0, Number(rec.endTime) - now);
@@ -6884,6 +7043,7 @@ const explicit = {
         if (price > 0) {
           s.items["2"] = (Number(s.items["2"]) || 0) - price;
           if (s.items["2"] <= 0) delete s.items["2"];
+          progressTrack.trackItemSpent(s, 2, price);
         }
         rec.endTime = now;
       } else {
@@ -6904,13 +7064,19 @@ const explicit = {
         Object.keys(agg).forEach(function (k) {
           s.items[k] = (Number(s.items[k]) || 0) - agg[k];
           if (s.items[k] <= 0) delete s.items[k];
+          progressTrack.trackItemSpent(s, k, agg[k]);
         });
+        progressTrack.trackSpeedUpMs(s, speedMs);
         rec.endTime = Math.max(now, Number(rec.endTime) - speedMs);
       }
       store.save();
+      taskChanged = evaluateTasks(s);
+      if (taskChanged.length) store.save();
     }
     out.push(soldierTrainNotifyObj(s, bid));
     out.push({ name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } });
+    const push = taskChangedPush(s, taskChanged);
+    if (push) out.push(push);
     return out;
   },
 
@@ -6985,6 +7151,7 @@ const explicit = {
     cost.forEach(function (it) {
       s.items[String(it.ItemId)] = (Number(s.items[String(it.ItemId)]) || 0) - it.ItemNum;
       if (s.items[String(it.ItemId)] <= 0) delete s.items[String(it.ItemId)];
+      progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
     });
     const now = Date.now();
     const dur = Math.max(0, Number(sub.time) || 0);
@@ -7067,7 +7234,9 @@ const explicit = {
     spend.forEach(function (it) {
       s.items[String(it.iid)] = (Number(s.items[String(it.iid)]) || 0) - it.cnt;
       if (s.items[String(it.iid)] <= 0) delete s.items[String(it.iid)];
+      progressTrack.trackItemSpent(s, it.iid, it.cnt);
     });
+    progressTrack.trackSpeedUpMs(s, reduceMs);
     const now = Date.now();
     rec.endTime = Math.max(now, Number(rec.endTime) - reduceMs);
     let out;
@@ -7076,15 +7245,15 @@ const explicit = {
       rec.status = 1;
       rec.startTime = 0;
       rec.endTime = 0;
-      const changed = evaluateTasks(s);
       out = [{ name: "SCTechnologyUpgradeCompleteResp", obj: { RoleId: s.player.roleId, Technology: gongfaNodeStruct(nodeId, rec) } }];
-      const push = taskChangedPush(s, changed);
-      if (push) out.push(push);
     } else {
       out = [{ name: "SCTechnologyUpgradeSpeedResp", obj: { RoleId: s.player.roleId, Technology: gongfaNodeStruct(nodeId, rec) } }];
     }
+    const changed = evaluateTasks(s);
     store.save();
     out.push({ name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } });
+    const push = taskChangedPush(s, changed);
+    if (push) out.push(push);
     return out;
   },
 
@@ -8427,6 +8596,7 @@ const explicit = {
       fresh.push(activityInfoObj(s, a, nowSec));
     });
     if (fresh.length) out.push({ name: "SCNotifyActivityInfo", obj: { Infos: fresh } });
+    appendTaskChanges(s, out);
     return out;
   },
 
@@ -8899,8 +9069,10 @@ const explicit = {
         if (hasItem) {
           s.items[String(itemId)] = Number(s.items[String(itemId)]) - 1;
           if (!s.items[String(itemId)]) delete s.items[String(itemId)];
+          progressTrack.trackItemSpent(s, itemId, 1);
         } else {
           s.items["2"] = Number(s.items["2"]) - 20;
+          progressTrack.trackItemSpent(s, 2, 20);
         }
         speedUpArmy(target, now);
         out.push(progressPush(s, target, now));
@@ -9548,6 +9720,7 @@ const explicit = {
             const key = String(it.ItemId);
             const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
             if (left > 0) s.items[key] = left; else delete s.items[key];
+            progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
           });
           p.level = Number(next.level);
           p.power = Number(next.power) || p.power || 0;
@@ -9584,6 +9757,7 @@ const explicit = {
             const key = String(it.ItemId);
             const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
             if (left > 0) s.items[key] = left; else delete s.items[key];
+            progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
           });
           p.realm = Number(next.realm_lv);
           p.power = (Number(p.power) || 0) + (Number(next.power) || 0);
@@ -9617,6 +9791,7 @@ const explicit = {
           const key = String(it.ItemId);
           const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
           if (left > 0) s.items[key] = left; else delete s.items[key];
+          progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
         });
         const cfg = config.petRow(petId) || {};
         const dropGroup = advanced ? Number(cfg.refine_drop_special) || 0 : Number(cfg.refine_drop_normal) || 0;
@@ -9895,6 +10070,7 @@ const explicit = {
           Object.keys(needed).forEach(function (k) {
             const left = (Number(s.items[k]) || 0) - needed[k];
             if (left > 0) s.items[k] = left; else delete s.items[k];
+            progressTrack.trackItemSpent(s, k, needed[k]);
           });
           const jrow = (config.table("disciple_tbdisciplejingjie") || []).find(function (r) { return Number(r.id) === Number(a.realm); });
           const cap = jrow ? Math.max(0, Number(jrow.exp) || 0) : 0;
@@ -9984,6 +10160,7 @@ const explicit = {
     }
     s.items[String(xisuiId)] = Number(s.items[String(xisuiId)]) - xisuiCount;
     if (!s.items[String(xisuiId)]) delete s.items[String(xisuiId)];
+    progressTrack.trackItemSpent(s, xisuiId, xisuiCount);
     if (!Array.isArray(a.attrs)) a.attrs = [];
     const rows = config.table("disciple_tbdiscipleattr") || [];
     const attrIds = rows.map(function (r) { return Number(r.id); }).filter(function (n) { return n > 0; });
@@ -11357,11 +11534,17 @@ const explicit = {
       return true;
     });
     daily.count = (Number(daily.count) || 0) + 1;
+    if (helped) progressTrack.bump(s, "guildHelpCount", 1);
     world.save();
-    return [{
+    const changed = evaluateTasks(s);
+    store.save();
+    const out = [{
       name: "SCGuildHelpOtherReduceTimeResp",
       obj: { Count: helped ? 1 : 0, Items: [], TodayRewardedCount: Number(daily.count) || 0 }
     }];
+    const push = taskChangedPush(s, changed);
+    if (push) out.push(push);
+    return out;
   },
 
   CSGongFaAddMutualAidBuildingReq: function (ctx, body) {
@@ -12160,6 +12343,7 @@ const explicit = {
         spend.forEach(function (it) {
           const left = (Number(s.items[String(it.id)]) || 0) - it.cnt;
           if (left > 0) s.items[String(it.id)] = left; else delete s.items[String(it.id)];
+          progressTrack.trackItemSpent(s, it.id, it.cnt);
           withOtherState(partnerId, function (ts) { addItem(ts, it.id, it.cnt); });
         });
         addProgress = Math.max(1, totalCount * 2);
@@ -12585,6 +12769,7 @@ const explicit = {
           if (price > 0) {
             const leftLingyu = (Number(s.items["2"]) || 0) - price;
             if (leftLingyu > 0) s.items["2"] = leftLingyu; else delete s.items["2"];
+            progressTrack.trackItemSpent(s, 2, price);
           }
           const res = completeBuildingUpgrade(s, b);
           completed = res.changed;
@@ -12619,10 +12804,12 @@ const explicit = {
             const key = String(it.ItemId);
             const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
             if (left > 0) s.items[key] = left; else delete s.items[key];
+            progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
           });
           if (lingyuCost > 0) {
             const leftLingyu = (Number(s.items["2"]) || 0) - lingyuCost;
             if (leftLingyu > 0) s.items["2"] = leftLingyu; else delete s.items["2"];
+            progressTrack.trackItemSpent(s, 2, lingyuCost);
           }
           oldLevel = curLv;
           if (instant || duration <= 0) {
@@ -12847,6 +13034,7 @@ const explicit = {
       if (targets.length > 0) {
         s.items[String(itemId)] = owned - 1;
         if (!s.items[String(itemId)]) delete s.items[String(itemId)];
+        progressTrack.trackItemSpent(s, itemId, 1);
         targets.forEach(function (cell) {
           if (Number(cell.hp) > 0) {
             cell.hp = Math.max(0, Number(cell.hp) - power);
@@ -13143,6 +13331,7 @@ const explicit = {
       }];
     }
     s.items[currency] = Number(s.items[currency]) - price;
+    progressTrack.trackItemSpent(s, currency, price);
     const gain = (Number(ware.num) || 1) * count;
     addItem(s, ware.item, gain);
     bought[ware.id] = already + count;
@@ -13267,6 +13456,7 @@ const explicit = {
           const key = String(it.ItemId);
           const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
           if (left > 0) s.items[key] = left; else delete s.items[key];
+          progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
         });
         lv += 1;
         gained += 1;
@@ -13365,6 +13555,7 @@ const explicit = {
         if ((Number(s.items["3"]) || 0) < cost) break;
         s.items["3"] = Number(s.items["3"]) - cost;
         if (!s.items["3"]) delete s.items["3"];
+        progressTrack.trackItemSpent(s, 3, cost);
         g.level = (Number(g.level) || 1) + 1;
         added += 1;
       }
@@ -13405,6 +13596,7 @@ const explicit = {
               const key = String(it.ItemId);
               const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
               if (left > 0) s.items[key] = left; else delete s.items[key];
+              progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
             });
             g.star = Number(next.star) || 0;
             g.stage = Number(next.stage) || 0;
@@ -13435,6 +13627,7 @@ const explicit = {
           const key = String(it.ItemId);
           const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
           if (left > 0) s.items[key] = left; else delete s.items[key];
+          progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
         });
         const nextUid = (s.gears || []).reduce(function (m, g) { return Math.max(m, g.uid); }, 0) + 1;
         s.gears.push({ uid: nextUid, cfgId: cfgId, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
@@ -13460,6 +13653,7 @@ const explicit = {
       if (debrisId > 0 && need > 0 && (Number(s.items[String(debrisId)]) || 0) >= need) {
         s.items[String(debrisId)] = Number(s.items[String(debrisId)]) - need;
         if (!s.items[String(debrisId)]) delete s.items[String(debrisId)];
+        progressTrack.trackItemSpent(s, debrisId, need);
         if (!Array.isArray(s.artifacts)) s.artifacts = [];
         s.artifacts.push({ cfgId: cfgId, star: 1, starStage: 0 });
         evaluateTasks(s);
@@ -13490,6 +13684,7 @@ const explicit = {
         if (debrisId > 0 && need > 0 && (Number(s.items[String(debrisId)]) || 0) >= need) {
           s.items[String(debrisId)] = Number(s.items[String(debrisId)]) - need;
           if (!s.items[String(debrisId)]) delete s.items[String(debrisId)];
+          progressTrack.trackItemSpent(s, debrisId, need);
           a.star = Number(next.star) || 0;
           a.starStage = Number(next.stage) || 0;
           evaluateTasks(s);
@@ -13513,6 +13708,7 @@ const explicit = {
       return [{ name: "SCFairyLotteryV3", obj: { Items: [] } }];
     }
     s.items["2"] = Number(s.items["2"]) - cost;
+    progressTrack.trackItemSpent(s, 2, cost);
     const pool = (config.table("character_tbfairy") || []).filter(function (r) {
       return Number(r.color) <= 3;
     });
@@ -13587,6 +13783,7 @@ const explicit = {
     costs.forEach(function (it) {
       s.items[String(it.ItemId)] = (Number(s.items[String(it.ItemId)]) || 0) - it.ItemNum;
       if (s.items[String(it.ItemId)] <= 0) delete s.items[String(it.ItemId)];
+      progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
     });
     if (isFree) s.fairyFree.used = (Number(s.fairyFree.used) || 0) + 1;
     if (!Array.isArray(s.fairies)) s.fairies = [];
@@ -13681,6 +13878,7 @@ const explicit = {
     }
     s.items[String(debrisId)] = (Number(s.items[String(debrisId)]) || 0) - cost;
     if (s.items[String(debrisId)] <= 0) delete s.items[String(debrisId)];
+    progressTrack.trackItemSpent(s, debrisId, cost);
     f.star = nextStar;
     f.starStage = nextStage;
     const changed = evaluateTasks(s);
@@ -13753,6 +13951,7 @@ const explicit = {
       if (!cfg || !(Number(cfg.func_type) > 0 || Number(cfg.auto_type) > 0) || !(count > 0) || have < count) return;
       s.items[key] = have - count;
       if (!s.items[key]) delete s.items[key];
+      progressTrack.trackItemSpent(s, key, count);
       used = true;
       const chestIds = Array.isArray(cfg.chest_id) ? cfg.chest_id.map(Number).filter(function (n) { return n > 0; }) : [];
       chestIds.forEach(function (cid) {
@@ -13768,8 +13967,9 @@ const explicit = {
       }
       if (Number(cfg.auto_type) > 0) tryAutoConvertItem(s, itemId, count, Date.now());
     });
+    let batchTaskChanged = [];
     if (used) {
-      evaluateTasks(s);
+      batchTaskChanged = evaluateTasks(s);
       store.save();
     }
     const out = [
@@ -13783,6 +13983,8 @@ const explicit = {
     if (queueChanged) {
       out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
     }
+    const batchTaskPush = taskChangedPush(s, batchTaskChanged);
+    if (batchTaskPush) out.push(batchTaskPush);
     return out;
   },
 
@@ -13821,6 +14023,7 @@ const explicit = {
       const key = String(it.ItemId);
       const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
       if (left > 0) s.items[key] = left; else delete s.items[key];
+      progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
     });
     const g = ensureGuild(s, name);
     g.notice = String((body && body.OuterNotice) || "").trim() || g.notice;
@@ -14059,6 +14262,7 @@ const explicit = {
     }
     s.items[key] = have - count;
     if (!s.items[key]) delete s.items[key];
+    progressTrack.trackItemSpent(s, key, count);
     const rewards = [];
     const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
     let privilegeChanged = false;
@@ -14098,7 +14302,7 @@ const explicit = {
     }
     // Auto-convert consumables (fairy/pet/disciple tokens) also have an effect.
     if (Number(cfg.auto_type) > 0) tryAutoConvertItem(s, itemId, count, Date.now());
-    evaluateTasks(s);
+    const taskChanged = evaluateTasks(s);
     store.save();
     const out = [
       { name: "SCUseItemResp", obj: { ItemId: itemId, Count: count, RewardItems: rewards } },
@@ -14111,6 +14315,8 @@ const explicit = {
     if (queueChanged) {
       out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
     }
+    const taskPush = taskChangedPush(s, taskChanged);
+    if (taskPush) out.push(taskPush);
     return out;
   },
 
@@ -14133,6 +14339,7 @@ const explicit = {
             const key = String(it.ItemId);
             const left = (Number(s.items[key]) || 0) - Number(it.ItemNum);
             if (left > 0) s.items[key] = left; else delete s.items[key];
+            progressTrack.trackItemSpent(s, it.ItemId, it.ItemNum);
           });
           b.modules[String(moduleType)] = cur + 1;
           store.save();
@@ -14204,6 +14411,7 @@ const explicit = {
           if (price > 0) {
             const left = (Number(s.items["2"]) || 0) - price;
             if (left > 0) s.items["2"] = left; else delete s.items["2"];
+            progressTrack.trackItemSpent(s, 2, price);
           }
           const res = completeBuildingUpgrade(s, b);
           completed = res.changed;
@@ -14239,8 +14447,10 @@ const explicit = {
             const count = agg[k];
             const left = (Number(s.items[k]) || 0) - count;
             if (left > 0) s.items[k] = left; else delete s.items[k];
+            progressTrack.trackItemSpent(s, k, count);
             speedMs += speedupItemDurationMs(Number(k)) * count;
           });
+          progressTrack.trackSpeedUpMs(s, speedMs);
           const after = end - speedMs;
           if (after <= now) {
             const res = completeBuildingUpgrade(s, b);
@@ -14317,6 +14527,9 @@ const explicit = {
     const claimed = [];
     (s.tasks || []).forEach(function (t) {
       if (t.status !== 1) return;
+      // 宾果格子任务只能通过 CSActGetBingoTaskReawrdReq 领取，避免绕过
+      // claimedGroups 同步与连线/大奖校验。
+      if (isBingoTaskId(t.taskId)) return;
       if (ids.length && ids.indexOf(t.taskId) < 0) return;
       t.status = 2;
       t.progress = Math.max(1, t.progress || 0);
@@ -14549,6 +14762,7 @@ const explicit = {
       }
       s.items["2"] = Number(s.items["2"]) - cost;
       if (!s.items["2"]) delete s.items["2"];
+      progressTrack.trackItemSpent(s, 2, cost);
       charged = true;
     }
     // Accepted (Status=1) tasks and tasks named in LockTaskIds stay untouched.
@@ -14706,6 +14920,7 @@ const explicit = {
       if (cost > 0) {
         s.items["2"] = have - cost;
         if (!s.items["2"]) delete s.items["2"];
+        progressTrack.trackItemSpent(s, 2, cost);
       }
       c.matchRefreshCnt = cur + 1;
       c.lastRefeshMs = Date.now();
@@ -15013,6 +15228,7 @@ const explicit = {
     if (cost > 0 && bought < maxBuy && (Number(s.items["2"]) || 0) >= cost) {
       s.items["2"] = Number(s.items["2"]) - cost;
       if (!s.items["2"]) delete s.items["2"];
+      progressTrack.trackItemSpent(s, 2, cost);
       c.battleCntBuffer = bought + 1;
       store.save();
     }
@@ -15755,6 +15971,7 @@ const explicit = {
     // GvG boss is a guild activity: players without a guild cannot attack.
     if (s.guild && (Number(b.attacks) || 0) < limit) {
       b.attacks = (Number(b.attacks) || 0) + 1;
+      progressTrack.bump(s, "bossBattleCount", 1);
       // 单机沙盒：伤害按玩家真实战力换算，累计入库并写战报。
       const dmg = Math.max(1, Math.round(playerCombatScore(s) * 8));
       b.totalDamage = (Number(b.totalDamage) || 0) + dmg;
@@ -15766,6 +15983,7 @@ const explicit = {
       });
       if (b.records.length > 40) b.records = b.records.slice(-40);
       store.save();
+      appendTaskChanges(s, out);
       out.push({ name: "SCNotifyGvGBossMaxRecordUpdate", obj: { Damage: dmg, BossId: Number(b.bossId) || 20001 } });
     }
     out.push({ name: "SCQueryGvGBossActInfoResp", obj: {
@@ -15897,6 +16115,7 @@ const explicit = {
     if (itemId > 0 && need > 0 && (Number(s.items[String(itemId)]) || 0) >= need && (Number(b.bonusLevel) || 1) < maxLevel) {
       s.items[String(itemId)] = Number(s.items[String(itemId)]) - need;
       if (!s.items[String(itemId)]) delete s.items[String(itemId)];
+      progressTrack.trackItemSpent(s, itemId, need);
       b.bonusProgress = (Number(b.bonusProgress) || 0) + 1;
       b.donateCount = (Number(b.donateCount) || 0) + 1;
       const perLevel = 10;
@@ -16014,6 +16233,7 @@ const explicit = {
       if ((Number(s.items["6"]) || 0) >= need) {
         s.items["6"] = Number(s.items["6"]) - need;
         if (!s.items["6"]) delete s.items["6"];
+        progressTrack.trackItemSpent(s, 6, need);
         gain = count * conversion;
         paid = count;
         g.hall.donatePayUsed = (Number(g.hall.donatePayUsed) || 0) + count;
@@ -16134,6 +16354,7 @@ const explicit = {
           if (payItem > 0 && need > 0 && (Number(s.items[String(payItem)]) || 0) >= need) {
             s.items[String(payItem)] = Number(s.items[String(payItem)]) - need;
             if (!s.items[String(payItem)]) delete s.items[String(payItem)];
+            progressTrack.trackItemSpent(s, payItem, need);
             g.tech.payUsed = (Number(g.tech.payUsed) || 0) + 1;
             canDonate = true;
           }
@@ -16211,6 +16432,7 @@ const explicit = {
         if (cost > 0) {
           const left = (Number(s.items["3"]) || 0) - cost;
           if (left > 0) s.items["3"] = left; else delete s.items["3"];
+          progressTrack.trackItemSpent(s, 3, cost);
         }
         g.simpleName = name;
         guildLogPush(g, s, 14, s.player.name, name);
@@ -16351,6 +16573,9 @@ const explicit = {
     const claimed = [];
     (s.tasks || []).forEach(function (t) {
       if (t.status !== 1) return;
+      // 宾果格子任务只能通过 CSActGetBingoTaskReawrdReq 领取，避免绕过
+      // claimedGroups 同步与连线/大奖校验。
+      if (isBingoTaskId(t.taskId)) return;
       if (ids.length && ids.indexOf(t.taskId) < 0) return;
       const row = config.taskRow(t.taskId);
       const isDaily = DAILY_TASK_IDS.indexOf(Number(t.taskId)) >= 0 || (row && Number(row.reset_type) === 1);
@@ -16451,6 +16676,7 @@ const explicit = {
       if (have < count) return;
       s.items[String(itemId)] = have - count;
       if (!s.items[String(itemId)]) delete s.items[String(itemId)];
+      progressTrack.trackItemSpent(s, itemId, count);
       accepted[String(itemId)] = count;
       total += count;
     });
@@ -16879,7 +17105,9 @@ const guild = createGuildHandlers({
   guildApplyList: guildApplyList,
   guildApplyInfoObj: guildApplyInfoObj,
   guildLogPush: guildLogPush,
-  world: world
+  world: world,
+  evaluateTasks: evaluateTasks,
+  taskChangedPush: taskChangedPush
 });
 Object.assign(explicit, guild.handlers);
 Object.assign(explicitResponseNames, guild.responseNames);

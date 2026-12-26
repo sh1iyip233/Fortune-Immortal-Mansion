@@ -11,6 +11,7 @@
 function createGuildActivity(api, C) {
   const store = api.store;
   const constVal = C.constVal;
+  const progressTrack = require("./progress_track");
 
   function nowSec() { return Math.floor(Date.now() / 1000); }
   function persist() {
@@ -621,6 +622,7 @@ function createGuildActivity(api, C) {
       if (dayCount >= 3) return [];
       const damage = Math.max(1000, Math.round(combatOf(s) * 10));
       b.challengeCount[String(roleId)] = dayCount + 1;
+      progressTrack.bump(s, "bossBattleCount", 1);
       b.damageByRole[String(roleId)] = (Number(b.damageByRole[String(roleId)]) || 0) + damage;
       b.totalDamage = Object.keys(b.damageByRole).reduce(function (a, k) { return a + (Number(b.damageByRole[k]) || 0); }, 0);
       b.rankList = Object.keys(b.damageByRole).map(function (k) {
@@ -629,7 +631,12 @@ function createGuildActivity(api, C) {
         return { Rank: i + 1, RoleId: r.roleId, Damage: r.damage };
       });
       saveAll();
-      return [];
+      const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+      if (changed.length) saveAll();
+      const out = [];
+      const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
+      if (push) out.push(push);
+      return out;
     },
 
     CSGuildSingleBossProgressRewardReq: function (ctx, body) {
@@ -932,6 +939,7 @@ function createGuildActivity(api, C) {
       if (price > 0) {
         const left = (Number(s.items["2"]) || 0) - price;
         if (left > 0) s.items["2"] = left; else delete s.items["2"];
+        progressTrack.trackItemSpent(s, 2, price);
       }
       const granted = [];
       buyItems.forEach(function (it) {
@@ -948,6 +956,10 @@ function createGuildActivity(api, C) {
         obj: { Result: 0, BuyItems: granted }
       }];
       if (api.itemListPush) out.push(api.itemListPush(s));
+      const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+      if (changed.length) saveAll();
+      const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
+      if (push) out.push(push);
       return out;
     },
 

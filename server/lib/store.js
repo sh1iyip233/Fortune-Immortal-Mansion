@@ -419,7 +419,7 @@ function defaults(opts) {
     soldierTrain: {},
     soldiersTrained: {},
     worldMonsterKills: {},
-    counters: { draws: 0, recruits: 0, linggen: 0, recruitOrReject: 0, arenaBattles: 0, radar: 0, worldMonsters: 0, guildDonate: 0, guildTechDonate: 0, soldiers: 0, xianzhou: 0, loginDays: 1 },
+    counters: { draws: 0, recruits: 0, linggen: 0, recruitOrReject: 0, arenaBattles: 0, radar: 0, worldMonsters: 0, guildDonate: 0, guildTechDonate: 0, soldiers: 0, xianzhou: 0, loginDays: 1, speedUpMs: 0, staminaSpent: 0, guildHelpCount: 0, bossBattleCount: 0, rallyMonsterWins: 0, itemSpent: {} },
     dailyResetDay: today,
     dailyMailDay: "",
     dailyNews: { likes: {}, liked: {} },
@@ -683,10 +683,11 @@ function normalizeState(state, opts) {
   }
 
   if (!state.counters || typeof state.counters !== "object") state.counters = {};
-  ["draws", "recruits", "linggen", "recruitOrReject", "arenaBattles", "radar", "worldMonsters", "guildDonate", "guildTechDonate", "soldiers", "xianzhou", "loginDays", "limitedChallenge"].forEach(function (ck) {
+  ["draws", "recruits", "linggen", "recruitOrReject", "arenaBattles", "radar", "worldMonsters", "guildDonate", "guildTechDonate", "soldiers", "xianzhou", "loginDays", "limitedChallenge", "speedUpMs", "staminaSpent", "guildHelpCount", "bossBattleCount", "rallyMonsterWins"].forEach(function (ck) {
     if (!Number.isFinite(Number(state.counters[ck]))) state.counters[ck] = 0;
   });
   if (!Number.isFinite(Number(state.counters.loginDays)) || Number(state.counters.loginDays) < 1) state.counters.loginDays = 1;
+  if (!state.counters.itemSpent || typeof state.counters.itemSpent !== "object") state.counters.itemSpent = {};
 
   if (!state.delegation || typeof state.delegation !== "object") state.delegation = { infos: [] };
   if (!Array.isArray(state.delegation.infos)) state.delegation.infos = [];

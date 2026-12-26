@@ -5,6 +5,8 @@
  * existing save/reload pipeline keeps working without extra files.
  */
 
+const progressTrack = require("./progress_track");
+
 function createCommon(api) {
   const config = api.config || require("./config");
   const store = api.store;
@@ -83,6 +85,7 @@ function createCommon(api) {
     if (have < n) return false;
     const left = have - n;
     if (left > 0) s.items[String(id)] = left; else delete s.items[String(id)];
+    progressTrack.trackItemSpent(s, id, n);
     return true;
   }
 

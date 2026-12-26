@@ -1,6 +1,8 @@
 "use strict";
 /* 丹房 / 炼丹整条链路 */
 
+const progressTrack = require("./progress_track");
+
 module.exports = function createAlchimiaHandlers(api, C) {
   const store = C.store;
   const num = C.num;
@@ -281,18 +283,22 @@ module.exports = function createAlchimiaHandlers(api, C) {
         const leftItems = [];
         if (line) {
           const nowMs = Date.now();
-          let remain = Math.max(0, num(line.endMs) - nowMs);
+          const oldEnd = num(line.endMs);
+          let remain = Math.max(0, oldEnd - nowMs);
           let paid = false;
           const costItems = Array.isArray(body && body.CostItems) ? body.CostItems : [];
           if (costItems.length) {
             const consumed = C.consumeCostList(s, costItems);
             paid = consumed.ok;
             if (paid) {
-              let gain = 0;
+              let gainMs = 0;
               consumed.items.forEach(function (it) {
-                gain += Math.max(1, num(C.itemParam(it.ItemId, 0)) || 1) * it.ItemNum;
+                let per = num(C.speedupItemMs(it.ItemId));
+                if (!(per > 0)) per = Math.max(1, num(C.itemParam(it.ItemId, 0)) || 1) * 1000;
+                gainMs += per * it.ItemNum;
               });
-              remain = Math.max(0, remain - gain * 1000);
+              remain = Math.max(0, remain - gainMs);
+              progressTrack.trackSpeedUpMs(s, gainMs);
             }
           }
           if (body && body.Lingyu) {
@@ -308,17 +314,20 @@ module.exports = function createAlchimiaHandlers(api, C) {
             }
           }
           // 资源不足时也按“立即完成”处理一次，避免因缺少加速道具卡死界面。
-          const oldEnd = num(line.endMs);
           line.endMs = nowMs + remain;
           line.speedUpTimeMs = num(line.speedUpTimeMs) + Math.max(0, oldEnd - line.endMs);
           if (remain <= 0) line.endMs = nowMs;
           store.save();
         }
+        const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+        if (changed.length) store.save();
         const out = [
           { name: "SCAlchimiaSpeedUpResp", obj: { LeftItems: leftItems } },
           { name: "SCAlchimiaInfoResp", obj: infoObj(s) }
         ];
         C.pushItems(s, out);
+        const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
+        if (push) out.push(push);
         return out;
       },
 

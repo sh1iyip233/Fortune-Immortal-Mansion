@@ -10,6 +10,8 @@
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
+const fs = require("fs");
+const world = require("./lib/world_state");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -48,6 +50,38 @@ store.runWithSave(saveKey, function () {
     if (!push) return null;
     return (push.obj.Infos || []).find(function (x) { return Number(x.ActivityId) === Number(activityId); }) || null;
   }
+
+  // ================= 0) 宾果格子任务同步 + clean 新号基线 =================
+  // 保存创建时的基础任务（主线 6 + 每日 5 + 成长 8 + 隐藏 1 + 40001 = 21 条）。
+  const baselineIds = [32101, 32102, 32103, 32105, 32107, 32108, 1201, 1204, 1216, 1206, 1219, 20501, 20502, 20503, 20504, 20505, 300001, 303001, 303002, 2300001, 40001];
+  const nonBingoBefore = s.tasks.filter(function (t) {
+    return !(Number(t.taskId) >= 8310001 && Number(t.taskId) <= 8310015);
+  }).map(function (t) { return Number(t.taskId); }).sort(function (a, b) { return a - b; });
+  assert(baselineIds.every(function (id) { return nonBingoBefore.indexOf(id) >= 0; }), "clean starter baseline tasks missing: " + nonBingoBefore.join(","));
+  assert(!s.tasks.some(function (t) { return Number(t.taskId) >= 8310001 && Number(t.taskId) <= 8310015; }), "bingo tasks should not be seeded at save creation");
+  let syncResp = call("CSBuildingRefreshV2", { Id: 1001, Reason: 0 });
+  const syncChanged = find(syncResp, "SCTaskChangedNotifyResp");
+  assert(syncChanged && (syncChanged.obj.Tasks || []).some(function (t) {
+    return Number(t.TaskId) === 8310005 && Number(t.Status) === 1 && Number(t.Progress) === 1;
+  }), "evaluateTasks sync did not push 8310005 Finished via SCTaskChangedNotifyResp");
+  const bingoIds = [];
+  for (let id = 8310001; id <= 8310015; id++) bingoIds.push(id);
+  assert(bingoIds.every(function (id) {
+    return s.tasks.some(function (t) { return Number(t.taskId) === id; });
+  }), "bingo tasks 8310001..8310015 not synced into s.tasks");
+  const syncedBingo = s.tasks.filter(function (t) { return Number(t.taskId) >= 8310001 && Number(t.taskId) <= 8310015; });
+  assert(syncedBingo.length === 15, "expected 15 bingo tasks, got " + syncedBingo.length);
+  const t8310005 = syncedBingo.find(function (t) { return Number(t.taskId) === 8310005; });
+  const t8310001 = syncedBingo.find(function (t) { return Number(t.taskId) === 8310001; });
+  const t8310010 = syncedBingo.find(function (t) { return Number(t.taskId) === 8310010; });
+  assert(Number(t8310005.status) === 1 && Number(t8310005.progress) === 1, "8310005 (login day 1) should auto Finish on sync");
+  assert(Number(t8310001.status) === 0 && Number(t8310001.progress) === 0, "8310001 should start Unfinished progress 0");
+  assert(Number(t8310010.status) === 0 && Number(t8310010.progress) === 1, "8310010 (login day 3) should show progress 1/3 and remain Unfinished");
+  const nonBingoAfter = s.tasks.filter(function (t) {
+    return !(Number(t.taskId) >= 8310001 && Number(t.taskId) <= 8310015);
+  }).map(function (t) { return Number(t.taskId); }).sort(function (a, b) { return a - b; });
+  assert(nonBingoAfter.length === nonBingoBefore.length && nonBingoAfter.every(function (id, i) { return id === nonBingoBefore[i]; }), "bingo sync altered clean starter task baseline");
+  log("宾果任务：evaluateTasks 同步 8310001..8310015（8310005 登录1天自动 Finished；8310010 进展 1/3）；clean 基线 " + nonBingoBefore.length + " 条不变");
 
   // ================= 1) 元宝树（活动 360，act_type 80）=================
   s.items["1000020"] = 1000;
@@ -304,29 +338,135 @@ store.runWithSave(saveKey, function () {
   log("大富翁：随机/固定骰子扣道具、环形前进与过起点奖励、格子经验/抽奖/事件落档、进度档位奖励");
 
   // ================= 6) 宾果（活动 389，act_type 81）=================
-  // group 35 -> task 8310005 (task_type 9900001 [1]，新号直接满足)。
+  function bingoT(id) { return (s.tasks || []).find(function (t) { return Number(t.taskId) === id; }); }
+  function resetBingoT(id) {
+    const t = bingoT(id);
+    assert(!!t, "bingo task missing: " + id);
+    t.status = 0;
+    t.progress = 0;
+  }
+  function hasRewardItem(items, itemId, count) {
+    return (items || []).some(function (it) {
+      return Number(it.ItemId) === itemId && Number(it.ItemNum) === count;
+    });
+  }
+  function refreshTasks() { return call("CSBuildingRefreshV2", { Id: 1001, Reason: 0 }); }
+
+  // 6a) 格子领奖：group 35 -> task 8310005（已自动 Finished）-> Received，发 2×50 + 2513×1。
+  const beforeLingyu = Number(s.items["2"]) || 0;
+  const before2513 = Number(s.items["2513"]) || 0;
   r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [35] });
   resp = first(r);
-  assert((resp.Items || []).length > 0 && (resp.GroupIds || []).map(Number).indexOf(35) >= 0, "bingo task 35 reward not granted");
-  const bingoTask = (s.tasks || []).find(function (t) { return Number(t.taskId) === 8310005; });
-  assert(bingoTask && Number(bingoTask.status) === 2, "bingo task not marked Received in task list");
+  const claimItems = resp.Items || [];
+  assert(claimItems.length === 2 && hasRewardItem(claimItems, 2, 50) && hasRewardItem(claimItems, 2513, 1), "bingo task 35 reward should be 2x50 + 2513x1, got " + JSON.stringify(claimItems));
+  assert(Number(resp.ActivityId) === 389 && (resp.GroupIds || []).map(Number).join(",") === "35", "bingo claim response ids mismatch");
+  assert(Number(s.items["2"]) === beforeLingyu + 50, "bingo task 35 灵玉 reward not added to inventory");
+  assert(Number(s.items["2513"]) === before2513 + 1, "bingo task 35 item 2513 reward not added to inventory");
+  const bingoTask = bingoT(8310005);
+  assert(bingoTask && Number(bingoTask.status) === 2 && Number(bingoTask.progress) === 1, "bingo task not marked Received in task list");
+  assert((s.activities["389"].data.bingo.claimedGroups || []).map(Number).indexOf(35) >= 0, "claimedGroups did not record group 35");
+  assert(find(r, "SCTaskChangedNotifyResp") && (find(r, "SCTaskChangedNotifyResp").obj.Tasks || []).some(function (t) {
+    return Number(t.TaskId) === 8310005 && Number(t.Status) === 2;
+  }), "bingo claim did not push SCTaskChangedNotifyResp status=2");
+  assert(find(r, "SCItemListResp"), "bingo claim did not push SCItemListResp");
+  assert(pushInfo(r, 389), "bingo claim did not push SCNotifyActivityInfo");
   r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [35] });
   assert((first(r).Items || []).length === 0 && (first(r).GroupIds || []).length === 0, "bingo task reward granted twice");
-  // 未完成任务（group 31 -> task 8310001 竞技场战斗 20 场）不可领取。
+  // 未完成任务（group 31 -> task 8310001 斗法台挑战 20 次）不可领取。
   r = call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [31] });
   assert((first(r).Items || []).length === 0, "bingo incomplete task was granted");
-  // 连线/灯笼奖励：reward_id 19 需要 group 31/32/33 任务都已是 Received。
+  // 普通任务领奖入口不得绕过宾果格子（即使人工置为 Finished）。
+  const bingoTile1 = bingoT(8310001);
+  bingoTile1.status = 1;
+  r = call("CSTaskGetRewardReq", { TaskIds: [8310001] });
+  assert((first(r).Tasks || []).length === 0 && Number(bingoT(8310001).status) === 1, "CSTaskGetRewardReq wrongly claimed bingo task 8310001");
+
+  // 6b) 行/列灯笼与最终大奖：必须先 Received（仅 Finished 不算），3/5/15 格校验且只能领一次。
   r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
-  assert((first(r).Items || []).length === 0, "bingo lantern reward granted before line complete");
-  [8310001, 8310002, 8310003].forEach(function (tid) {
-    const t = (s.tasks || []).find(function (x) { return Number(x.taskId) === tid; });
-    if (t) t.status = 2; else s.tasks.push({ taskId: tid, progress: 1, status: 2, createTime: Date.now(), expiredTime: 0, order: 500 });
+  assert((first(r).Items || []).length === 0, "row lantern 19 granted before any tile received");
+  [8310001, 8310002, 8310003].forEach(function (tid) { bingoT(tid).status = 1; });
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  assert((first(r).Items || []).length === 0, "row lantern 19 granted with Finished-but-not-Received tiles");
+  [8310001, 8310002, 8310003].forEach(function (tid) { bingoT(tid).status = 2; });
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  const rowItems = first(r).Items || [];
+  assert(rowItems.length === 2 && hasRewardItem(rowItems, 1000220, 1) && hasRewardItem(rowItems, 2102, 1), "row lantern 19 reward mismatch: " + JSON.stringify(rowItems));
+  const rowInfo = pushInfo(r, 389);
+  assert(rowInfo && (rowInfo.Rewarded || []).map(Number).indexOf(19) >= 0, "row lantern 19 not persisted in Rewarded");
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
+  assert((first(r).Items || []).length === 0, "row lantern reward granted twice");
+  // 列灯笼 24 需 31/34/37/40/43（5 格 Received）。
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 24 });
+  assert((first(r).Items || []).length === 0, "column lantern 24 granted before 5 tiles received");
+  [8310004, 8310007, 8310010, 8310013].forEach(function (tid) { bingoT(tid).status = 2; });
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 24 });
+  const colItems = first(r).Items || [];
+  assert(colItems.length === 3 && hasRewardItem(colItems, 1000220, 1) && hasRewardItem(colItems, 2103, 1) && hasRewardItem(colItems, 84, 20), "column lantern 24 reward mismatch: " + JSON.stringify(colItems));
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 24 });
+  assert((first(r).Items || []).length === 0, "column lantern 24 granted twice");
+  // 最终大奖 27 需 15 格 Received。
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 27 });
+  assert((first(r).Items || []).length === 0, "grand reward 27 granted before all 15 tiles received");
+  for (let tid = 8310001; tid <= 8310015; tid++) bingoT(tid).status = 2;
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 27 });
+  const grandItems = first(r).Items || [];
+  assert(grandItems.length === 4 && hasRewardItem(grandItems, 2104, 1) && hasRewardItem(grandItems, 900002, 5) && hasRewardItem(grandItems, 84, 100) && hasRewardItem(grandItems, 1010024, 1), "grand reward 27 mismatch: " + JSON.stringify(grandItems));
+  const grandInfo = pushInfo(r, 389);
+  assert(grandInfo && (grandInfo.Rewarded || []).map(Number).indexOf(27) >= 0, "grand reward 27 not persisted in Rewarded");
+  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 27 });
+  assert((first(r).Items || []).length === 0, "grand reward 27 granted twice");
+  log("宾果：领格发奖 2×50+2513×1、status=2、claimedGroups=[35]、推送/重复拒绝、普通任务入口隔离、行/列/大奖 3/5/15 格校验与一次性领奖");
+
+  // 6c) 全部 15 个 task_type 的真实进度/条件映射（阈值以下不完成，达到阈值自动 Finished）。
+  const bc = s.counters || (s.counters = {});
+  const savedCounters = JSON.parse(JSON.stringify(s.counters));
+  const savedCreate = s.player.createTime;
+  const savedRadar = JSON.parse(JSON.stringify(s.radar || { level: 1, finishedTaskCnt: 0 }));
+  const savedSoldiers = JSON.parse(JSON.stringify(s.soldiersTrained || {}));
+  const savedExtras = JSON.parse(JSON.stringify(s.extras || {}));
+  const savedRecharge = JSON.parse(JSON.stringify(s.recharge || {}));
+  const savedFairyLotterySum = s.fairyLotterySum;
+  const dayMs = 86400000;
+  const dayBase = Math.floor(Date.now() / dayMs) * dayMs;
+  const mappingCases = [
+    { tid: 8310001, name: "7001 斗法台20次", below: function () { bc.arenaBattles = 19; }, at: function () { bc.arenaBattles = 20; } },
+    { tid: 8310002, name: "1025 训练战斗弟子1200", below: function () { s.soldiersTrained = { "20001": 1199 }; }, at: function () { s.soldiersTrained = { "20001": 1200 }; } },
+    { tid: 8310003, name: "21113 仙门科技捐献60", below: function () { bc.guildTechDonate = 59; }, at: function () { bc.guildTechDonate = 60; } },
+    { tid: 8310004, name: "2003 唤灵50", below: function () { bc.draws = 49; s.fairyLotterySum = 0; }, at: function () { bc.draws = 50; s.fairyLotterySum = 50; } },
+    { tid: 8310006, name: "21109 堪舆50", below: function () { bc.radar = 49; s.radar = { level: 1, finishedTaskCnt: 49 }; }, at: function () { bc.radar = 50; s.radar = { level: 1, finishedTaskCnt: 50 }; } },
+    { tid: 8310007, name: "9900004 消耗体力1000", below: function () { bc.staminaSpent = 999; }, at: function () { bc.staminaSpent = 1000; } },
+    { tid: 8310008, name: "200001 使用灵玉5000", below: function () { bc.itemSpent = { "2": 4999 }; }, at: function () { bc.itemSpent = { "2": 5000 }; } },
+    { tid: 8310009, name: "24018 古宝神游50", below: function () { s.extras = s.extras || {}; s.extras.newShenYou = { "1": { NormalCnt: 49 } }; }, at: function () { s.extras = s.extras || {}; s.extras.newShenYou = { "1": { NormalCnt: 50 } }; } },
+    { tid: 8310010, name: "9900001 登录3天", below: function () { s.player.createTime = dayBase - dayMs; }, at: function () { s.player.createTime = dayBase - 2 * dayMs; } },
+    { tid: 8310011, name: "21115 讨伐妖王15", below: function () { bc.bossBattleCount = 14; }, at: function () { bc.bossBattleCount = 15; } },
+    { tid: 8310012, name: "200017 道具加速3000分钟", below: function () { bc.speedUpMs = 2999 * 60000; }, at: function () { bc.speedUpMs = 3000 * 60000; } },
+    { tid: 8310013, name: "21005 仙门互助60", below: function () { bc.guildHelpCount = 59; }, at: function () { bc.guildHelpCount = 60; } },
+    { tid: 8310014, name: "21110 集结击败妖兽10", below: function () { bc.rallyMonsterWins = 9; }, at: function () { bc.rallyMonsterWins = 10; } },
+    { tid: 8310015, name: "9900002 任意付费1次", below: function () { s.recharge = { history: {} }; }, at: function () { s.recharge = { history: { "100801": 1 } }; } }
+  ];
+  mappingCases.forEach(function (c) {
+    resetBingoT(c.tid);
+    c.below();
+    refreshTasks();
+    assert(Number(bingoT(c.tid).status) === 0, "bingo task " + c.tid + " (" + c.name + ") completed below threshold");
+    c.at();
+    refreshTasks();
+    const tt = bingoT(c.tid);
+    assert(Number(tt.status) === 1 && Number(tt.progress) >= 1, "bingo task " + c.tid + " (" + c.name + ") not Finished at threshold: " + tt.status + "/" + tt.progress);
   });
-  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
-  assert((first(r).Items || []).length > 0, "bingo lantern reward 19 not granted after line complete");
-  r = call("CSGetActivityRewardReq", { ActivityId: 389, RewardId: 19 });
-  assert((first(r).Items || []).length === 0, "bingo lantern reward granted twice");
-  log("宾果：格子任务领奖写入 Received、重复/未完成拒绝、连线灯笼奖励前置校验与一次性领奖");
+  s.counters = savedCounters;
+  s.player.createTime = savedCreate;
+  s.radar = savedRadar;
+  s.soldiersTrained = savedSoldiers;
+  s.extras = savedExtras;
+  s.recharge = savedRecharge;
+  s.fairyLotterySum = savedFairyLotterySum;
+  // 真实行为路径验证：唤灵扣 100 灵玉应计入 itemSpent[2]。
+  const spentBeforeLottery = Number((s.counters.itemSpent || {})["2"]) || 0;
+  s.items["2"] = Math.max(Number(s.items["2"]) || 0, 1000);
+  r = call("CSFairyLotteryV3", { LotteryCnt: 1 });
+  assert(Number((s.counters.itemSpent || {})["2"]) === spentBeforeLottery + 100, "CSUse/CQFairyLotteryV3 lingyu spend did not increment itemSpent[2]");
+  log("宾果：15 个 task_type 阈值前后映射（含登录 3 天/付费/体力/加速分钟/灵玉消耗/神游/妖王/互助/集结）与灵玉消耗真实计数");
 
   // ================= 7) 方块探宝（活动 91001，act_type 51）=================
   s.items["990016"] = 100;
@@ -472,6 +612,160 @@ store.runWithSave(saveKey, function () {
   r = call("CSGetBlessRecordsReq", { RoleId: userId, BlessType: 1, Cnt: 10 });
   assert((first(r).BlessingStructList || []).length > 0, "bless records query empty");
   log("灵池/赐福/莲花：经验与匿名、赐福列表发送/单取/批取、付费记录、转莲花与莲花提取、祝福记录");
+
+  // ================= 10) 真实行为埋点路径（建筑/炼丹道具加速、创建仙门灵玉、互助持久化、妖王推送）=================
+  const realKey = "u_" + (960000000 + Math.floor(Math.random() * 3000000)) + "_s_1";
+  store.runWithSave(realKey, function () {
+    const rUserId = Number(realKey.split("_")[1]);
+    const rs = store.loadSave(realKey, { userId: rUserId, serverId: 1, roleId: rUserId, name: "埋点测试" });
+    // 先同步宾果任务，后续真实行为应即时推进并推送 SCTaskChangedNotifyResp。
+    call("CSBuildingRefreshV2", { Id: 1001, Reason: 0 });
+
+    // 10a) 建筑升级中 CostItems(1015) 加速：扣道具、itemSpent[1015]、speedUpMs +60000、8310012 跨阈值。
+    const b1001 = (rs.buildings || []).find(function (b) { return Number(b.id) === 1001; });
+    assert(!!b1001, "real test building 1001 missing");
+    const now0 = Date.now();
+    b1001.upgradeEnd = now0 + 3600000;
+    rs.items["1015"] = 3;
+    rs.counters.speedUpMs = 2999 * 60000;
+    rs.counters.itemSpent = {};
+    const tSpeed = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310012; });
+    tSpeed.status = 0; tSpeed.progress = 0;
+    let rr = call("CSBuildingSpeedUpV2", { Id: 1001, Lingyu: false, CostItems: [{ ItemId: 1015, Count: 1 }] });
+    assert(Number(rs.items["1015"]) === 2, "building CostItems speedup did not consume 1015");
+    assert(Number(rs.counters.speedUpMs) === 3000 * 60000, "building CostItems speedup did not add 60000ms to speedUpMs: " + rs.counters.speedUpMs);
+    assert(Number((rs.counters.itemSpent || {})["1015"]) === 1, "building CostItems speedup did not track itemSpent[1015]");
+    assert(Number(b1001.upgradeEnd) <= now0 + 3600000 - 55000 && Number(b1001.upgradeEnd) > now0, "building CostItems speedup did not reduce upgradeEnd by ~60000ms");
+    assert(Number(tSpeed.status) === 1 && Number(tSpeed.progress) === 3000, "8310012 not Finished after building item speedup: " + tSpeed.status + "/" + tSpeed.progress);
+    const pushSpeed = find(rr, "SCTaskChangedNotifyResp");
+    assert(pushSpeed && (pushSpeed.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310012 && Number(t.Status) === 1; }), "building item speedup missing SCTaskChangedNotifyResp for 8310012");
+
+    // 10b) 炼丹加速 1015：应按 constant.speedup_map_id_time 计 60000ms（非 1 秒），并即时推送 8310012。
+    rs.items["1301"] = 100000;
+    rs.items["1501"] = 100000;
+    call("CSStartAlchimiaReq", { FormulationGroupId: 101, Count: 1, LineType: 1 });
+    const line = ((rs.alchimia && rs.alchimia.lines) || {})["1"];
+    assert(!!line, "alchimia line 1 not started for speedup test");
+    line.endMs = Date.now() + 3600000;
+    rs.items["1015"] = 3;
+    rs.counters.speedUpMs = 2999 * 60000;
+    rs.counters.itemSpent = {};
+    const tSpeedAl = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310012; });
+    tSpeedAl.status = 0; tSpeedAl.progress = 0;
+    const endBeforeAl = Number(line.endMs);
+    rr = call("CSAlchimiaSpeedUpReq", { LineType: 1, CostItems: [{ ItemId: 1015, Count: 1 }] });
+    assert(Number(rs.items["1015"]) === 2, "alchimia speedup did not consume 1015");
+    assert(Number(rs.counters.speedUpMs) === 3000 * 60000, "alchimia 1015 speedup should add 60000ms (not 1000ms): " + rs.counters.speedUpMs);
+    assert(Number((rs.counters.itemSpent || {})["1015"]) === 1, "alchimia speedup did not track itemSpent[1015]");
+    assert(endBeforeAl - Number(line.endMs) >= 55000 && endBeforeAl - Number(line.endMs) <= 65000, "alchimia speedup endMs reduction not ~60000ms: " + (endBeforeAl - Number(line.endMs)));
+    assert(Number(tSpeedAl.status) === 1, "8310012 not Finished after alchimia item speedup: " + tSpeedAl.status);
+    const pushAl = find(rr, "SCTaskChangedNotifyResp");
+    assert(pushAl && (pushAl.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310012 && Number(t.Status) === 1; }), "alchimia speedup missing SCTaskChangedNotifyResp for 8310012");
+
+    // 10c) 创建仙门扣 1000 灵玉：追入 itemSpent[2] 并推进 8310008 到 Finished(5000/5000) 且即时推送。
+    rs.items["2"] = 5000;
+    rs.counters.itemSpent = { "2": 4000 };
+    const tLingyu = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310008; });
+    tLingyu.status = 0; tLingyu.progress = 0;
+    const lingyuBefore = Number(rs.items["2"]);
+    rr = call("CSCreateGuildReq", { GuildName: "仙门" + String(rUserId).slice(-4), FlagId: 1, FlagColor: 0 });
+    assert(Number(first(rr).Result) === 0 && rs.guild, "real test guild creation failed");
+    assert(Number(rs.items["2"]) === lingyuBefore - 1000, "create guild did not consume 1000 lingyu");
+    assert(Number((rs.counters.itemSpent || {})["2"]) === 5000, "create guild did not track 1000 lingyu spend: " + JSON.stringify(rs.counters.itemSpent));
+    assert(Number(tLingyu.status) === 1 && Number(tLingyu.progress) === 5000, "8310008 not Finished after create guild lingyu spend");
+    const pushLingyu = find(rr, "SCTaskChangedNotifyResp");
+    assert(pushLingyu && (pushLingyu.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310008 && Number(t.Status) === 1; }), "create guild missing SCTaskChangedNotifyResp for 8310008");
+
+    // 10d) 仙门互助：真实帮到他人后 guildHelpCount 持久化落盘，且 8310013 跨阈值 Finished 并推送。
+    const ws = world.data();
+    if (!ws.help || typeof ws.help !== "object") ws.help = { buildings: {}, daily: {} };
+    if (!ws.help.buildings || typeof ws.help.buildings !== "object") ws.help.buildings = {};
+    const helperKey = "999999999:1001";
+    ws.help.buildings[helperKey] = { RoleID: 999999999, BuildingId: 1001, Level: 1, CreateTime: Date.now(), HelpCount: 0, MaxCount: 10 };
+    try {
+      rs.counters.guildHelpCount = 59;
+      const tHelp = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310013; });
+      tHelp.status = 0; tHelp.progress = 0;
+      rr = call("CSGuildHelpOtherReduceTimeReq", {});
+      assert(Number(rs.counters.guildHelpCount) === 60, "guild help did not increment guildHelpCount");
+      assert(Number(tHelp.status) === 1 && Number(tHelp.progress) === 60, "8310013 not Finished after guild help");
+      const helpPush = find(rr, "SCTaskChangedNotifyResp");
+      assert(helpPush && (helpPush.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310013 && Number(t.Status) === 1; }), "guild help missing SCTaskChangedNotifyResp for 8310013");
+      const disk = JSON.parse(fs.readFileSync(store.savePathFor(realKey), "utf8"));
+      assert(Number(disk.counters && disk.counters.guildHelpCount) === 60, "guildHelpCount not persisted to save file: " + (disk.counters && disk.counters.guildHelpCount));
+      const diskTask = (disk.tasks || []).find(function (t) { return Number(t.taskId) === 8310013; });
+      assert(diskTask && Number(diskTask.status) === 1, "task 8310013 status not persisted to save file");
+    } finally {
+      delete ws.help.buildings[helperKey];
+      world.save();
+    }
+
+    // 10e) 讨伐妖王：真实发起一次 GvG Boss 战后 bossBattleCount 14→15，8310011 即时 Finished 并推送。
+    rs.counters.bossBattleCount = 14;
+    const tBoss = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310011; });
+    tBoss.status = 0; tBoss.progress = 0;
+    rr = call("CSGvgGuildBossLaunchBattleReq", {});
+    assert(Number(rs.counters.bossBattleCount) === 15, "boss battle did not increment bossBattleCount");
+    assert(Number(tBoss.status) === 1 && Number(tBoss.progress) === 15, "8310011 not Finished after boss battle: " + tBoss.status + "/" + tBoss.progress);
+    const bossPush = find(rr, "SCTaskChangedNotifyResp");
+    assert(bossPush && (bossPush.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310011 && Number(t.Status) === 1; }), "boss battle missing SCTaskChangedNotifyResp for 8310011");
+
+    // 10f) 弟子冷却道具加速按道具面值(1015=60000ms)计入而非整段 2h 冷却；灵玉加速不计入 8310012。
+    if (!Array.isArray(rs.apprentices)) rs.apprentices = [];
+    if (!rs.apprentices.length) {
+      rs.apprentices.push({
+        id: 70001, configId: 1, name: "测试弟子", realm: 1001, exp: 0, age: 18,
+        lifetime: 100, deathTime: Date.now() + 1000000000, buildingId: 0,
+        createTime: Date.now(), potential: 0, produce: 0, manage: 0, outdoor: 0,
+        ability: 0, species: 1, attrs: [11]
+      });
+    }
+    const appr = rs.apprentices[0];
+    assert(!!appr, "real test apprentice missing");
+    const apprId = Number(appr.id);
+    rs.items["1015"] = 2;
+    rs.counters.speedUpMs = 2999 * 60000;
+    rs.counters.itemSpent = {};
+    const tSpeedRole = (rs.tasks || []).find(function (t) { return Number(t.taskId) === 8310012; });
+    tSpeedRole.status = 0; tSpeedRole.progress = 0;
+    appr.nextTryRealmUpTime = Date.now() + 2 * 3600000;
+    rr = call("CSAppRealmCdSpeedUpReq", { ApprenticeId: apprId, CostItems: [{ ItemId: 1015, Count: 1 }] });
+    assert(Number(rs.items["1015"]) === 1, "apprentice cooldown item speedup did not consume 1015");
+    assert(Number(rs.counters.speedUpMs) === 3000 * 60000, "apprentice cooldown 1015 should add 60000ms (not full 2h cooldown): " + rs.counters.speedUpMs);
+    assert(Number((rs.counters.itemSpent || {})["1015"]) === 1, "apprentice cooldown speedup did not track itemSpent[1015]");
+    assert(Number(appr.nextTryRealmUpTime) === 0, "apprentice cooldown not cleared after item speedup");
+    assert(Number(tSpeedRole.status) === 1, "8310012 not Finished after apprentice 1015 speedup");
+    const pushRole = find(rr, "SCTaskChangedNotifyResp");
+    assert(pushRole && (pushRole.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310012 && Number(t.Status) === 1; }), "apprentice speedup missing SCTaskChangedNotifyResp for 8310012");
+    // 冷却 <= 0 时不再扣道具。
+    rs.items["1015"] = 2;
+    appr.nextTryRealmUpTime = 0;
+    call("CSAppRealmCdSpeedUpReq", { ApprenticeId: apprId, CostItems: [{ ItemId: 1015, Count: 1 }] });
+    assert(Number(rs.items["1015"]) === 2, "apprentice speedup consumed item even with zero cooldown");
+    // 灵玉加速（建筑/弟子）不计入 8310012，只计 itemSpent[2]。
+    const bBuilding = (rs.buildings || []).find(function (b) { return Number(b.id) === 1001; });
+    bBuilding.upgradeEnd = Date.now() + 3600000;
+    rs.items["2"] = 100000;
+    rs.counters.speedUpMs = 123456;
+    rs.counters.itemSpent = {};
+    tSpeedRole.status = 0; tSpeedRole.progress = 0;
+    const lingyuBeforeSpeed = Number(rs.items["2"]);
+    rr = call("CSBuildingSpeedUpV2", { Id: 1001, Lingyu: true });
+    const spent2Before = Number((rs.counters.itemSpent || {})["2"]) || 0;
+    assert(Number(rs.items["2"]) < lingyuBeforeSpeed, "building Lingyu speedup did not consume lingyu");
+    assert(spent2Before > 0, "building Lingyu speedup did not track itemSpent[2]");
+    assert(Number(rs.counters.speedUpMs) === 123456, "Lingyu speedup must not add to speedUpMs: " + rs.counters.speedUpMs);
+    assert(Number(tSpeedRole.status) === 0, "Lingyu speedup wrongly progressed 8310012: " + tSpeedRole.status);
+    appr.nextTryRealmUpTime = Date.now() + 2 * 3600000;
+    rs.items["2"] = 100000;
+    rs.counters.speedUpMs = 123456;
+    const lingyuBeforeAppr = Number(rs.items["2"]);
+    call("CSAppRealmCdSpeedUpReq", { ApprenticeId: apprId, Lingyu: true });
+    assert(Number(rs.items["2"]) < lingyuBeforeAppr, "apprentice Lingyu speedup did not consume lingyu");
+    assert(Number(rs.counters.speedUpMs) === 123456, "apprentice Lingyu speedup must not add to speedUpMs: " + rs.counters.speedUpMs);
+    assert(Number(tSpeedRole.status) === 0, "apprentice Lingyu speedup wrongly progressed 8310012");
+  });
+  log("真实行为埋点路径：建筑/炼丹/弟子冷却加速(按道具面值 1015=60000ms)、灵玉加速不计入 8310012、创建仙门灵玉、互助存档持久化、妖王跨阈值推送 均通过");
 
   // 目标协议覆盖率审计：所有本次补齐的协议 + 已实现的世界树/天南/精卫入口
   // 必须显式派发，且本次测试实际调用了所有新增协议。

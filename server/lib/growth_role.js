@@ -1,6 +1,8 @@
 "use strict";
 /* 主角成长线 + 弟子养成扩展 */
 
+const progressTrack = require("./progress_track");
+
 module.exports = function createRoleHandlers(api, C) {
   const config = C.config;
   const store = C.store;
@@ -202,11 +204,22 @@ module.exports = function createRoleHandlers(api, C) {
           const nowMs = Date.now();
           const left = Math.max(0, num(a.nextTryRealmUpTime) - nowMs);
           let paid = false;
-          if (num(body && body.CostItems && body.CostItems.length)) {
-            paid = C.consumeCostList(s, body.CostItems).ok;
-          } else if (body && body.Lingyu) {
-            const cost = Math.max(1, Math.ceil(left / 3600000));
-            paid = C.consumeItem(s, 2, cost);
+          if (left > 0) {
+            const costList = Array.isArray(body && body.CostItems) ? body.CostItems : [];
+            if (costList.length) {
+              const consumed = C.consumeCostList(s, costList);
+              paid = consumed.ok;
+              if (paid) {
+                let gainMs = 0;
+                (consumed.items || []).forEach(function (it) {
+                  gainMs += num(C.speedupItemMs(it.ItemId)) * it.ItemNum;
+                });
+                if (gainMs > 0) progressTrack.trackSpeedUpMs(s, gainMs);
+              }
+            } else if (body && body.Lingyu) {
+              const cost = Math.max(1, Math.ceil(left / 3600000));
+              paid = C.consumeItem(s, 2, cost);
+            }
           }
           // 没有冷却时也允许客户端完成一次加速请求；有冷却时仅在付费后清除。
           if (left <= 0 || paid) {
@@ -214,11 +227,16 @@ module.exports = function createRoleHandlers(api, C) {
             store.save();
           }
         }
-        return [
+        const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+        if (changed.length) store.save();
+        const out = [
           { name: "SCAppRealmCdSpeedUpResp", obj: { ApprenticeId: id } },
           { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) },
           C.api.itemListPush(s)
         ];
+        const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
+        if (push) out.push(push);
+        return out;
       },
 
       CSRoleCombat: function (ctx, body) {

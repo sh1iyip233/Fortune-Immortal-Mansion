@@ -8,6 +8,8 @@
  * have the new fields yet.
  */
 
+const progressTrack = require("./progress_track");
+
 function createCommon(api) {
   const config = api.config;
   const store = api.store;
@@ -53,6 +55,19 @@ function createCommon(api) {
     return num(p[index || 0]);
   }
 
+  // Speed-up item duration (ms) from constant_tbconstant.speedup_map_id_time.
+  function speedupItemMs(itemId) {
+    const rows = table("constant_tbconstant") || [];
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    const map = row && (row.speedup_map_id_time || row.speedupMapIdTime);
+    if (Array.isArray(map)) {
+      for (let i = 0; i < map.length; i++) {
+        if (Array.isArray(map[i]) && num(map[i][0]) === num(itemId)) return num(map[i][1]);
+      }
+    }
+    return 0;
+  }
+
   function pairs(list) {
     if (!Array.isArray(list)) return [];
     const out = [];
@@ -96,6 +111,7 @@ function createCommon(api) {
     if (have < n) return false;
     const left = have - n;
     if (left > 0) s.items[String(id)] = left; else delete s.items[String(id)];
+    progressTrack.trackItemSpent(s, id, n);
     return true;
   }
 
@@ -400,6 +416,7 @@ function createCommon(api) {
     itemCfg: itemCfg,
     itemFuncType: itemFuncType,
     itemParam: itemParam,
+    speedupItemMs: speedupItemMs,
     pairs: pairs,
     pairListToItems: pairListToItems,
     rewardItems: rewardItems,

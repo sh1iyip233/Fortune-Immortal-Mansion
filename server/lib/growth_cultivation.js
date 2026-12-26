@@ -871,6 +871,10 @@ module.exports = function createCultivationHandlers(api, C) {
         out.push({ name: "SCNewShenYouClick", obj: { Items: items, Type: type, BestColor: shenyouBestColor(items) } });
         if (items.length) C.pushItems(s, out);
         out.push({ name: "SCNewShenYouInfo2", obj: { Infos: shenyouInfo2Obj(s) } });
+        const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+        if (changed.length) store.save();
+        const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
+        if (push) out.push(push);
         return out;
       },
       CSNewShenYouDragonClick: function (ctx, body) {

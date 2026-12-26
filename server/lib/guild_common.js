@@ -4,6 +4,7 @@
  */
 
 const HOUR_SEC = 3600;
+const progressTrack = require("./progress_track");
 
 function createGuildCommon(api) {
   const store = api.store;
@@ -104,6 +105,7 @@ function createGuildCommon(api) {
     if (!(count > 0) || have < count) return false;
     const left = have - count;
     if (left > 0) s.items[key] = left; else delete s.items[key];
+    progressTrack.trackItemSpent(s, itemId, count);
     return true;
   }
 

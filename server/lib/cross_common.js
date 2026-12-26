@@ -9,6 +9,8 @@
  * inside the role save under s.cross.* so reloads keep working unchanged.
  */
 
+const progressTrack = require("./progress_track");
+
 function createCrossCommon(api) {
   const config = api.config || require("./config");
   const store = api.store;
@@ -88,6 +90,7 @@ function createCrossCommon(api) {
     if (typeof api.consumeItems === "function" && api.consumeItems(s, id, need)) return true;
     const left = have - need;
     if (left > 0) s.items[String(id)] = left; else delete s.items[String(id)];
+    progressTrack.trackItemSpent(s, id, need);
     return true;
   }
 

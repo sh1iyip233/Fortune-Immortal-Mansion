@@ -181,7 +181,32 @@ async function main() {
   const tasks0 = loginPush("SCTaskListResp").obj.Tasks || [];
   const t101 = tasks0.filter(function (t) { return Number(t.TaskId) >= 32101 && Number(t.TaskId) <= 32108; });
   assert(t101.length >= 6, "chapter 101 tasks not seeded: " + t101.length);
-  log("clean starter state ok: buildings=" + bIds0.join(",") + ", tasks=" + tasks0.length);
+  // 新号 clean 基线（21 条基础任务）不被宾果同步污染；登录另行下发 15 个宾果格子任务。
+  const baselineTaskIds = [32101, 32102, 32103, 32105, 32107, 32108, 1201, 1204, 1216, 1206, 1219, 20501, 20502, 20503, 20504, 20505, 300001, 303001, 303002, 2300001, 40001];
+  const nonBingo0 = tasks0.filter(function (t) { return !(Number(t.TaskId) >= 8310001 && Number(t.TaskId) <= 8310015); });
+  assert(nonBingo0.length === baselineTaskIds.length, "clean starter task baseline changed: " + nonBingo0.length);
+  assert(baselineTaskIds.every(function (id) { return nonBingo0.some(function (t) { return Number(t.TaskId) === id; }); }), "clean starter task ids missing");
+  const bingo0 = tasks0.filter(function (t) { return Number(t.TaskId) >= 8310001 && Number(t.TaskId) <= 8310015; });
+  assert(bingo0.length === 15, "login did not push bingo tasks 8310001..8310015: " + bingo0.length);
+  const bingo8310005 = bingo0.find(function (t) { return Number(t.TaskId) === 8310005; });
+  const bingo8310001 = bingo0.find(function (t) { return Number(t.TaskId) === 8310001; });
+  assert(bingo8310005 && Number(bingo8310005.Status) === 1 && Number(bingo8310005.Progress) === 1, "bingo 8310005 should auto Finish on login: " + JSON.stringify(bingo8310005));
+  assert(bingo8310001 && Number(bingo8310001.Status) === 0, "bingo 8310001 should stay Unfinished on clean login");
+  const loginTaskChanged = loginPush("SCTaskChangedNotifyResp");
+  assert(loginTaskChanged && (loginTaskChanged.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310005 && Number(t.Status) === 1; }), "login SCTaskChangedNotifyResp missing bingo 8310005 Finished");
+  log("clean starter state ok: buildings=" + bIds0.join(",") + ", tasks=" + tasks0.length + " (baseline " + nonBingo0.length + " + bingo " + bingo0.length + ")");
+
+  // 5a) Bingo tile claim: group 35 -> task 8310005 (Finished) -> Received + reward 2x50 + 2513x1.
+  const bingoClaim = await call("CSActGetBingoTaskReawrdReq", { ActivityId: 389, GroupIds: [35] }, "SCActGetBingoTaskReawrdResp");
+  const bingoItems = bingoClaim.obj.Items || [];
+  assert(bingoItems.length === 2 && bingoItems.some(function (it) { return Number(it.ItemId) === 2 && Number(it.ItemNum) === 50; }) && bingoItems.some(function (it) { return Number(it.ItemId) === 2513 && Number(it.ItemNum) === 1; }), "bingo tile 35 reward mismatch: " + JSON.stringify(bingoItems));
+  assert(Number(bingoClaim.obj.ActivityId) === 389 && (bingoClaim.obj.GroupIds || []).map(Number).join(",") === "35", "bingo claim response ids mismatch");
+  const bingoChanged = await pushed(bingoClaim.cid, "SCTaskChangedNotifyResp");
+  assert((bingoChanged.obj.Tasks || []).some(function (t) { return Number(t.TaskId) === 8310005 && Number(t.Status) === 2; }), "bingo claim did not push status=2 for 8310005");
+  await pushed(bingoClaim.cid, "SCItemListResp");
+  const bingoInfo = await pushed(bingoClaim.cid, "SCNotifyActivityInfo");
+  assert(bingoInfo && Array.isArray(bingoInfo.obj.Infos), "bingo claim missing SCNotifyActivityInfo");
+  log("bingo claim ok (group 35 -> task 8310005 Received, 2x50 + 2513x1)");
 
   // 5) Claim first finished task (1001 Lv1 -> 32101).
   const claim = await call("CSTaskGetRewardReq", { TaskIds: [32101] }, "SCTaskGetRewardResp");
