@@ -289,6 +289,10 @@ const panelServer = http.createServer(function (req, res) {
 panelServer.listen(PANEL_PORT, "127.0.0.1", function () {
   console.log(" 本地替代面板数据: http://127.0.0.1:" + PANEL_PORT + "/panels (Bearer 鉴权)");
 });
+// 未监听 error 时，面板端口被占用（EADDRINUSE）会抛未捕获异常直接崩掉整个进程。
+panelServer.on("error", function (err) {
+  console.error("[" + ts() + "] 面板服务错误 (port " + PANEL_PORT + "): " + err.message);
+});
 
 // ---- HTTP auth API + WebSocket server on port 5300 ----
 function setCors(res) {

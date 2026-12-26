@@ -5,6 +5,8 @@
  * CSPrivilegeCardFreeTry、CSReceivePrivilegeCardRewardReq、CSGetDailyVipReward。
  */
 
+const buildQueue = require("./build_queue");
+
 module.exports = function createCardHandlers(api, C) {
   const store = C.store;
   const num = C.num;
@@ -77,14 +79,27 @@ module.exports = function createCardHandlers(api, C) {
     return st;
   }
 
+  // 协议与客户端（PrivilegeCardData）统一用“秒级时间戳”，存档内部用毫秒。
+  function secOf(ms) {
+    const v = num(ms);
+    return v > 0 ? Math.floor(v / 1000) : 0;
+  }
+
   function cardObj(privId, rec, now) {
     const today = C.todayKey(now);
-    const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+    const paid = buildQueue.isPaidActive(rec, now);
+    const trial = !paid && buildQueue.freeTryMs(rec) > now;
+    const expSec = secOf(buildQueue.expiryMs(rec));
+    const freeTrySec = secOf(buildQueue.freeTryMs(rec));
     return {
       PrivilegeId: num(rec.privilegeId !== undefined ? rec.privilegeId : privId),
-      State: active ? 1 : 0,
-      FreeTryExpiredTime: num(rec.freeTryExpiredTime),
-      PrivilegeExpiredTime: num(rec.privilegeExpiredTime),
+      // pb.PrivilegeCardState: Lock=0, HavenTryLock=1, FreeTry=2, Unlock=3。
+      // 已购买/永久激活的特权卡必须返回 Unlock(3)，客户端 PrivilegeCardData.IsBuyVip /
+      // CheckPrivilegeActivated 才会把建造队列礼包识别为已拥有；试用中的卡返回
+      // FreeTry(2)，客户端 IsTryVip / TryVipTime / CheckPrivilegeActivated 才生效。
+      State: paid ? 3 : (trial ? 2 : 0),
+      FreeTryExpiredTime: freeTrySec,
+      PrivilegeExpiredTime: expSec,
       RewardState: rec.lastRewardDay === today ? 1 : 0
     };
   }
@@ -107,11 +122,14 @@ module.exports = function createCardHandlers(api, C) {
       if (row) cards.push(cardObj(row.id, { privilegeId: row.id, prodId: String(primaryProdId) }, now));
     }
     const p = primary || null;
-    const pActive = p && (num(p.privilegeExpiredTime) > now || num(p.freeTryExpiredTime) > now);
+    const pPaid = p && buildQueue.isPaidActive(p, now);
+    const pTrial = p && !pPaid && buildQueue.freeTryMs(p) > now;
+    const pExpSec = p ? secOf(buildQueue.expiryMs(p)) : 0;
+    const pFreeTrySec = p ? secOf(buildQueue.freeTryMs(p)) : 0;
     return {
-      State: pActive ? 1 : 0,
-      FreeTryExpiredTime: p ? num(p.freeTryExpiredTime) : 0,
-      PrivilegeExpiredTime: p ? num(p.privilegeExpiredTime) : 0,
+      State: pPaid ? 3 : (pTrial ? 2 : 0),
+      FreeTryExpiredTime: pFreeTrySec,
+      PrivilegeExpiredTime: pExpSec,
       RewardState: p && p.lastRewardDay === C.todayKey(now) ? 1 : 0,
       Cards: cards
     };
@@ -256,7 +274,7 @@ module.exports = function createCardHandlers(api, C) {
           };
           st.cards[key] = rec;
         }
-        const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+        const active = buildQueue.isAnyActive(rec, now);
         if (!active && !rec.freeTryUsed) {
           rec.freeTryUsed = true;
           rec.freeTryExpiredTime = now + 24 * 3600 * 1000;
@@ -292,7 +310,7 @@ module.exports = function createCardHandlers(api, C) {
           if (!row) return;
           const rec = st.cards[String(row.id)];
           if (!rec) return;
-          const active = num(rec.privilegeExpiredTime) > now || num(rec.freeTryExpiredTime) > now;
+          const active = buildQueue.isAnyActive(rec, now);
           if (!active) return;
           if (rec.lastRewardDay === today) return;
           const granted = C.grantItems(s, row.daily_rewards);
@@ -332,6 +350,7 @@ module.exports = function createCardHandlers(api, C) {
         return out;
       }
     },
+    privilegeNotify: privilegeNotifyObj,
     responseNames: {
       CSGetSubscribeInfoReq: "SCSubscribeInfoResp",
       CSSubscribeReq: "SCSubscribeInfoResp",

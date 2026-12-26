@@ -30,6 +30,7 @@ function createSocialHandlers(api) {
   ];
   const handlers = {};
   const responseNames = {};
+  const extras = {};
   modules.forEach(function (mod) {
     if (mod && mod.handlers) {
       Object.keys(mod.handlers).forEach(function (k) { handlers[k] = mod.handlers[k]; });
@@ -37,6 +38,7 @@ function createSocialHandlers(api) {
     if (mod && mod.responseNames) {
       Object.keys(mod.responseNames).forEach(function (k) { responseNames[k] = mod.responseNames[k]; });
     }
+    if (mod && mod.privilegeNotify) extras.privilegeNotify = mod.privilegeNotify;
   });
 
   function loginPushes() {
@@ -44,7 +46,13 @@ function createSocialHandlers(api) {
     return out;
   }
 
-  return { handlers: handlers, responseNames: responseNames, loginPushes: loginPushes, common: C };
+  return {
+    handlers: handlers,
+    responseNames: responseNames,
+    privilegeNotify: extras.privilegeNotify,
+    loginPushes: loginPushes,
+    common: C
+  };
 }
 
 module.exports = createSocialHandlers;

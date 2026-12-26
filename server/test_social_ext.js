@@ -587,9 +587,9 @@ store.runWithSave(saveKey, function () {
     // 特权卡免费试用 + 每日奖励
     r = call("CSPrivilegeCardFreeTry", { ProdId: "100701" });
     let cardNotify = first(r);
-    assert(find(r, "SCPrivilegeCardInfoNotify") && Number(cardNotify.State) === 1, "privilege free try active state");
-    assert(Number(cardNotify.FreeTryExpiredTime) > Date.now(), "privilege free try expiry");
-    assert((cardNotify.Cards || []).some(function (c) { return Number(c.PrivilegeId) === 1 && Number(c.State) === 1; }), "privilege cards list contains trial card");
+    assert(find(r, "SCPrivilegeCardInfoNotify") && Number(cardNotify.State) === 2, "privilege free try active state");
+    assert(Number(cardNotify.FreeTryExpiredTime) > Math.floor(Date.now() / 1000) && Number(cardNotify.FreeTryExpiredTime) < 1e11, "privilege free try expiry (seconds)");
+    assert((cardNotify.Cards || []).some(function (c) { return Number(c.PrivilegeId) === 1 && Number(c.State) === 2; }), "privilege cards list contains trial card");
     const before39 = Number(s.items["39"]) || 0;
     r = call("CSReceivePrivilegeCardRewardReq", { ProdId: "100701", ProdIds: ["100701"] });
     let cardReward = first(r);
@@ -599,7 +599,7 @@ store.runWithSave(saveKey, function () {
     assert((first(r).Items || []).length === 0, "privilege daily reward once per day");
     // 第二张特权卡
     r = call("CSPrivilegeCardFreeTry", { ProdId: "100702" });
-    assert(Number(first(r).State) === 1, "second privilege card trial");
+    assert(Number(first(r).State) === 2, "second privilege card trial");
     r = call("CSReceivePrivilegeCardRewardReq", { ProdId: "100702", ProdIds: ["100702"] });
     assert((first(r).Items || []).length === 1 && (first(r).ProdIds || []).indexOf("100702") >= 0, "second privilege card reward");
     // 未知商品

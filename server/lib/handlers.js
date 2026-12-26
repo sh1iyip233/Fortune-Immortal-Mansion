@@ -19,6 +19,7 @@ const DAILY_TASK_IDS = store.DAILY_TASK_IDS;
 const config = require("./config");
 const chat = require("./chat");
 const world = require("./world_state");
+const buildQueue = require("./build_queue");
 
 // 限时运营小游戏与灵池祝福子系统；在文件底部 require 后挂载，供活动信息
 // 构建器 / 通用领奖入口在运行时通过闭包调用。
@@ -1275,6 +1276,21 @@ function tryAutoConvertItem(s, itemId, count, now) {
   const cfg = itemConfigById(itemId);
   if (!cfg) return false;
   const autoType = Number(cfg.auto_type) || 0;
+  if (autoType === 9) {
+    // 特权/建造队列激活道具（95/96 等）：auto_id [[特权卡ID, 天数]]，-1 表示永久。
+    const privPairs = Array.isArray(cfg.auto_id) ? cfg.auto_id.filter(function (p) { return Array.isArray(p) && Number(p[0]) > 0; }) : [];
+    let matched = false;
+    const stack = Math.max(1, Number(count) || 1);
+    privPairs.forEach(function (p) {
+      const cid = Number(p[0]);
+      const days = Number(p[1]);
+      // 有期限的特权道具（如 91/92/95）按数量叠加天数；-1 表示永久。
+      const effDays = days === 0 ? undefined : (days > 0 ? days * stack : days);
+      const res = buildQueue.activatePrivilegeCard(s, cid, { days: effDays }, config, now || Date.now());
+      if (res.row) matched = true;
+    });
+    return matched;
+  }
   if (autoType === 28) {
     // Prestige item (173): auto-converts into the account's 宗门威望 value.
     const p = ensurePrestige(s);
@@ -1348,6 +1364,9 @@ function tryAutoConvertItem(s, itemId, count, now) {
 function addItem(s, itemId, count) {
   if (!(Number(count) > 0)) return;
   if (tryAutoConvertItem(s, itemId, Number(count), Date.now())) return;
+  // 建造队列等特权道具（func_type=24，如 27/48/49）描述为“获得后立即激活新的建筑队列权限”：
+  // 入包时同步激活对应特权卡，避免只堆进背包而 building_queue 属性不变。
+  buildQueue.activateFromItem(s, Number(itemId), Number(count), config, Date.now());
   const key = String(itemId);
   s.items[key] = (Number(s.items[key]) || 0) + count;
 }
@@ -2512,6 +2531,8 @@ function rolePropsObj(s) {
   const hp = combat * 12;
   const atk = Math.round(combat * 0.45);
   const def = Math.round(combat * 0.22);
+  // 建筑队列上限：基础 1 + 已解锁的建造队列特权卡（礼包 100904/100905 或道具 27/48 等）。
+  const buildingQueue = buildQueue.buildingQueueCount(s, config, Date.now());
   return {
     // 客户端实际面板读的是带阵营后缀的 EAttr：hp_f/atk_f/def_f
     21000: hp,
@@ -2524,10 +2545,10 @@ function rolePropsObj(s) {
     4: def,
     5: Math.round(combat * 0.1),
     10: Math.round(combat * 0.6),
-    // 基线建筑队列 / 功法队列（EAttr.building_queue=1002, EAttr.gongfa_queue=4001）：
-    // 默认 0 时客户端 GetIsHasFreeLevelUpQueue() / IsHaveFreeQueue() 恒为 false，
-    // 建筑建造/升级与功法学习会被误判为“队列已满/升级中”。
-    1002: 1,
+    // 建筑队列 / 功法队列（EAttr.building_queue=1002, EAttr.gongfa_queue=4001）：
+    // 客户端 BuildingQueuePop 直接读取该属性决定已解锁队列数，默认 0 时会被误判为
+    // “队列已满/升级中”；这里必须下发真实解锁数量而不是写死 1。
+    1002: buildingQueue,
     4001: 1
   };
 }
@@ -5093,6 +5114,7 @@ function grantRechargeGift(s, gift, times, opts) {
   const out = [];
   const o = opts || {};
   const count = Math.max(1, Number(times) || 1);
+  const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
   const r = rechargeState(s, Date.now());
   const idKey = String(gift.id);
   const limit = Number(gift.buy_limit) || 0;
@@ -5126,7 +5148,20 @@ function grantRechargeGift(s, gift, times, opts) {
     PayType: String(o.payType || "LOCAL"),
     ts: now
   };
-  return { ok: true, err: 0, items: out, scoreItems: scoreItems, orderId: orderId };
+  // 礼包对应的特权卡（如 100904 -> 第二建造队列特权 101、100905 -> 第三建造队列特权 104）
+  // 在发货时立即激活，并记录队列上限是否发生变化，供响应中推送 SCPropUpdate / 特权卡信息。
+  const privRes = buildQueue.activateGiftPrivilege(s, gift, count, config, now);
+  const afterQueue = buildQueue.buildingQueueCount(s, config, now);
+  return {
+    ok: true,
+    err: 0,
+    items: out,
+    scoreItems: scoreItems,
+    orderId: orderId,
+    privilegeChanged: !!(privRes.changed || afterQueue !== beforeQueue),
+    queueChanged: afterQueue !== beforeQueue,
+    queueCount: afterQueue
+  };
 }
 
 function firstRechargeClaim(s, prodId, rewardType, rewardId) {
@@ -5172,6 +5207,8 @@ function buyGift(body, times, respName) {
   const gift = giftId ? config.gift(giftId) : null;
   const items = [];
   let voucherRechargeGranted = false;
+  const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+  let privilegeChanged = false;
   if (gift && !gift.delete) {
     const price = Number(gift.price) || 0;
     const buyType = Number(gift.buy_type) || 0;
@@ -5191,6 +5228,8 @@ function buyGift(body, times, respName) {
           });
           s.giftBought[giftId] = (Number(s.giftBought[giftId]) || 0) + 1;
         }
+        const priv = buildQueue.activateGiftPrivilege(s, gift, timesN, config, Date.now());
+        if (priv.changed) privilegeChanged = true;
         store.save();
       }
     } else if (isVoucher || isPaid) {
@@ -5212,6 +5251,7 @@ function buyGift(body, times, respName) {
         if (res.ok) {
           res.items.forEach(function (r) { items.push(r); });
           voucherRechargeGranted = true;
+          if (res.privilegeChanged) privilegeChanged = true;
         }
         store.save();
       }
@@ -5235,6 +5275,14 @@ function buyGift(body, times, respName) {
       fresh.push(activityInfoObj(s, a, nowSec));
     });
     if (fresh.length) out.push({ name: "SCNotifyActivityInfo", obj: { Infos: fresh } });
+  }
+  const afterQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+  const queueChanged = afterQueue !== beforeQueue;
+  if ((privilegeChanged || queueChanged) && gift) {
+    out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, String(giftId)) });
+  }
+  if (queueChanged) {
+    out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
   }
   return out;
 }
@@ -6505,6 +6553,9 @@ const explicit = {
       store.touchLogin();
       if (ensureDailyMail(state, Date.now())) store.save();
       if (autoConvertPendingItems(state)) store.save();
+      // 旧存档自愈：已购买第二/第三建造队列礼包或背包已有队列特权道具，
+      // 但尚未激活对应特权卡的，登录时补齐并持久化，避免刷新后仍显示未解锁。
+      if (buildQueue.selfHealQueuePrivileges(state, config, Date.now())) store.save();
       // Official 1001 (聚灵阵) 0→1 building reward: 林铁玄(矿徒) + 百灵(樵夫).
       // The starter base exists from creation, so this reward was never issued.
       if (!state.initialBuildRewardGranted && buildingLevel(state, 1001) >= 1) {
@@ -6585,6 +6636,7 @@ const explicit = {
         { name: "SCChangeRoleNameCountNotify", obj: { Count: 1 } },
         { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
         { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
+        { name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(state, "") },
         ...growth.loginPushes(state),
         ...pve.loginPushes(state),
         { name: "SCLoginComplete", obj: {} }
@@ -6636,17 +6688,20 @@ const explicit = {
       session.shopInfoPushes = 0;
     }
     const saveKey = session && session.saveKey;
+    let reState = null;
     if (saveKey && store.hasSave(saveKey)) {
       store.runWithSave(saveKey, function () {
         const s = store.get();
         if (s) {
           s.lastLogin = Date.now();
           if (s.player && !s.player.lastOffline) s.player.lastOffline = s.lastLogin;
+          buildQueue.selfHealQueuePrivileges(s, config, s.lastLogin);
           store.save();
+          reState = s;
         }
       });
     }
-    return [
+    const reOut = [
       {
         name: "SCReLoginResp",
         obj: {
@@ -6658,6 +6713,12 @@ const explicit = {
       },
       { name: "SCChangeRoleNameCountNotify", obj: { Count: 1 } }
     ];
+    if (reState) {
+      // 重连同样补齐属性与特权卡状态，避免旧会话仍保留解锁前的 building_queue。
+      reOut.push({ name: "SCPropInfo", obj: { Props: rolePropsObj(reState) } });
+      reOut.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(reState, "") });
+    }
+    return reOut;
   },
 
   CSPrestigeQueryInfoReq: function (ctx, body) {
@@ -8345,6 +8406,14 @@ const explicit = {
       { name: "SCRechargeCounter", obj: rechargeCounterObj(s) },
       { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } }
     ];
+    if (res.privilegeChanged) {
+      out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, String(gift.id)) });
+    }
+    if (res.queueChanged) {
+      // 购买第二/第三建造队列礼包后立即下发更新后的 building_queue 属性，
+      // 客户端 PropProtocol 收到后更新 PlayerData 并刷新队列弹窗，无需刷新页面。
+      out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
+    }
     if ((res.items && res.items.length) || (res.scoreItems && res.scoreItems.length)) out.push(itemListPush(s));
     // Push refreshed activity info for activities this gift belongs to.
     const actRows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
@@ -13670,6 +13739,8 @@ const explicit = {
     const s = store.get();
     const list = Array.isArray(body && body.Items) ? body.Items : [];
     const rewards = [];
+    const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+    let privilegeChanged = false;
     let used = false;
     list.forEach(function (it) {
       const itemId = Number(it && it.ItemId) || 0;
@@ -13690,16 +13761,29 @@ const explicit = {
         addItem(s, cid, n);
         rewards.push({ ItemId: cid, ItemNum: n });
       });
+      // func_type=24 特权/建造队列道具：使用后激活对应特权卡。
+      if (Number(cfg.func_type) === 24) {
+        const act = buildQueue.activateFromItem(s, itemId, count, config, Date.now());
+        if (act.changed) privilegeChanged = true;
+      }
       if (Number(cfg.auto_type) > 0) tryAutoConvertItem(s, itemId, count, Date.now());
     });
     if (used) {
       evaluateTasks(s);
       store.save();
     }
-    return [
+    const out = [
       { name: "SCUseItemBatchResp", obj: { RewardItems: rewards } },
       { name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } }
     ];
+    const queueChanged = buildQueue.buildingQueueCount(s, config, Date.now()) !== beforeQueue;
+    if (privilegeChanged || queueChanged) {
+      out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, "") });
+    }
+    if (queueChanged) {
+      out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
+    }
+    return out;
   },
 
   // ---- guild (single-player: one guild, player is president) ----
@@ -13976,6 +14060,8 @@ const explicit = {
     s.items[key] = have - count;
     if (!s.items[key]) delete s.items[key];
     const rewards = [];
+    const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+    let privilegeChanged = false;
     const chestIds = Array.isArray(cfg.chest_id) ? cfg.chest_id.map(Number).filter(function (n) { return n > 0; }) : [];
     chestIds.forEach(function (cid) {
       if (!itemConfigById(cid)) return;
@@ -14005,14 +14091,27 @@ const explicit = {
         }
       });
     }
+    // func_type=24 特权/建造队列道具：使用后激活对应特权卡。
+    if (Number(cfg.func_type) === 24) {
+      const act = buildQueue.activateFromItem(s, itemId, count, config, Date.now());
+      if (act.changed) privilegeChanged = true;
+    }
     // Auto-convert consumables (fairy/pet/disciple tokens) also have an effect.
     if (Number(cfg.auto_type) > 0) tryAutoConvertItem(s, itemId, count, Date.now());
     evaluateTasks(s);
     store.save();
-    return [
+    const out = [
       { name: "SCUseItemResp", obj: { ItemId: itemId, Count: count, RewardItems: rewards } },
       { name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } }
     ];
+    const queueChanged = buildQueue.buildingQueueCount(s, config, Date.now()) !== beforeQueue;
+    if (privilegeChanged || queueChanged) {
+      out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, "") });
+    }
+    if (queueChanged) {
+      out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
+    }
+    return out;
   },
 
   CSBuildingModuleLevelUpReq: function (ctx, body) {

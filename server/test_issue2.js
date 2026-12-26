@@ -233,7 +233,8 @@ function log(msg) { console.log("  [ok] " + msg); }
     "openStage loadingPromise guard before showPreEnterInputBlocker");
 
   const harnessSrc = fs.readFileSync(harnessFile, "utf8");
-  assert(harnessSrc.indexOf('var BUILD_TAG = "4.6.3.0-opt17";') >= 0, "BUILD_TAG bumped to 4.6.3.0-opt17");
+  const tagMatch = /var BUILD_TAG = "4\.6\.3\.0-opt(\d+)";/.exec(harnessSrc);
+  assert(!!tagMatch && Number(tagMatch[1]) >= 17, "BUILD_TAG bumped to 4.6.3.0-opt17+");
   assert(harnessSrc.indexOf("@@ released leaked TowerRushPreEnterInputBlocker") >= 0,
     "harness self-heal log marker present");
   assert(harnessSrc.indexOf("TowerRushFrozenLobbyFrame") >= 0 && harnessSrc.indexOf("TowerRushPreEnterInputBlocker") >= 0,

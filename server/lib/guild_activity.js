@@ -202,6 +202,7 @@ function createGuildActivity(api, C) {
     const wb = g.weekBoss;
     if (wb.weekStartMs !== weekMs) {
       wb.weekStartMs = weekMs;
+      wb.bossId = 0;
       wb.damageByRole = {};
       wb.attackCountByRole = {};
       wb.totalDamage = 0;
@@ -211,7 +212,12 @@ function createGuildActivity(api, C) {
       wb.maxDamage = 0;
     }
     wb.day = day;
-    wb.bossId = weekDayBossId();
+    // 配置 guildweekboss_tbguildweekbossday 里周六/周日的 Boss_* 为 0（休息日）。
+    // 若当天配置为 0 而本周已有进行中的 Boss，不能用 0 覆盖 wb.bossId，否则周末
+    // 查询周 Boss 会被判成 Status=0，已有伤害与奖励也领不到。
+    const dayBossId = weekDayBossId();
+    if (dayBossId > 0) wb.bossId = dayBossId;
+    else if (!(Number(wb.bossId) > 0)) wb.bossId = 0;
     if (!wb.damageByRole || typeof wb.damageByRole !== "object") wb.damageByRole = {};
     if (!wb.attackCountByRole || typeof wb.attackCountByRole !== "object") wb.attackCountByRole = {};
     if (!wb.claimedByRole || typeof wb.claimedByRole !== "object") wb.claimedByRole = {};
