@@ -50,6 +50,7 @@ async function api(path, opts) {
   return { status: resp.status, data: data };
 }
 function assert(cond, msg) { if (!cond) throw new Error("ASSERT FAILED: " + msg); }
+function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 function log(msg) { console.log("  [ok] " + msg); }
 
 async function main() {
@@ -67,6 +68,7 @@ async function main() {
   });
   const received = [];
   let waiters = [];
+  const sendMarks = new Map();
   socket.on("message", function (data) {
     const f = decodeServerFrame(data);
     f.obj = null;
@@ -82,6 +84,7 @@ async function main() {
     if (id === null || id === undefined) throw new Error("unknown req " + name);
     serial += 1;
     const cid = serial;
+    sendMarks.set(cid, received.length);
     socket.send(encodeClientFrame(id, cid, proto.encodeMessage(name, obj || {})), { binary: true });
     return cid;
   }
@@ -98,22 +101,39 @@ async function main() {
       check();
     });
   }
+  async function settleReceived() {
+    // 等本请求批次内的 cserial=0 推送帧全部到达后再发下一个请求，保证 sendMarks 边界准确。
+    let last = received.length;
+    for (let i = 0; i < 20; i++) {
+      await sleep(10);
+      if (received.length === last) return;
+      last = received.length;
+    }
+  }
   async function call(reqName, body, respName, timeoutMs) {
     const cid = send(reqName, body || {});
     const f = await waitFor(function (x) { return x.cSerialId === cid && x.name === respName; }, timeoutMs || 5000, respName);
     if (f.decodeError) throw new Error(respName + " decode error: " + f.decodeError);
     f.cid = cid;
+    await settleReceived();
     return f;
   }
   async function pushed(cid, name, timeoutMs) {
-    return waitFor(function (f) { return f.cSerialId === cid && f.name === name; }, timeoutMs || 5000, name);
+    // 非主响应帧以 cserial=0 下发，用请求发出水位关联到本次请求。
+    const mark = sendMarks.has(cid) ? sendMarks.get(cid) : 0;
+    return waitFor(function (f) {
+      return received.indexOf(f) >= mark && f.cSerialId === 0 && f.name === name;
+    }, timeoutMs || 5000, name);
   }
 
   await call("CSServerListLS", { UserId: userId, UserName: username, Token: token, ClientTS: Date.now() }, "SCServerListResp");
   const cidLogin = send("CSLogin", { ServerId: 1, UserId: userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
+  const loginMark = sendMarks.get(cidLogin) || 0;
   await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
-  await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
-  const loginActs = received.find(function (f) { return f.cSerialId === cidLogin && f.name === "SCNotifyAllActivityInfo"; });
+  await waitFor(function (f) { return f.cSerialId === 0 && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+  const loginActs = received.find(function (f, idx) {
+    return idx >= loginMark && f.cSerialId === 0 && f.name === "SCNotifyAllActivityInfo";
+  });
   assert(loginActs, "login activity frame missing");
   const infoOf = function (id) {
     const all = received.filter(function (f) { return f.name === "SCNotifyActivityInfo" || f.name === "SCNotifyAllActivityInfo"; });

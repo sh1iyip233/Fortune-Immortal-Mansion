@@ -93,7 +93,7 @@ class Account {
     this.chatBaseUrl = String(sl.obj.ChatBaseUrl);
     const cid = this.gsend("CSLogin", { ServerId: 1, UserId: this.userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
     const lr = await this.waitFor(this.received, function (f) { return f.cSerialId === cid && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
-    await this.waitFor(this.received, function (f) { return f.cSerialId === cid && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+    await this.waitFor(this.received, function (f) { return f.cSerialId === 0 && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
     this.roleId = Number(lr.obj.RoleId);
     this.chatToken = String(lr.obj.ChatToken);
     return this;

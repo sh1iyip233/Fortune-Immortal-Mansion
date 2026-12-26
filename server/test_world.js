@@ -65,7 +65,7 @@ function num(v) {
 }
 
 class Account {
-  constructor(label, serverId) { this.label = label; this.serverId = serverId || 1; this.received = []; this.waiters = []; this.serial = 0; }
+  constructor(label, serverId) { this.label = label; this.serverId = serverId || 1; this.received = []; this.waiters = []; this.serial = 0; this.sendMarks = new Map(); }
   async registerAndLogin(prefix) {
     const username = prefix + "_" + Date.now().toString(36) + Math.floor(Math.random() * 1000);
     const reg = await api("/api/auth/register", { method: "POST", body: { username, password: "test1234", nickname: prefix } });
@@ -90,7 +90,7 @@ class Account {
     await this.call("CSServerListLS", { UserId: this.userId, UserName: username, Token: this.token, ClientTS: Date.now() }, "SCServerListResp");
     const cid = this.send("CSLogin", { ServerId: this.serverId, UserId: this.userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
     const lr = await this.waitFor(function (f) { return f.cSerialId === cid && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
-    await this.waitFor(function (f) { return f.cSerialId === cid && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+    await this.waitFor(function (f) { return f.cSerialId === 0 && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
     this.roleId = Number(lr.obj.RoleId);
     return this;
   }
@@ -99,6 +99,7 @@ class Account {
     if (id === null || id === undefined) throw new Error("unknown req " + name);
     this.serial += 1;
     const cid = this.serial;
+    this.sendMarks.set(cid, this.received.length);
     this.gs.send(encodeClientFrame(id, cid, proto.encodeMessage(name, obj || {})), { binary: true });
     return cid;
   }
@@ -123,7 +124,11 @@ class Account {
     return f;
   }
   async pushed(cid, name, timeoutMs) {
-    return this.waitFor(function (f) { return f.cSerialId === cid && f.name === name; }, timeoutMs || 7000, name);
+    const self = this;
+    const mark = this.sendMarks.has(cid) ? this.sendMarks.get(cid) : 0;
+    return this.waitFor(function (f) {
+      return self.received.indexOf(f) >= mark && f.cSerialId === 0 && f.name === name;
+    }, timeoutMs || 7000, name);
   }
   close() { try { this.gs.close(); } catch (e) {} }
 }
@@ -162,8 +167,13 @@ async function main() {
 
   // ---- Rallies ----
   const cidEnterA = A.send("CSEnterMapReq", { X: 15, Y: 15 });
-  await A.waitFor(function (f) { return f.cSerialId === cidEnterA && f.name === "SCNotifySceneMessages"; }, 8000, "A scene messages");
-  const sceneA = A.received.find(function (f) { return f.cSerialId === cidEnterA && f.name === "SCNotifySceneMessages"; });
+  const enterMarkA = A.sendMarks.get(cidEnterA) || 0;
+  await A.waitFor(function (f) {
+    return A.received.indexOf(f) >= enterMarkA && f.cSerialId === 0 && f.name === "SCNotifySceneMessages";
+  }, 8000, "A scene messages");
+  const sceneA = A.received.find(function (f) {
+    return A.received.indexOf(f) >= enterMarkA && f.cSerialId === 0 && f.name === "SCNotifySceneMessages";
+  });
   const nodeUpd = (sceneA.obj.messages || []).map(function (m) { return m.SCMapNodeUpdate; }).filter(Boolean)[0];
   assert(nodeUpd, "no world node pushed to A");
   const nx = Number(nodeUpd.X);

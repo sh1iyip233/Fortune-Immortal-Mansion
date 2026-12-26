@@ -470,44 +470,45 @@ module.exports = function createShiTuHandlers(api, C) {
     return C.todayKey(num(ts)) === C.todayKey(Date.now());
   }
 
+  function pageInfoObj(s, sh) {
+    let shifuInfo = null;
+    if (num(sh.shifuId) > 0) {
+      const masterEntry = C.findRoleEntry(num(sh.shifuId));
+      shifuInfo = masterEntry && masterEntry.state
+        ? shiTuInfoObj(masterEntry.state, { online: false })
+        : shiTuInfoObj(null, { roleId: num(sh.shifuId) });
+    }
+    const tudiInfos = [];
+    sh.tudiIds.forEach(function (id) {
+      const entry = C.findRoleEntry(num(id));
+      if (entry && entry.state) tudiInfos.push(shiTuInfoObj(entry.state, { online: false }));
+      else tudiInfos.push(shiTuInfoObj(null, { roleId: num(id) }));
+    });
+    const obj = {
+      TuDiInfo: tudiInfos,
+      LastLeaveShiFuTime: num(sh.lastLeaveShiFuTime),
+      LastLeaveTuDiTime: num(sh.lastLeaveTuDiTime),
+      RewardedTasks: (sh.rewardedTasks || []).map(Number),
+      SentStatus: num(sh.sentStatus),
+      GivenStatus: num(sh.givenStatus),
+      GearCfgId: sh.pendingGear ? num(sh.pendingGear.cfgId) : num(sh.gearCfgId),
+      GetBuffTime: num(sh.getBuffTime),
+      GiveBuffTime: num(sh.giveBuffTime),
+      ShiTuRule: String(sh.ruleText || ""),
+      LastRevokeTime: num(sh.lastRevokeTime),
+      BaiShiStatus: num(sh.baiShiStatus),
+      GuanDingFairyIds: (sh.guanDingFairyIds || []).map(Number)
+    };
+    if (shifuInfo) obj.ShiFuInfo = shifuInfo;
+    return obj;
+  }
+
   return {
     handlers: {
       CSShiTuPageInfoReq: function (ctx, body) {
         const s = store.get();
-        const selfId = C.roleIdOf(s);
         const sh = shituState(s);
-        let shifuInfo = null;
-        if (num(sh.shifuId) > 0) {
-          const masterEntry = C.findRoleEntry(num(sh.shifuId));
-          shifuInfo = masterEntry && masterEntry.state
-            ? shiTuInfoObj(masterEntry.state, { online: false })
-            : shiTuInfoObj(null, { roleId: num(sh.shifuId) });
-        }
-        const tudiInfos = [];
-        sh.tudiIds.forEach(function (id) {
-          const entry = C.findRoleEntry(num(id));
-          if (entry && entry.state) tudiInfos.push(shiTuInfoObj(entry.state, { online: false }));
-          else tudiInfos.push(shiTuInfoObj(null, { roleId: num(id) }));
-        });
-        const obj = {
-          TuDiInfo: tudiInfos,
-          LastLeaveShiFuTime: num(sh.lastLeaveShiFuTime),
-          LastLeaveTuDiTime: num(sh.lastLeaveTuDiTime),
-          RewardedTasks: (sh.rewardedTasks || []).map(Number),
-          SentStatus: num(sh.sentStatus),
-          GivenStatus: num(sh.givenStatus),
-          GearCfgId: sh.pendingGear ? num(sh.pendingGear.cfgId) : num(sh.gearCfgId),
-          GetBuffTime: num(sh.getBuffTime),
-          GiveBuffTime: num(sh.giveBuffTime),
-          ShiTuRule: String(sh.ruleText || ""),
-          LastRevokeTime: num(sh.lastRevokeTime),
-          BaiShiStatus: num(sh.baiShiStatus),
-          GuanDingFairyIds: (sh.guanDingFairyIds || []).map(Number)
-        };
-        if (shifuInfo) obj.ShiFuInfo = shifuInfo;
-        // touched for lint: selfId is intentionally available for future filters.
-        void selfId;
-        return [C.build("SCShiTuPageInfoResp", obj)];
+        return [C.build("SCShiTuPageInfoResp", pageInfoObj(s, sh))];
       },
 
       CSSendShiTuApplyReq: function (ctx, body) {
@@ -751,7 +752,17 @@ module.exports = function createShiTuHandlers(api, C) {
           : (body && body.CanBaiShi ? 1 : 0);
         sh.baiShiStatus = status;
         C.save(s);
-        return [C.build("SCChangeCanBaiShiResp", { CanBaiShi: status === 1 })];
+        const out = [
+          C.build("SCChangeCanBaiShiResp", { CanBaiShi: status === 1 }),
+          // 客户端 ShiTuData.HandleDataChanged 只从 SCShiTuInfoUpdateNotify 刷新 BaiShiStatus。
+          C.build("SCShiTuInfoUpdateNotify", {
+            BaiShiStatus: status,
+            GuanDingFairyIds: (sh.guanDingFairyIds || []).map(Number)
+          })
+        ];
+        // 客户端通知分支仅在 BaiShiStatus>0 时更新；切回 0 时补发全量 PageInfo。
+        if (status === 0) out.push(C.build("SCShiTuPageInfoResp", pageInfoObj(s, sh)));
+        return out;
       },
 
       CSCheckShiTuApplyReq: function (ctx, body) {

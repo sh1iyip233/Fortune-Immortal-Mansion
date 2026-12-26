@@ -122,11 +122,13 @@ async function newClient(base, wsUrl) {
   });
 
   let serial = 0;
+  const sendMarks = new Map();
   function send(name, obj) {
     const id = proto.idByName(name);
     assert(id !== null && id !== undefined, "unknown request " + name);
     serial += 1;
     const cid = serial;
+    sendMarks.set(cid, frames.length);
     socket.send(encodeClientFrame(id, cid, proto.encodeMessage(name, obj || {})), { binary: true });
     return cid;
   }
@@ -139,12 +141,13 @@ async function newClient(base, wsUrl) {
     }
     throw new Error("timeout waiting for " + (label || "frame"));
   }
-  async function collect(cid, idleMs, timeoutMs) {
+  // 根因修复后请求的推送帧以 cserial=0 下发，按请求发出时的 frames 水位收集整批帧。
+  async function collectWindow(mark, idleMs, timeoutMs) {
     const start = Date.now();
     let lastCount = -1;
     let lastChange = Date.now();
     while (Date.now() - start < (timeoutMs || 4000)) {
-      const list = frames.filter((f) => f.cSerialId === cid);
+      const list = frames.slice(mark);
       if (list.length !== lastCount) {
         lastCount = list.length;
         lastChange = Date.now();
@@ -153,7 +156,10 @@ async function newClient(base, wsUrl) {
       }
       await sleep(10);
     }
-    return frames.filter((f) => f.cSerialId === cid);
+    return frames.slice(mark);
+  }
+  async function collect(cid, idleMs, timeoutMs) {
+    return collectWindow(sendMarks.get(cid) || 0, idleMs, timeoutMs);
   }
   async function call(req, body, respName, timeoutMs) {
     const cid = send(req, body || {});
@@ -166,14 +172,24 @@ async function newClient(base, wsUrl) {
   assert(Number(sl.frame.obj.UserId) === userId, "server list userId mismatch");
   const loginCid = send("CSLogin", { ServerId: 1, UserId: userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
   await waitFor((f) => f.cSerialId === loginCid && f.name === "SCLoginResp", 8000, "SCLoginResp");
-  await waitFor((f) => f.cSerialId === loginCid && f.name === "SCLoginComplete", 8000, "SCLoginComplete");
+  await waitFor((f) => f.cSerialId === 0 && f.name === "SCLoginComplete", 8000, "SCLoginComplete");
   await sleep(120);
 
-  return { socket, frames, send, waitFor, collect, call, sendAndCollect: async (name, obj, idleMs) => {
-    const cid = send(name, obj || {});
-    const list = await collect(cid, idleMs || 120, 5000);
-    return { cid, frames: list };
-  }, close: () => new Promise((resolve) => { try { socket.close(); } catch (e) {} setTimeout(resolve, 80); }) };
+  return {
+    socket, frames, marks: sendMarks, send, waitFor, collect, call,
+    sendAndCollect: async (name, obj, idleMs) => {
+      const cid = send(name, obj || {});
+      const mark = sendMarks.get(cid) || 0;
+      const waitStart = Date.now();
+      while (Date.now() - waitStart < 5000) {
+        if (frames.some((f, idx) => idx >= mark && f.cSerialId === cid)) break;
+        await sleep(5);
+      }
+      const list = await collectWindow(mark, idleMs || 120, 5000);
+      return { cid, frames: list };
+    },
+    close: () => new Promise((resolve) => { try { socket.close(); } catch (e) {} setTimeout(resolve, 80); })
+  };
 }
 
 function building74001(frames) {
@@ -232,61 +248,76 @@ function assertAtomicBatches(wireFrames, cids, label) {
 }
 
 async function testA_noInterleaving(base, wsUrl) {
-  console.log("A) concurrent refresh/expand frame serialization + refresh ordering");
+  console.log("A) concurrent refresh/expand cserial contract + push/response ordering");
   const c = await newClient(base, wsUrl);
   try {
     const build = await c.call("CSBuildingLevelUpV2", { Id: 74001, Instant: false }, "SCBuildingLevelUpV2");
-    await c.collect(build.cid, 120, 3000);
-    const b = building74001(c.frames.filter((f) => f.cSerialId === build.cid));
+    const buildFrames = await c.collect(build.cid, 120, 3000);
+    const b = building74001(buildFrames);
     assert(b && b.Level === 0 && b.UpgradeEndTime > Date.now(), "74001 timed build did not start: " + JSON.stringify(b));
+    assert(buildFrames[0] && buildFrames[0].name === "SCBuildingInfoV2" && buildFrames[0].cSerialId === 0, "leading SCBuildingInfoV2 must be push cserial=0");
+    assert(buildFrames.some((f) => f.name === "SCBuildingLevelUpV2" && f.cSerialId === build.cid), "primary SCBuildingLevelUpV2 must carry request cserial");
     await sleep(Math.max(0, b.UpgradeEndTime - Date.now() + 40));
 
-    // Fire expand + two refreshes in the same tick (old per-request callback
-    // chaining interleaved these frames).
+    // Fire expand + two refreshes in the same tick. Only each request's primary
+    // response frame may carry its request cSerialId; all other pushed frames
+    // (SCBuildingInfoV2 / LevelUp / task notify / item list / prop update) must
+    // use cserial=0, while server batches remain FIFO and keep Info-before-Resp.
     const mark = c.frames.length;
     const cidExpand = c.send("CSSpiritBuildingExpand", { BuildingId: 74001 });
     const cidRefresh1 = c.send("CSBuildingRefreshV2", { Id: 74001, Reason: 0 });
     const cidRefresh2 = c.send("CSBuildingRefreshV2", { Id: 74001, Reason: 0 });
     await sleep(500);
-    const wire = c.frames.slice(mark).filter((f) => f.cSerialId !== 0);
-    const cids = [cidExpand, cidRefresh1, cidRefresh2];
-    const got = wire.filter((f) => cids.indexOf(f.cSerialId) >= 0);
-    assert(got.length >= 7, "too few frames received: " + got.length);
-    assertAtomicBatches(wire, cids, "A/expand+refreshes");
-
-    for (const cid of [cidRefresh1, cidRefresh2]) {
-      const list = got.filter((f) => f.cSerialId === cid);
-      const names = list.map((f) => f.name);
-      assert(names[0] === "SCBuildingInfoV2", "refresh cid " + cid + " must send SCBuildingInfoV2 first, got " + names.join(","));
-      assert(names[1] === "SCBuildingRefreshV2", "refresh cid " + cid + " must send SCBuildingRefreshV2 second, got " + names.join(","));
-    }
-    const expList = got.filter((f) => f.cSerialId === cidExpand);
-    const expNames = expList.map((f) => f.name);
-    assert(expNames[0] === "SCBuildingInfoV2" && expNames[1] === "SCSpiritBuildingExpand" && expNames[2] === "SCBuildingLevelUpV2",
-      "expand response order unexpected: " + expNames.join(","));
-    const bFinal = building74001(got);
+    const wire = c.frames.slice(mark);
+    const expResp = wire.find((f) => f.name === "SCSpiritBuildingExpand" && f.cSerialId === cidExpand);
+    const ref1 = wire.find((f) => f.name === "SCBuildingRefreshV2" && f.cSerialId === cidRefresh1);
+    const ref2 = wire.find((f) => f.name === "SCBuildingRefreshV2" && f.cSerialId === cidRefresh2);
+    assert(expResp && ref1 && ref2, "missing primary responses: " + wire.map((f) => f.cSerialId + ":" + f.name).join(","));
+    const cidFrames = wire.filter((f) => f.cSerialId !== 0);
+    assert(cidFrames.length === 3, "only 3 primary response frames may carry request cserial, got " + cidFrames.map((f) => f.cSerialId + ":" + f.name).join(","));
+    [cidExpand, cidRefresh1, cidRefresh2].forEach(function (cid) {
+      const list = cidFrames.filter((f) => f.cSerialId === cid);
+      assert(list.length === 1, "request cid " + cid + " must have exactly one primary response frame, got " + list.length);
+    });
+    assert(wire.indexOf(expResp) < wire.indexOf(ref1) && wire.indexOf(ref1) < wire.indexOf(ref2), "primary responses out of request order");
+    [[expResp, "expand"], [ref1, "refresh1"], [ref2, "refresh2"]].forEach(function (pair) {
+      const idx = wire.indexOf(pair[0]);
+      const prev = wire[idx - 1];
+      assert(idx > 0 && prev.name === "SCBuildingInfoV2" && prev.cSerialId === 0,
+        pair[1] + " primary must immediately follow its pushed SCBuildingInfoV2(cserial=0): " + (prev && (prev.cSerialId + ":" + prev.name)));
+    });
+    assert(wire.filter((f) => f.name === "SCBuildingInfoV2").length === 3, "expected 3 SCBuildingInfoV2 pushes (one per request)");
+    assert(wire.slice(wire.indexOf(expResp) + 1).some((f) => f.name === "SCBuildingLevelUpV2" && f.cSerialId === 0), "expand completion push missing after primary");
+    const infoFrames = wire.filter((f) => f.name === "SCBuildingInfoV2" && f.obj);
+    const bFinal = building74001([infoFrames[infoFrames.length - 1]]);
     assert(bFinal && Number(bFinal.Level) === 1 && Number(bFinal.UpgradeEndTime) === 0,
       "74001 not completed: " + JSON.stringify(bFinal));
-    log("expand cid frames: " + expNames.join(" -> "));
-    log("refresh cids start with Info -> Refresh, batches contiguous: " + got.map((f) => f.cSerialId + ":" + f.name).join(" | "));
+    log("expand/refresh primary cids: " + cidFrames.map((f) => f.cSerialId + ":" + f.name).join(" | ") + " (other pushes cserial=0)");
 
     // Reverse order too: refresh handled BEFORE expand.
     const c2 = await newClient(base, wsUrl);
     try {
       const b2 = await c2.call("CSBuildingLevelUpV2", { Id: 74001, Instant: false }, "SCBuildingLevelUpV2");
-      await c2.collect(b2.cid, 120, 3000);
-      const b74001 = building74001(c2.frames.filter((f) => f.cSerialId === b2.cid));
+      const b2Frames = await c2.collect(b2.cid, 120, 3000);
+      const b74001 = building74001(b2Frames);
+      assert(b74001 && b74001.UpgradeEndTime > Date.now(), "74001 timed build did not start (reversed)");
       await sleep(Math.max(0, b74001.UpgradeEndTime - Date.now() + 40));
       const mark2 = c2.frames.length;
       const cidR = c2.send("CSBuildingRefreshV2", { Id: 74001, Reason: 0 });
       const cidE = c2.send("CSSpiritBuildingExpand", { BuildingId: 74001 });
       await sleep(450);
-      const wire2 = c2.frames.slice(mark2).filter((f) => f.cSerialId !== 0);
-      assertAtomicBatches(wire2, [cidR, cidE], "A/refresh+expand reversed");
-      const rList = wire2.filter((f) => f.cSerialId === cidR);
-      assert(rList[0] && rList[0].name === "SCBuildingInfoV2" && rList[1] && rList[1].name === "SCBuildingRefreshV2",
-        "reversed refresh order wrong: " + rList.map((f) => f.name).join(","));
-      // Client-side building data after processing wire order in order:
+      const wire2 = c2.frames.slice(mark2);
+      const rResp = wire2.find((f) => f.name === "SCBuildingRefreshV2" && f.cSerialId === cidR);
+      const eResp = wire2.find((f) => f.name === "SCSpiritBuildingExpand" && f.cSerialId === cidE);
+      assert(rResp && eResp, "reversed primary responses missing: " + wire2.map((f) => f.cSerialId + ":" + f.name).join(","));
+      assert(wire2.filter((f) => f.cSerialId !== 0).length === 2, "reversed wire must have exactly 2 primary frames");
+      assert(wire2.indexOf(rResp) < wire2.indexOf(eResp), "reversed primary responses out of order");
+      [[rResp, "refresh"], [eResp, "expand"]].forEach(function (pair) {
+        const idx = wire2.indexOf(pair[0]);
+        const prev = wire2[idx - 1];
+        assert(idx > 0 && prev.name === "SCBuildingInfoV2" && prev.cSerialId === 0,
+          "reversed " + pair[1] + " primary must follow pushed SCBuildingInfoV2(cserial=0)");
+      });
       let final74001 = null;
       for (const f of wire2) {
         if (f.name === "SCBuildingInfoV2" && f.obj) {
@@ -311,8 +342,8 @@ async function testB_earlyExpandGrace(base, wsUrl) {
   try {
     await advanceTutorialTo74001(c);
     const build = await c.call("CSBuildingLevelUpV2", { Id: 74001, Instant: false }, "SCBuildingLevelUpV2");
-    await c.collect(build.cid, 120, 3000);
-    const b = building74001(c.frames.filter((f) => f.cSerialId === build.cid));
+    const buildFrames = await c.collect(build.cid, 120, 3000);
+    const b = building74001(buildFrames);
     assert(b && b.UpgradeEndTime > Date.now(), "no pending upgrade");
     // Sleep until ~200ms before upgradeEnd.
     const waitMs = b.UpgradeEndTime - Date.now() - 200;
@@ -347,8 +378,8 @@ async function testC_fullTutorialFlow(base, wsUrl) {
 
     await advanceTutorialTo74001(c);
     const build = await c.call("CSBuildingLevelUpV2", { Id: 74001, Instant: false }, "SCBuildingLevelUpV2");
-    await c.collect(build.cid, 120, 3000);
-    const b = building74001(c.frames.filter((f) => f.cSerialId === build.cid));
+    const buildFrames = await c.collect(build.cid, 120, 3000);
+    const b = building74001(buildFrames);
     assert(b && b.Level === 0 && b.UpgradeEndTime > Date.now(), "timed build did not start");
     await sleep(Math.max(0, b.UpgradeEndTime - Date.now() + 60));
     const exp = await c.sendAndCollect("CSSpiritBuildingExpand", { BuildingId: 74001 }, 150);
@@ -421,12 +452,12 @@ async function testD_instantWhileUpgrading(base, wsUrl) {
   try {
     await advanceTutorialTo74001(c);
     const build = await c.call("CSBuildingLevelUpV2", { Id: 74001, Instant: false }, "SCBuildingLevelUpV2");
-    await c.collect(build.cid, 120, 3000);
-    const b = building74001(c.frames.filter((f) => f.cSerialId === build.cid));
+    const buildFrames = await c.collect(build.cid, 120, 3000);
+    const b = building74001(buildFrames);
     assert(b && b.UpgradeEndTime > Date.now(), "timed build did not start");
     const lingyuBefore = (() => {
       let last = null;
-      for (const f of c.frames.filter((x) => x.cSerialId === build.cid)) if (f.name === "SCItemListResp") last = f.obj.ItemList;
+      for (const f of buildFrames) if (f.name === "SCItemListResp") last = f.obj.ItemList;
       return last ? Number((last.find((x) => Number(x.ItemId) === 2) || {}).Count || 0) : 0;
     })();
     const inst = await c.sendAndCollect("CSBuildingLevelUpV2", { Id: 74001, Instant: true }, 150);

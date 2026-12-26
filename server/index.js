@@ -649,9 +649,22 @@ wss.on("connection", function (socket, request) {
   clients.add(socket);
   const ctx = makeContext(socket);
 
-  function sendResponses(list, cSerialId) {
+  function sendResponses(list, cSerialId, reqName) {
     // Queue the whole response list as one per-socket FIFO batch so frames of
     // concurrent requests can never interleave on the wire.
+    const arr = Array.isArray(list) ? list : [];
+    // 仅主响应帧回写请求的 cSerialId；其余推送/通知帧统一 cserial=0，
+    // 避免客户端 SendWithHandle/SendWithCallback 按 cserial 匹配时被前置 push 劫持。
+    const expectedName = reqName && typeof handlers.resolveResponseName === "function"
+      ? handlers.resolveResponseName(reqName)
+      : null;
+    let primaryIndex = -1;
+    if (expectedName) {
+      primaryIndex = arr.findIndex(function (r) { return r && r.name === expectedName; });
+    }
+    if (primaryIndex < 0) {
+      primaryIndex = arr.findIndex(function (r) { return r && proto.idByName(r.name) !== null; });
+    }
     enqueueSocketBatch(socket, function (done) {
       let finished = false;
       const finish = function () {
@@ -661,8 +674,8 @@ wss.on("connection", function (socket, request) {
       };
       function sendAt(index) {
         if (finished) return;
-        if (index >= list.length) return finish();
-        const resp = list[index];
+        if (index >= arr.length) return finish();
+        const resp = arr[index];
         if (!resp) return sendAt(index + 1);
         if (resp.delayMs > 0) {
           const delay = resp.delayMs;
@@ -688,9 +701,10 @@ wss.on("connection", function (socket, request) {
         if (socket.readyState !== 1) return finish();
         socket.session.sSerialId = (socket.session.sSerialId + 1) >>> 0;
         const sSerial = socket.session.sSerialId;
-        const out = framing.encodeServerFrame(respId, cSerialId, sSerial, payload, 0);
+        const frameCid = index === primaryIndex ? cSerialId : 0;
+        const out = framing.encodeServerFrame(respId, frameCid, sSerial, payload, 0);
         if (resp.name !== "SCPong") {
-          ctx.log(">> " + resp.name + " id=" + respId + " cserial=" + cSerialId + " bytes=" + out.length);
+          ctx.log(">> " + resp.name + " id=" + respId + " cserial=" + frameCid + " bytes=" + out.length);
         }
         socket.send(out, { binary: true }, function (err) {
           if (err) ctx.log("发送失败 " + resp.name + ": " + err.message);
@@ -742,7 +756,7 @@ wss.on("connection", function (socket, request) {
     const PRE_AUTH_ALLOWED = { CSServerListLS: 1, CSReLogin: 1, CSPing: 1, CSLogoff: 1 };
     const PRE_SAVE_ALLOWED = { CSServerListLS: 1, CSLogin: 1, CSReLogin: 1, CSPing: 1, CSLogoff: 1, CSLatency: 1 };
     if (!socket.session.authed && !PRE_AUTH_ALLOWED[name]) {
-      sendResponses([{ name: "SCLogoff", obj: { Reason: 8 }, closeAfter: true }], frame.cSerialId);
+      sendResponses([{ name: "SCLogoff", obj: { Reason: 8 }, closeAfter: true }], frame.cSerialId, name);
       return;
     }
     // An authenticated session that has not completed CSLogin (or whose save
@@ -751,7 +765,7 @@ wss.on("connection", function (socket, request) {
     if (socket.session.authed && !socket.session.saveKey && !PRE_SAVE_ALLOWED[name]) {
       ctx.log("拒绝未绑定存档的请求 " + name);
       journal({ dir: "c2s", req: name, id: frame.msgId, explicit: handlers.isExplicit(name), rejected: "no-save" });
-      sendResponses([{ name: "SCLogoff", obj: { Reason: 8 }, closeAfter: true }], frame.cSerialId);
+      sendResponses([{ name: "SCLogoff", obj: { Reason: 8 }, closeAfter: true }], frame.cSerialId, name);
       return;
     }
 
@@ -781,7 +795,7 @@ wss.on("connection", function (socket, request) {
       journal({ dir: "s2c", req: name, res: r.name, body: r.obj });
     });
 
-    sendResponses(responses, frame.cSerialId);
+    sendResponses(responses, frame.cSerialId, name);
   });
 
   socket.on("close", function (code, reason) {

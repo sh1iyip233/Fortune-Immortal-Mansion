@@ -21,6 +21,7 @@ const chat = require("./chat");
 const world = require("./world_state");
 const buildQueue = require("./build_queue");
 const progressTrack = require("./progress_track");
+const vip = require("./vip_common");
 
 // 限时运营小游戏与灵池祝福子系统；在文件底部 require 后挂载，供活动信息
 // 构建器 / 通用领奖入口在运行时通过闭包调用。
@@ -118,8 +119,8 @@ function loginRole(p, lastLogin) {
   };
 }
 
-function roleInfo(p) {
-  return {
+function roleInfo(p, s) {
+  const out = {
     Name: p.name,
     HeadUrl: "",
     RealmQuestMask: 0,
@@ -131,6 +132,11 @@ function roleInfo(p) {
     UnlockedQueueFairyPos: [],
     OrgServerId: p.serverId
   };
+  const vf = s ? vip.roleVipFields(s) : { VipSignCount: 0, VipSignTime: 0, VipEndTime: 0 };
+  out.VipSignCount = vf.VipSignCount;
+  out.VipSignTime = vf.VipSignTime;
+  out.VipEndTime = vf.VipEndTime;
+  return out;
 }
 
 function itemListObj(s) {
@@ -1468,6 +1474,41 @@ function tryAutoConvertItem(s, itemId, count, now) {
       }
     });
     return converted;
+  }
+  if (autoType === 7) {
+    // 造化至宝激活道具（42/44/46/124）自动转为持有道具（43/45/47/125）。
+    const pairs = Array.isArray(cfg.auto_id) ? cfg.auto_id.filter(function (p) { return Array.isArray(p) && Number(p[0]) > 0; }) : [];
+    let converted = false;
+    const stack = Math.max(1, Number(count) || 1);
+    pairs.forEach(function (p) {
+      const tid = Number(p[0]);
+      const copies = Math.max(1, Number(p[1]) || 1) * stack;
+      if (tid > 0) { addItem(s, tid, copies); converted = true; }
+    });
+    return converted;
+  }
+  if (autoType === 10000) {
+    // VIP 特权时间道具（191/192/193/194）：auto_id [[1, 天数]]，按数量顺延 VipEndTime。
+    const pairs = Array.isArray(cfg.auto_id) ? cfg.auto_id.filter(function (p) { return Array.isArray(p) && Number(p[0]) > 0; }) : [];
+    let converted = false;
+    const stack = Math.max(1, Number(count) || 1);
+    pairs.forEach(function (p) {
+      vip.addVipPrivilegeTime(s, (Number(p[1]) || 0) * stack, now || Date.now());
+      converted = true;
+    });
+    return converted;
+  }
+  if (autoType === 10001) {
+    // VIP 仙尊经验道具（2727..2730）：auto_id [[1, 经验]]，自动转为道具 40（vip_exp）。
+    const pairs = Array.isArray(cfg.auto_id) ? cfg.auto_id.filter(function (p) { return Array.isArray(p) && Number(p[0]) > 0; }) : [];
+    let gain = 0;
+    const stack = Math.max(1, Number(count) || 1);
+    pairs.forEach(function (p) {
+      const v = Number(p[0]) === 1 ? (Number(p[1]) || 0) : 0;
+      if (v > 0) gain += v * stack;
+    });
+    if (gain > 0) { addItem(s, 40, gain); return true; }
+    return false;
   }
   if (autoType !== 2 && autoType !== 4 && autoType !== 19 && autoType !== 21) return false;
   const pairs = Array.isArray(cfg.auto_id) ? cfg.auto_id.filter(function (p) { return Array.isArray(p) && Number(p[0]) > 0; }) : [];
@@ -5275,6 +5316,8 @@ function grantRechargeGift(s, gift, times, opts) {
   const o = opts || {};
   const count = Math.max(1, Number(times) || 1);
   const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+  const beforeVipEnd = vip.vipEndTimeSec(s);
+  const beforeVipExp = Number(s.items["40"]) || 0;
   const r = rechargeState(s, Date.now());
   const idKey = String(gift.id);
   const limit = Number(gift.buy_limit) || 0;
@@ -5288,6 +5331,13 @@ function grantRechargeGift(s, gift, times, opts) {
       addItem(s, it.ItemId, it.ItemNum);
       out.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
     });
+  }
+  // 付费礼包的 vip_exp 以道具 40（客户端 EItemCurrency.vip_exp）结算，
+  // 与 PlayerData.VipExp / VipLv 的来源保持一致。
+  const vipExpGain = Math.max(0, Number(gift.vip_exp) || 0) * count;
+  if (vipExpGain > 0) {
+    addItem(s, 40, vipExpGain);
+    out.push({ ItemId: 40, ItemNum: vipExpGain });
   }
   const now = Date.now();
   r.history[idKey] = (Number(r.history[idKey]) || 0) + count;
@@ -5320,7 +5370,8 @@ function grantRechargeGift(s, gift, times, opts) {
     orderId: orderId,
     privilegeChanged: !!(privRes.changed || afterQueue !== beforeQueue),
     queueChanged: afterQueue !== beforeQueue,
-    queueCount: afterQueue
+    queueCount: afterQueue,
+    vipChanged: vip.vipEndTimeSec(s) !== beforeVipEnd || (Number(s.items["40"]) || 0) !== beforeVipExp
   };
 }
 
@@ -5368,6 +5419,8 @@ function buyGift(body, times, respName) {
   const items = [];
   let voucherRechargeGranted = false;
   const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+  const beforeVipEnd = vip.vipEndTimeSec(s);
+  const beforeVipExp = Number(s.items["40"]) || 0;
   let privilegeChanged = false;
   if (gift && !gift.delete) {
     const price = Number(gift.price) || 0;
@@ -5422,6 +5475,9 @@ function buyGift(body, times, respName) {
   }
   const out = [{ name: respName, obj: { Items: items, GiftId: giftId } }];
   if (items.length || voucherRechargeGranted) out.push(itemListPush(s));
+  if (vip.vipEndTimeSec(s) !== beforeVipEnd || (Number(s.items["40"]) || 0) !== beforeVipExp) {
+    out.push({ name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } });
+  }
   if (voucherRechargeGranted) {
     out.push({ name: "SCRechargeCounter", obj: rechargeCounterObj(s) });
     out.push({ name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(s) } });
@@ -6749,7 +6805,7 @@ const explicit = {
             LastLoginTime: state.lastLogin || now,
             ReLoginToken: reLoginToken,
             CreateTime: p.createTime || now,
-            Role: roleInfo(p),
+            Role: roleInfo(p, state),
             ServerCreateTime: state.createdAt || now,
             ServerId: serverId,
             NeedCalcLatency: false,
@@ -6799,6 +6855,8 @@ const explicit = {
         { name: "SCRechargeCounter", obj: rechargeCounterObj(state) },
         { name: "SCGetFirstRechargeStatus", obj: { FirstRecharge: firstRechargeStatusList(state) } },
         { name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(state, "") },
+        { name: "SCCounterInfo", obj: vip.counterInfoObj(state, now) },
+        ...(cross && typeof cross.transferMainInfo === "function" ? [{ name: "SCSeasonServerTransferMainInfoResp", obj: cross.transferMainInfo(state) }] : []),
         ...growth.loginPushes(state),
         ...pve.loginPushes(state),
         { name: "SCLoginComplete", obj: {} }
@@ -7353,7 +7411,7 @@ const explicit = {
     if (rawPid !== 1 && rawPid !== 2) {
       return [{
         name: "CSSelectProfessionResp",
-        obj: { Role: roleInfo(s.player) }
+        obj: { Role: roleInfo(s.player, s) }
       }];
     }
     const pid = rawPid;
@@ -7365,7 +7423,7 @@ const explicit = {
     store.save();
     return [{
       name: "CSSelectProfessionResp",
-      obj: { Role: roleInfo(s.player) }
+      obj: { Role: roleInfo(s.player, s) }
     }];
   },
 
@@ -8589,6 +8647,7 @@ const explicit = {
       out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
     }
     if ((res.items && res.items.length) || (res.scoreItems && res.scoreItems.length)) out.push(itemListPush(s));
+    if (res.vipChanged) out.push({ name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } });
     // Push refreshed activity info for activities this gift belongs to.
     const actRows = (config.table("activity_control_tbactivityopen") || []).filter(function (a) { return !a.delete; });
     const selectedIds = new Set(selectedActivityRows(s, Number(s.player && s.player.serverId) || 1).map(function (a) { return Number(a.activy_id); }));
@@ -13319,7 +13378,7 @@ const explicit = {
     const rawWant = Number(body && body.BuyCount);
     const ware = f.wareById.get(wareId);
     const shop = ware ? f.shopById.get(ware.shop_id) : null;
-    if (!ware || !shop || ware.show_judge === false || !Number.isFinite(rawWant) || rawWant <= 0) {
+    if (!ware || !shop || !Number.isFinite(rawWant) || rawWant <= 0) {
       return [{ name: "SCShopBuyItemResp", obj: { ShopItemId: wareId, BuyCount: 0, Items: [] } }];
     }
     const want = Math.min(99, Math.floor(rawWant));
@@ -13335,24 +13394,40 @@ const explicit = {
         obj: { ShopItemId: wareId, BuyCount: 0, Items: [], Info: shopInfoObj(s, shop) }
       }];
     }
+    const beforeVipEnd = vip.vipEndTimeSec(s);
+    const beforeVipExpItem = Number(s.items["40"]) || 0;
     s.items[currency] = Number(s.items[currency]) - price;
     progressTrack.trackItemSpent(s, currency, price);
     const gain = (Number(ware.num) || 1) * count;
     addItem(s, ware.item, gain);
     bought[ware.id] = already + count;
     store.save();
-    return [
+    const itemCfg = itemConfigById(ware.item);
+    const autoType = Number(itemCfg && itemCfg.auto_type) || 0;
+    let respItems = [{ ItemId: ware.item, ItemNum: gain }];
+    if (autoType === 10001) {
+      let expPer = 0;
+      (Array.isArray(itemCfg.auto_id) ? itemCfg.auto_id : []).forEach(function (p) {
+        if (Array.isArray(p) && Number(p[0]) === 1) expPer += Number(p[1]) || 0;
+      });
+      if (expPer > 0) respItems = [{ ItemId: 40, ItemNum: expPer * gain }];
+    }
+    const out = [
       {
         name: "SCShopBuyItemResp",
         obj: {
           ShopItemId: wareId,
           BuyCount: count,
-          Items: [{ ItemId: ware.item, ItemNum: gain }],
+          Items: respItems,
           Info: shopInfoObj(s, shop)
         }
       },
       { name: "SCItemListResp", obj: { RoleId: s.player.roleId, ItemList: itemListObj(s) } }
     ];
+    if (vip.vipEndTimeSec(s) !== beforeVipEnd || (Number(s.items["40"]) || 0) !== beforeVipExpItem) {
+      out.push({ name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } });
+    }
+    return out;
   },
 
   CSShopRefreshReq: function (ctx, body) {
@@ -13932,7 +14007,7 @@ const explicit = {
     if (!ok) return [{ name: "SCChangeRoleNameResp", obj: { ErrCode: 1 } }];
     return [
       { name: "SCChangeRoleNameResp", obj: { ErrCode: 0 } },
-      { name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player) } }
+      { name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } }
     ];
   },
 
@@ -13944,7 +14019,7 @@ const explicit = {
     store.save();
     return [
       { name: "SCRoleSetSexResp", obj: { RoleId: s.player.roleId, Sex: s.player.sex } },
-      { name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player) } }
+      { name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } }
     ];
   },
 
@@ -13953,6 +14028,8 @@ const explicit = {
     const list = Array.isArray(body && body.Items) ? body.Items : [];
     const rewards = [];
     const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+    const beforeVipEnd = vip.vipEndTimeSec(s);
+    const beforeVipExp = Number(s.items["40"]) || 0;
     let privilegeChanged = false;
     let used = false;
     list.forEach(function (it) {
@@ -13994,6 +14071,9 @@ const explicit = {
     const queueChanged = buildQueue.buildingQueueCount(s, config, Date.now()) !== beforeQueue;
     if (privilegeChanged || queueChanged) {
       out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, "") });
+    }
+    if (vip.vipEndTimeSec(s) !== beforeVipEnd || (Number(s.items["40"]) || 0) !== beforeVipExp) {
+      out.push({ name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } });
     }
     if (queueChanged) {
       out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
@@ -14280,6 +14360,8 @@ const explicit = {
     progressTrack.trackItemSpent(s, key, count);
     const rewards = [];
     const beforeQueue = buildQueue.buildingQueueCount(s, config, Date.now());
+    const beforeVipEnd = vip.vipEndTimeSec(s);
+    const beforeVipExp = Number(s.items["40"]) || 0;
     let privilegeChanged = false;
     const chestIds = Array.isArray(cfg.chest_id) ? cfg.chest_id.map(Number).filter(function (n) { return n > 0; }) : [];
     chestIds.forEach(function (cid) {
@@ -14326,6 +14408,9 @@ const explicit = {
     const queueChanged = buildQueue.buildingQueueCount(s, config, Date.now()) !== beforeQueue;
     if (privilegeChanged || queueChanged) {
       out.push({ name: "SCPrivilegeCardInfoNotify", obj: social.privilegeNotify(s, "") });
+    }
+    if (vip.vipEndTimeSec(s) !== beforeVipEnd || (Number(s.items["40"]) || 0) !== beforeVipExp) {
+      out.push({ name: "SCRoleInfoUpdate", obj: { Role: roleInfo(s.player, s) } });
     }
     if (queueChanged) {
       out.push({ name: "SCPropUpdate", obj: { Props: rolePropsObj(s) } });
@@ -17031,7 +17116,47 @@ const explicitResponseNames = {
   CSFetchSelfSeasonTeamInfoReq: "SCFetchSelfSeasonTeamInfoNtf",
   CSMail2DeleteReq: "SCMail2OperateResp",
   CSMail2ReadReq: "SCMail2OperateResp",
-  CSTaskSubmitItemsReq: "SCTaskTaskSubmitItemsResp"
+  CSTaskSubmitItemsReq: "SCTaskTaskSubmitItemsResp",
+  // 主响应名与 CS 请求名无法按命名规则推导（或首帧为前置推送）的显式映射：
+  CSSelectProfessionReq: "CSSelectProfessionResp",
+  CSFairySleepwalkGroupReq: "SCFairySleepwalkGroupResp",
+  CSFinalSeasonPreActServerVolUpdateReq: "SCFinalSeasonPreActServerVolResp",
+  CSSeasonServerTransferAcceptInviteReq: "SCSeasonServerTransferListForNormalResp",
+  CSSeasonServerTransferRejectInviteReq: "SCSeasonServerTransferListForNormalResp",
+  CSSeasonServerTransferSendApplyReq: "SCSeasonServerTransferListForNormalResp",
+  CSSeasonServerTransferInviteReq: "SCSeasonServerTransferListForPresidentResp",
+  CSSeasonServerTransferDealApplyReq: "SCSeasonServerTransferListForPresidentResp",
+  CSSeasonServerTransferSetConditionReq: "SCSeasonServerTransferMainInfoResp",
+  CSQueryGuildWeekBossAttackRecordsReq: "SCQueryGuildWeekBossAttackRecordResp",
+  CSThankGuildFairyBoatGuardReq: "SCQueryGuildFairyBoatResp",
+  CSAssignGuildFairyBoatGuardReq: "SCQueryGuildFairyBoatDetailResp",
+  CSGuildFairyBoatEnqueueReq: "SCQueryGuildFairyBoatDetailResp",
+  CSRefreshGuildFairyBoatReq: "SCQueryGuildFairyBoatDetailResp",
+  CSRecieveGuildFairyBoatReq: "SCRecieveGuildFairyBoatItemResp",
+  CSQueryGuildFairyBoatFromShareReq: "SCQueryGuildFairyBoatDetailResp",
+  CSFightCheckReq: "SCFightResultRespV2",
+  CSBattleStageStartReq: "SCBattleStartResp",
+  CSTrainSolidersReq: "SCTrainSoliderResp",
+  CSFairyLotteryV2GroupReq: "SCFairyLotteryV2GroupResp",
+  CSApprenticeUpdateReq: "SCApprenticeUpdateResp",
+  CSGetPetInfoReq: "SCPetResp",
+  CSSeasonTeamFetchListReq2: "SCSeasonTeamFetchListResp2",
+  CSSocialClickLikeReq: "SCSocialClickLikeInfoResp",
+  CSS2SeasonResExchangeQueryInfoReq: "SCS2SeasonResExchangeInfoResp",
+  CSS2SeasonResExchangeStartReq: "SCS2SeasonResExchangeInfoResp",
+  CSEnterMapReqNew: "SCEnterMapResp",
+  CSSlgJoinRallyInfoReq: "SCSlgJoinRallyInfoNtf",
+  CSArmyReturn: "SCArmyReturnCityResp",
+  CSQueryArmyProgressInfoReq: "SCNoticeArmyProgressInfoNtf",
+  CSQueryGvgAttackedAlertInfosReq: "SCGvgAttackedAlertInfosNtf",
+  CSFinishRadarTaskByEnergy: "SCAssignRadarTaskNode",
+  CSMailNxQueryChannel: "SCMailNxResp",
+  CSMailNxQueryMailReq: "SCMailNxResp",
+  CSMailNxChangeStatus: "SCMailNxChangeRespV2",
+  CSMailNxQueryFavorites: "SCMailNxFavoritesResp",
+  CSGetRechargeCounter: "SCRechargeCounter",
+  CSGuildMobilizeTaskOpReq: "SCGuildMobilizeTaskSlotNtf",
+  CSGVGDouFa3V3DeleteRevengeReq: "SCGVGDouFa3V3GetRevengeListResp"
 };
 
 // 核心养成 / 主线后段子系统（主角/弟子成长、天赋神通天书法宝、丹房、渡劫、
@@ -17182,7 +17307,10 @@ const social = createSocialHandlers({
   mailListObj: mailListObj,
   mailNxObj: mailNxObj,
   mailNxResp: mailNxResp,
-  mailNxNotifyObj: mailNxNotifyObj
+  mailNxNotifyObj: mailNxNotifyObj,
+  roleInfo: roleInfo,
+  rechargeState: rechargeState,
+  rechargeCounterObj: rechargeCounterObj
 });
 Object.assign(explicit, social.handlers);
 Object.assign(explicitResponseNames, social.responseNames);

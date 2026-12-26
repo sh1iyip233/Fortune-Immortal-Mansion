@@ -6,6 +6,7 @@
  */
 
 const buildQueue = require("./build_queue");
+const vip = require("./vip_common");
 
 module.exports = function createCardHandlers(api, C) {
   const store = C.store;
@@ -137,26 +138,9 @@ module.exports = function createCardHandlers(api, C) {
 
   // ---------- 每日 VIP ----------
   function vipLevelInfo(s) {
-    // 表中 16+ 行是另一套 real_lv 映射，15/27 行 exp=0，属于特殊档位；
-    // 常规 VIP 等级只看 lvl===real_lv 且 exp>0 的行。
-    const rows = C.table("vip_tbsystemvip").filter(function (r) {
-      return num(r && r.exp) > 0 && num(r.real_lv, r.lvl) === num(r.lvl);
-    }).slice().sort(function (a, b) { return num(a.lvl) - num(b.lvl); });
-    let exp = num(s.vipExp) + num(s.player && s.player.vipExp);
-    const recharge = s.recharge && typeof s.recharge === "object" ? s.recharge : {};
-    const history = recharge.history && typeof recharge.history === "object" ? recharge.history : {};
-    Object.keys(history).forEach(function (giftId) {
-      const cnt = num(history[giftId]);
-      if (!(cnt > 0)) return;
-      const gift = C.rowByField("common_gift_tbcommongift", "id", giftId);
-      const giftExp = num(gift && gift.vip_exp);
-      if (giftExp > 0) exp += giftExp * cnt;
-    });
-    let best = null;
-    rows.forEach(function (row) {
-      if (exp >= num(row.exp)) best = row;
-    });
-    return { level: best ? num(best.lvl) : 0, row: best, exp: exp };
+    // 客户端 PlayerData.VipExp 以道具 40（vip_exp）数量为准；vip_common 与
+    // VipData.CalculateVipLevel 规则保持一致（仅按道具 40 计算，含顶档 exp=0 行）。
+    return vip.vipLevelInfo(s);
   }
 
   return {
@@ -331,22 +315,69 @@ module.exports = function createCardHandlers(api, C) {
 
       CSGetDailyVipReward: function (ctx, body) {
         const s = store.get();
-        const info = vipLevelInfo(s);
+        const nowMs = Date.now();
+        const nowSec = Math.floor(nowMs / 1000);
         const fail = function () { return [C.build("SCGetDailyVipReward", { Items: [] })]; };
+        // 客户端 VipDailyGiftItem 仅在 VIP 特权激活时可领取日礼包。
+        const endSec = vip.vipEndTimeSec(s);
+        if (!(endSec === -1 || endSec > nowSec)) return fail();
+        const info = vipLevelInfo(s);
         if (!info.level || !info.row) return fail();
-        if (!s.vip || typeof s.vip !== "object") s.vip = {};
-        const today = C.todayKey(Date.now());
-        if (s.vip.dailyRewardDay === today) return fail();
+        const v = vip.ensureVip(s);
+        const today = C.todayKey(nowMs);
+        if (v.dailyRewardDay === today) return fail();
         const giftId = num(info.row.daily_gift);
         const gift = giftId > 0 ? C.rowByField("common_gift_tbcommongift", "id", giftId) : null;
         if (!gift) return fail();
         const items = C.grantItems(s, gift.rewards);
         if (!items.length) return fail();
-        s.vip.dailyRewardDay = today;
-        s.vip.dailyRewardVipLv = info.level;
+        v.dailyRewardDay = today;
+        v.dailyRewardVipLv = info.level;
+        // 客户端按 RechargeData.DailyRechargeCounter.has(giftId) 判断日礼包已领，
+        // 该计数只由 SCRechargeCounter.Daily 填充。
+        const rec = typeof api.rechargeState === "function"
+          ? api.rechargeState(s, nowMs)
+          : (s.recharge || (s.recharge = {}));
+        if (!rec.daily || typeof rec.daily !== "object") rec.daily = {};
+        const giftKey = String(giftId);
+        rec.daily[giftKey] = Math.max(1, num(rec.daily[giftKey]));
         C.save(s);
         const out = [C.build("SCGetDailyVipReward", { Items: items })];
         C.pushItems(s, out);
+        if (typeof api.rechargeCounterObj === "function") {
+          out.push(C.build("SCRechargeCounter", api.rechargeCounterObj(s)));
+        }
+        return out;
+      },
+
+      // 每日免费仙尊点数（连续登录天数递增，按 constant 表 200 + 10*(t-1)、封顶 500 发放道具 40）
+      CSGetDailyFreeVipExp: function (ctx, body) {
+        const s = store.get();
+        const v = vip.ensureVip(s);
+        const now = Date.now();
+        const today = vip.todayKey(now);
+        const fail = function () { return [C.build("SCGetDailyFreeVipExp", { Items: [] })]; };
+        if (v.freeExpDay === today) return fail();
+        const yesterday = vip.yesterdayKey(now);
+        const consecutive = v.signDayKey === yesterday ? Math.max(0, num(v.signCount)) + 1 : 1;
+        const exp = vip.dailyFreeVipExp(consecutive);
+        if (!(exp > 0)) return fail();
+        const granted = C.grantItems(s, [{ ItemId: 40, ItemNum: exp }]);
+        if (!granted.length) return fail();
+        v.signCount = consecutive;
+        v.signTime = now;
+        v.totalSignCount = Math.max(0, num(v.totalSignCount)) + 1;
+        v.freeExpDay = today;
+        v.signDayKey = today;
+        C.save(s);
+        const out = [];
+        // 先刷新 RoleInfo.VipSignCount，再发奖励响应，客户端签到弹窗才能显示正确连续天数。
+        if (typeof api.roleInfo === "function") {
+          out.push(C.build("SCRoleInfoUpdate", { Role: api.roleInfo(s.player, s) }));
+        }
+        out.push(C.build("SCGetDailyFreeVipExp", { Items: granted }));
+        C.pushItems(s, out);
+        out.push(C.build("SCNotifyCounterChanged", vip.counterNotifyObj(s, now)));
         return out;
       }
     },
@@ -360,7 +391,8 @@ module.exports = function createCardHandlers(api, C) {
       CSGetSurveyRewardReq: "SCGetSurveyRewardResp",
       CSPrivilegeCardFreeTry: "SCPrivilegeCardInfoNotify",
       CSReceivePrivilegeCardRewardReq: "SCReceivePrivilegeCardRewardResp",
-      CSGetDailyVipReward: "SCGetDailyVipReward"
+      CSGetDailyVipReward: "SCGetDailyVipReward",
+      CSGetDailyFreeVipExp: "SCGetDailyFreeVipExp"
     }
   };
 };

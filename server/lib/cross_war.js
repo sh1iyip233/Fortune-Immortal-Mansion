@@ -1439,6 +1439,13 @@ function createCrossWar(api, C) {
       })];
       if (rewards.length) C.pushItems(s, out);
       return out;
+    },
+
+    // 新建领地建筑每周点数额度查询（客户端辅助弹窗使用，0 表示本周尚未累计）。
+    CSNewRbPointLimitInfoReq: function (ctx, body) {
+      const s = store.get();
+      const raw = s && s.counters ? C.num(s.counters.gvgNewCoinWeekly) : 0;
+      return [C.buildResponse("SCNewRbPointLimitInfoResp", { CurrentVal: Math.max(0, Math.floor(raw)) })];
     }
   };
 
@@ -1454,7 +1461,8 @@ function createCrossWar(api, C) {
       CSBattleFieldChangeSettingReq: "SCBattlFieldChangeSettingResp",
       CSQueryBattleFieldRecordDetailReq: "SCQueryBattlFieldRecordDetailResp",
       CSBattleFieldClearBFInfoReq: "SCBattleFieldPlayerQuitResp",
-      CSHdThroneBossGameDataReq: "SCHdThroneBossGameDataNtf"
+      CSHdThroneBossGameDataReq: "SCHdThroneBossGameDataNtf",
+      CSNewRbPointLimitInfoReq: "SCNewRbPointLimitInfoResp"
     },
     tickWorld: tickWorld
   };

@@ -621,6 +621,17 @@ store.runWithSave(saveKey, function () {
   assert(Number(eMatch.status) === 2 && Number(eMatch.winnerRoleId) !== 0, "mirror match resolves");
   log("跨服战场多账号实时匹配/镜像补位/结算");
 
+  // ================= 新建领地周点数上限查询（E） =================
+  assert(handlers.isExplicit("CSNewRbPointLimitInfoReq"), "CSNewRbPointLimitInfoReq must be explicitly dispatched");
+  s.counters = s.counters || {};
+  s.counters.gvgNewCoinWeekly = 1234;
+  r = call("CSNewRbPointLimitInfoReq", {});
+  assert(r[0].name === "SCNewRbPointLimitInfoResp" && Number(first(r).CurrentVal) === 1234, "CSNewRbPointLimitInfoReq returns weekly accumulated points");
+  delete s.counters.gvgNewCoinWeekly;
+  r = call("CSNewRbPointLimitInfoReq", {});
+  assert(r[0].name === "SCNewRbPointLimitInfoResp" && Number(first(r).CurrentVal) === 0, "CSNewRbPointLimitInfoReq defaults CurrentVal to 0");
+  log("新建领地周点数上限查询（CSNewRbPointLimitInfoReq -> SCNewRbPointLimitInfoResp.CurrentVal）");
+
   // ================= 覆盖审计 =================
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;

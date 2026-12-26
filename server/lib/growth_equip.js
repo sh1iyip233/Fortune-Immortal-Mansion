@@ -148,6 +148,65 @@ module.exports = function createEquipHandlers(api, C) {
   function zhibaoLvRow(cfgId, lvl) {
     return zhibaoLvRows(cfgId).find(function (r) { return num(r.lvl) === num(lvl); }) || null;
   }
+  function zhibaoDivineRows() {
+    return C.table("vip_tbzhibaodivine").filter(function (r) { return num(r && r.id) > 0; })
+      .slice().sort(function (a, b) { return num(a.id) - num(b.id); });
+  }
+  function zhibaoOwnedByCfg(s, zid) {
+    const id = num(zid);
+    if (!(id > 0)) return false;
+    if (C.zhibaoState(s).some(function (x) { return num(x.cfgId) === id; })) return true;
+    const cfg = zhibaoCfg(id);
+    if (!cfg) return false;
+    const ownItemId = num(cfg.item_id);
+    return ownItemId > 0 && C.hasItem(s, ownItemId, 1);
+  }
+  function pickLotteryRow(s, curId) {
+    const rows = zhibaoDivineRows();
+    if (!rows.length) return null;
+    const cur = rows.find(function (r) { return num(r.id) === num(curId); }) || null;
+    if (cur && !zhibaoOwnedByCfg(s, cur.zhibao_id)) return cur;
+    // 当前档位的至宝已拥有：优先切到编号更大的未拥有档位，再回绕到任意未拥有档位。
+    if (cur) {
+      const next = rows.find(function (r) { return num(r.id) > num(cur.id) && !zhibaoOwnedByCfg(s, r.zhibao_id); });
+      if (next) return next;
+      const rest = rows.find(function (r) { return !zhibaoOwnedByCfg(s, r.zhibao_id); });
+      return rest || cur;
+    }
+    // 旧存档 cfgId=0 / 非法值：从第一个未拥有的档位开始；没有则回到首档。
+    return rows.find(function (r) { return !zhibaoOwnedByCfg(s, r.zhibao_id); }) || rows[0];
+  }
+  // 规范化 s.zhibaoLottery：CfgId 必须命中 vip_tbzhibaodivine 的合法档位。
+  function normalizeLottery(s) {
+    C.zhibaoState(s);
+    const l = s.zhibaoLottery;
+    const prevId = num(l.cfgId);
+    const row = pickLotteryRow(s, prevId);
+    const now = Date.now();
+    if (!row) {
+      l.cfgId = 1;
+      if (!(num(l.startTime) > 0)) l.startTime = now;
+      l.freeCnt = Math.max(0, Math.floor(num(l.freeCnt)));
+      return { row: null, state: l };
+    }
+    const nextId = num(row.id);
+    if (prevId !== nextId) {
+      l.cfgId = nextId;
+      // 切换档位（含旧存档 0→合法档位）后重置本档免费抽计数与起始时间。
+      l.freeCnt = 0;
+      if (!(num(l.startTime) > 0) || !(prevId > 0)) l.startTime = now;
+    }
+    if (!(num(l.startTime) > 0)) l.startTime = now;
+    l.freeCnt = Math.max(0, Math.floor(num(l.freeCnt)));
+    return { row: row, state: l };
+  }
+  function zhibaoFreeDrawCnt(s, row) {
+    if (!row) return 0;
+    const limit = (!zhibaoOwnedByCfg(s, row.zhibao_id) && num(s.items && s.items["40"]) >= num(row.exp)) ? 1 : 0;
+    const used = Math.floor(num(s.zhibaoLottery && s.zhibaoLottery.freeCnt));
+    return Math.max(0, limit - Math.max(0, used));
+  }
+
   function ensureZhibao(s, cfgId, autoAdd) {
     const list = C.zhibaoState(s);
     const id = num(cfgId) || 1;
@@ -200,11 +259,11 @@ module.exports = function createEquipHandlers(api, C) {
     };
   }
   function lotteryObj(s) {
-    const l = s.zhibaoLottery || {};
+    const info = normalizeLottery(s);
     return {
-      CfgId: num(l.cfgId),
-      StartTime: num(l.startTime),
-      FreeCnt: num(l.freeCnt)
+      CfgId: info.row ? num(info.row.id) : 1,
+      StartTime: num(info.state.startTime),
+      FreeCnt: Math.max(0, Math.floor(num(info.state.freeCnt)))
     };
   }
   function zhibaoListObj(s) {
@@ -499,6 +558,7 @@ module.exports = function createEquipHandlers(api, C) {
         });
         // 至宝面板首次打开至少给一件初始至宝（Lv0），避免整页空白。
         if (!zlist.length && zhibaoCfgRows().length) ensureZhibao(s, zhibaoCfgRows()[0].id, true);
+        normalizeLottery(s);
         store.save();
         return [{
           name: "SCZhiBaoBaseInfoResp",
@@ -520,6 +580,7 @@ module.exports = function createEquipHandlers(api, C) {
           const nextRow = zhibaoLvRow(cfgId, num(z.lvl));
           if (nextRow) z.energy = Math.min(num(nextRow.energy_cap, 200), Math.max(num(z.energy), num(nextRow.energy_cap, 200)));
           api.evaluateTasks(s);
+          normalizeLottery(s);
           store.save();
         }
         return [
@@ -566,6 +627,7 @@ module.exports = function createEquipHandlers(api, C) {
             C.grantItems(s, [{ ItemId: 2, ItemNum: 100 }], items);
           }
           api.evaluateTasks(s);
+          normalizeLottery(s);
           store.save();
         }
         return [
@@ -596,6 +658,7 @@ module.exports = function createEquipHandlers(api, C) {
           z.energy = Math.min(cap, num(z.energy) + add);
           z.lastChargeEnergyTime = Date.now();
           z.chargeEnergyCnt = num(z.chargeEnergyCnt) + 1;
+          normalizeLottery(s);
           store.save();
         }
         return [
@@ -606,39 +669,83 @@ module.exports = function createEquipHandlers(api, C) {
 
       CSZhiBaoLotteryReq: function (ctx, body) {
         const s = store.get();
-        const cfgRows = zhibaoCfgRows();
         const isMulti = !!(body && body.IsMulti);
-        const cnt = isMulti ? 10 : 1;
-        if (C.hasItem(s, 39, cnt)) C.consumeItem(s, 39, cnt);
-        else if (C.hasItem(s, 2, 100 * cnt)) C.consumeItem(s, 2, 100 * cnt);
-        const rows = C.table("vip_tbzhibaodivine");
+        // 客户端 ZhiBaoDrawView：单抽 LOTTERY_COUNT_1=1、连抽 LOTTERY_COUNT_5=5。
+        const cnt = isMulti ? 5 : 1;
+        const info = normalizeLottery(s);
+        const row = info.row;
+        const fail = function () {
+          // 失败响应也需落盘归一化结果（旧档 cfgId=0 或当前档位至宝已拥有时的切档）。
+          const lot = lotteryObj(s);
+          store.save();
+          return [{
+            name: "SCZhiBaoLotteryResp",
+            obj: { RoleId: s.player.roleId, Lottery: lot, Items: [] }
+          }];
+        };
+        if (!row) return fail();
+        const freeUsed = Math.min(cnt, zhibaoFreeDrawCnt(s, row));
+        const paid = cnt - freeUsed;
+        const costs = C.pairListToItems(row.cost || []);
+        if (paid > 0 && (!costs.length || !costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum * paid); }))) {
+          return fail();
+        }
+        if (paid > 0) costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum * paid); });
+        info.state.freeCnt = Math.max(0, Math.floor(num(info.state.freeCnt))) + freeUsed;
+
+        // 概率模型与客户端 ZhiBaoProbabilityPop 一致：
+        // 先按 probably/10000 判定本命至宝激活道具（row.item_id）；
+        // 未命中则按 gifts 三元组 [itemId, count, weight] 的权重抽取。
+        const rawGifts = Array.isArray(row.gifts) ? row.gifts : [];
+        const outcomes = [];
+        let totalWeight = 0;
+        for (let gi = 0; gi + 2 < rawGifts.length; gi += 3) {
+          const o = {
+            ItemId: num(rawGifts[gi]),
+            ItemNum: Math.max(1, num(rawGifts[gi + 1], 1)),
+            weight: Math.max(0, num(rawGifts[gi + 2]))
+          };
+          if (o.ItemId > 0 && o.weight > 0) { outcomes.push(o); totalWeight += o.weight; }
+        }
+        const rareProb = Math.max(0, Math.min(1, num(row.probably) / 10000));
+        const giftPairs = C.pairListToItems(row.gift || []);
+        const zSet = C.zhibaoState(s);
         const items = [];
-        let added = [];
-        let targetCfg = 0;
+        const added = [];
         for (let i = 0; i < cnt; i++) {
-          if (!rows.length) break;
-          const row = rows[Math.floor(Math.random() * rows.length)];
-          const zCfgId = num(row.zhibao_id) || 1;
-          targetCfg = zCfgId;
-          if (!s.zhibaos.some(function (x) { return num(x.cfgId) === zCfgId; })) {
-            const z = ensureZhibao(s, zCfgId, true);
-            if (z) added.push(z);
+          if (giftPairs.length) C.grantItems(s, giftPairs, items);
+          let pick = null;
+          if (Math.random() < rareProb && num(row.item_id) > 0) {
+            pick = { ItemId: num(row.item_id), ItemNum: 1, rare: true };
+          } else if (outcomes.length && totalWeight > 0) {
+            let roll = Math.random() * totalWeight;
+            let chosen = outcomes[outcomes.length - 1];
+            for (let oi = 0; oi < outcomes.length; oi++) {
+              roll -= outcomes[oi].weight;
+              if (roll < 0) { chosen = outcomes[oi]; break; }
+            }
+            pick = { ItemId: chosen.ItemId, ItemNum: chosen.ItemNum, rare: false };
           }
-          if (Array.isArray(row.gift)) C.grantItems(s, C.pairListToItems(row.gift), items);
-          if (Array.isArray(row.gifts) && row.gifts.length >= 2) {
-            C.grantItems(s, [{ ItemId: num(row.gifts[0]), ItemNum: num(row.gifts[1], 1) }], items);
+          if (pick && pick.ItemId > 0) {
+            C.grantItems(s, [{ ItemId: pick.ItemId, ItemNum: pick.ItemNum }], items);
+            if (pick.rare) {
+              const zid = num(row.zhibao_id) || 1;
+              if (!zSet.some(function (x) { return num(x.cfgId) === zid; })) {
+                const z = ensureZhibao(s, zid, true);
+                if (z) added.push(z);
+              }
+            }
           }
         }
-        s.zhibaoLottery = {
-          cfgId: targetCfg,
-          startTime: num(s.zhibaoLottery && s.zhibaoLottery.startTime) || Date.now(),
-          freeCnt: Math.max(0, num(s.zhibaoLottery && s.zhibaoLottery.freeCnt))
-        };
         api.evaluateTasks(s);
+        // 先完成至宝获取后的档位推进/规范化，再落盘并构建响应，确保磁盘与回包一致。
+        normalizeLottery(s);
+        const zhibaoList = zhibaoListObj(s);
+        const finalLottery = lotteryObj(s);
         store.save();
         const out = [
-          { name: "SCZhiBaoLotteryResp", obj: { RoleId: s.player.roleId, Lottery: lotteryObj(s), Items: items } },
-          { name: "SCZhiBaoBaseInfoResp", obj: { RoleId: s.player.roleId, ZhiBaoList: zhibaoListObj(s), Lottery: lotteryObj(s) } },
+          { name: "SCZhiBaoLotteryResp", obj: { RoleId: s.player.roleId, Lottery: finalLottery, Items: items } },
+          { name: "SCZhiBaoBaseInfoResp", obj: { RoleId: s.player.roleId, ZhiBaoList: zhibaoList, Lottery: finalLottery } },
           api.itemListPush(s)
         ];
         added.forEach(function (z) {

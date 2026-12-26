@@ -157,7 +157,7 @@ module.exports = function createRoleHandlers(api, C) {
           store.save();
           const out = [
             { name: "SCRoleRealmUpResp", obj: {} },
-            { name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p) } }
+            { name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p, s) } }
           ];
           if (typeof api.faBaoInfoObj === "function") {
             try { out.push({ name: "SCFaBaoInfoResp", obj: api.faBaoInfoObj(s) }); } catch (e) {}
@@ -196,7 +196,7 @@ module.exports = function createRoleHandlers(api, C) {
         if (leveled) {
           api.evaluateTasks(s);
           store.save();
-          out.push({ name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p) } });
+          out.push({ name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p, s) } });
           out.push({ name: "SCRoleCombatResp", obj: { CombatDic: roleCombatMap(s) } });
         }
         return out;
@@ -212,7 +212,7 @@ module.exports = function createRoleHandlers(api, C) {
           store.save();
           C.pushItems(s, out);
           C.pushTasks(s, out);
-          out.push({ name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(s.player) } });
+          out.push({ name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(s.player, s) } });
         }
         return out;
       },

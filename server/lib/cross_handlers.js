@@ -31,10 +31,16 @@ function createCrossHandlers(api) {
     }
   });
   const war = modules[3];
+  const transfer = modules[1];
   function tickWorld() {
     try { if (war && typeof war.tickWorld === "function") war.tickWorld(); } catch (e) {}
   }
-  return { handlers: handlers, responseNames: responseNames, common: C, tickWorld: tickWorld };
+  // 登录推送：破界迁域主信息（客户端 ServerTransferMainData 依赖它判定 IsOpen 与时间轴）。
+  function transferMainInfo(s) {
+    if (!transfer || typeof transfer.mainInfoObj !== "function") return null;
+    try { return transfer.mainInfoObj(s); } catch (e) { return null; }
+  }
+  return { handlers: handlers, responseNames: responseNames, common: C, tickWorld: tickWorld, transferMainInfo: transferMainInfo };
 }
 
 module.exports = createCrossHandlers;

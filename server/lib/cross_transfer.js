@@ -477,6 +477,7 @@ function createTransfer(api, C) {
 
   return {
     handlers: handlers,
+    mainInfoObj: mainInfoObj,
     responseNames: {
       CSSeasonServerTransferListNormalReq: "SCSeasonServerTransferListForNormalResp",
       CSSeaonServerTransferConfirmReq: "SCSeaonServerTransferConfirmResp"

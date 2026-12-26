@@ -132,11 +132,13 @@ async function main() {
   socket.on("error", function (e) { console.log("  ws error " + e.message); });
 
   let serial = 0;
+  const sendMarks = new Map();
   function send(name, obj) {
     const id = proto.idByName(name);
     if (id === null || id === undefined) throw new Error("unknown req " + name);
     serial += 1;
     const cSerial = serial;
+    sendMarks.set(cSerial, received.length);
     const payload = proto.encodeMessage(name, obj || {});
     socket.send(encodeClientFrame(id, cSerial, payload), { binary: true });
     return cSerial;
@@ -149,7 +151,11 @@ async function main() {
     return frame;
   }
   async function pushed(cid, name, timeoutMs) {
-    return waitFor(function (f) { return f.cSerialId === cid && f.name === name; }, timeoutMs || 5000, name + "#" + cid);
+    // 非主响应帧统一以 cserial=0 下发，用请求发出时的 received 水位关联到本请求。
+    const mark = sendMarks.has(cid) ? sendMarks.get(cid) : 0;
+    return waitFor(function (f) {
+      return received.indexOf(f) >= mark && f.cSerialId === 0 && f.name === name;
+    }, timeoutMs || 5000, name + "#" + cid);
   }
 
   // 3) CSServerListLS validates the token and binds the account.
@@ -159,14 +165,17 @@ async function main() {
 
   // 4) Login into server 1 (fresh clean save).
   const cidLogin = send("CSLogin", { ServerId: 1, UserId: userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
+  const loginMark = sendMarks.get(cidLogin) || 0;
   const loginResp = await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
-  await waitFor(function (f) { return f.cSerialId === cidLogin && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+  await waitFor(function (f) { return f.cSerialId === 0 && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
   const roleId = Number(loginResp.obj.RoleId);
   assert(roleId > 0, "login did not assign roleId");
   log("logged in roleId=" + roleId);
 
   const loginPush = function (name) {
-    return received.find(function (f) { return f.cSerialId === cidLogin && f.name === name; });
+    return received.find(function (f, idx) {
+      return idx >= loginMark && f.cSerialId === 0 && f.name === name;
+    });
   };
   assert(loginPush("SCBuildingInfoV2"), "missing SCBuildingInfoV2 on login");
   assert(loginPush("SCTaskListResp"), "missing SCTaskListResp on login");
@@ -174,6 +183,19 @@ async function main() {
   assert(loginPush("SCNotifyAllActivityInfo"), "missing SCNotifyAllActivityInfo on login");
   assert(loginPush("SCNotifyCommonEventResp"), "missing SCNotifyCommonEventResp on login");
   assert(loginPush("SCApprenticeInfo"), "missing SCApprenticeInfo on login");
+  // Phase 4: login must sync counter state and open 破界迁域 (ServerTransferMainData.IsOpen()).
+  const loginCounter = loginPush("SCCounterInfo");
+  assert(loginCounter && loginCounter.obj && loginCounter.obj.DailyCounter && Number(loginCounter.obj.DailyCounter["59"]) === 0, "missing SCCounterInfo daily_free_vip_exp(59)=0 on login");
+  assert(Number(loginCounter.obj.Counter["183"]) === 0, "login SCCounterInfo VipSignCount(183) should start 0");
+  const loginTransfer = loginPush("SCSeasonServerTransferMainInfoResp");
+  assert(loginTransfer && loginTransfer.obj && loginTransfer.obj.TimeLine, "missing SCSeasonServerTransferMainInfoResp on login");
+  const loginTl = loginTransfer.obj.TimeLine;
+  const loginNow = Date.now();
+  assert(Number(loginTl.ActStartTimeMs) < loginNow && loginNow < Number(loginTl.ActEndTimeMs), "login transfer timeline is not open: " + JSON.stringify(loginTl));
+  assert(loginNow >= Number(loginTl.ActTransferStartTimeMs), "login transfer should be in Transfer stage: " + JSON.stringify(loginTl));
+  assert(Array.isArray(loginTransfer.obj.ServerInfoList) && loginTransfer.obj.ServerInfoList.length >= 2, "login transfer ServerInfoList missing");
+  assert(!!loginTransfer.obj.GroupId, "login transfer GroupId missing");
+  assert(Number(loginResp.obj.Role.VipSignCount) === 0 && Number(loginResp.obj.Role.VipSignTime) === 0 && Number(loginResp.obj.Role.VipEndTime) === 0, "login RoleInfo VIP fields should default 0");
   const fbPush = loginPush("SCFaBaoInfoResp");
   assert(fbPush && fbPush.obj, "missing SCFaBaoInfoResp on login");
   const fb0 = fbPush.obj;
@@ -293,7 +315,8 @@ async function main() {
   assert(b1001b && Number(b1001b.Level) === 2, "1001 expand changed level unexpectedly");
   log("instant upgrade ok (1001 Lv2, lingyu deducted)");
 
-  const apprInfo0 = await call("CSQueryBuildingApprenticeReq", {}, "SCApprenticeInfo");
+  const apprQuery = await call("CSQueryBuildingApprenticeReq", {}, "SCQueryBuildingApprenticeResp");
+  const apprInfo0 = await pushed(apprQuery.cid, "SCApprenticeInfo");
   const owned = apprInfo0.obj.Apprentices || [];
   assert(owned.length >= 1, "clean account has no storyline disciples");
   assert(owned.every(function (a) { return Number(a.Realm) >= 1000 && Array.isArray(a.Attrs) && a.Attrs.length > 0 && Number(a.DeathTime) > 0; }), "disciple realm/attrs/deathTime invalid");
@@ -320,8 +343,9 @@ async function main() {
   const steleInfo = await pushed(cidStele, "SCApprenticeInfo");
   let cands = steleInfo.obj.BuildingApprentices || [];
   if (!cands.length) {
-    const q = await call("CSQueryBuildingApprenticeReq", {}, "SCApprenticeInfo");
-    cands = q.obj.BuildingApprentices || [];
+    const q = await call("CSQueryBuildingApprenticeReq", {}, "SCQueryBuildingApprenticeResp");
+    const qInfo = await pushed(q.cid, "SCApprenticeInfo");
+    cands = qInfo.obj.BuildingApprentices || [];
   }
   assert(cands.length >= 2, "spirit-root stele has no waiting candidates: " + cands.length);
   const c0 = Number(cands[0].Id);
@@ -443,6 +467,95 @@ async function main() {
   const rc2 = await call("CSGetRechargeCounter", {}, "SCRechargeCounter");
   assert(Number(rc2.obj.History["44001"]) === 1, "voucher gift not counted as recharge");
   log("voucher gift ok (44001 purchased for 6 vouchers, counter=1)");
+
+  // 9) Phase 4 contract checks over real WS: VIP hidden shop (A), ZhiBao lottery CfgId (B),
+  //    daily free VIP exp (C), ShiTu can-baishi notify (D), NewRbPointLimitInfo (E), login transfer (F above).
+  function itemCountInList(itemList, itemId) {
+    const row = (itemList || []).find(function (it) { return Number(it.ItemId) === Number(itemId); });
+    return row ? (Number(row.Count) || 0) : 0;
+  }
+  let latestItemList = (vAfter && vAfter.obj && vAfter.obj.ItemList) || (exItemsFrame && exItemsFrame.obj && exItemsFrame.obj.ItemList) || [];
+
+  // 9a) A: VIP hidden ware (show_judge=false) 201009: 20 lingyu -> item 2727 -> auto converts to 10 vip exp (item 40).
+  const preBuy2 = itemCountInList(latestItemList, 2);
+  const preBuy40 = itemCountInList(latestItemList, 40);
+  const vipBuy = await call("CSShopBuyItemReq", { ShopItemId: 201009, BuyCount: 1 }, "SCShopBuyItemResp");
+  assert(Number(vipBuy.obj.BuyCount) === 1 && (vipBuy.obj.Items || []).length === 1 && Number(vipBuy.obj.Items[0].ItemId) === 40 && Number(vipBuy.obj.Items[0].ItemNum) === 10, "hidden VIP exp ware 201009 buy failed: " + JSON.stringify(vipBuy.obj).slice(0, 200));
+  const vipBuyItems = await pushed(vipBuy.cid, "SCItemListResp");
+  const vipBuyList = (vipBuyItems && vipBuyItems.obj.ItemList) || [];
+  assert(itemCountInList(vipBuyList, 2) === preBuy2 - 20, "VIP ware 201009 should deduct 20 lingyu: " + preBuy2 + " -> " + itemCountInList(vipBuyList, 2));
+  assert(itemCountInList(vipBuyList, 40) === preBuy40 + 10, "VIP ware 201009 should add 10 item40: " + preBuy40 + " -> " + itemCountInList(vipBuyList, 40));
+  assert(!vipBuyList.some(function (it) { return Number(it.ItemId) === 2727; }), "VIP exp item 2727 must auto-convert and not remain in bag");
+  const vipRolePush = await pushed(vipBuy.cid, "SCRoleInfoUpdate");
+  assert(vipRolePush && vipRolePush.obj && vipRolePush.obj.Role, "VIP purchase should push SCRoleInfoUpdate");
+  latestItemList = vipBuyList;
+  log("vip hidden ware ok (201009 -> item40 +10, lingyu -20)");
+
+  // 9b) B: ZhiBao BaseInfo must return a legal vip_tbzhibaodivine CfgId (1..4), never 0.
+  const zbBase = await call("CSZhiBaoBaseInfoReq", { RoleId: roleId }, "SCZhiBaoBaseInfoResp");
+  assert(zbBase.obj.Lottery && Number(zbBase.obj.Lottery.CfgId) >= 1 && Number(zbBase.obj.Lottery.CfgId) <= 4, "ZhiBaoBaseInfo Lottery.CfgId must be 1..4: " + JSON.stringify(zbBase.obj.Lottery));
+  assert(Number(zbBase.obj.Lottery.StartTime) > 0, "ZhiBaoBaseInfo Lottery.StartTime must be initialized");
+  assert(Array.isArray(zbBase.obj.ZhiBaoList) && zbBase.obj.ZhiBaoList.length >= 1, "ZhiBaoBaseInfo ZhiBaoList should include starter zhibao");
+  const zbDraw = await call("CSZhiBaoLotteryReq", { RoleId: roleId, IsMulti: false }, "SCZhiBaoLotteryResp");
+  assert(zbDraw.obj.Lottery && Number(zbDraw.obj.Lottery.CfgId) >= 1 && Number(zbDraw.obj.Lottery.CfgId) <= 4, "ZhiBaoLottery reject response must keep legal CfgId: " + JSON.stringify(zbDraw.obj.Lottery));
+  assert((zbDraw.obj.Items || []).length === 0, "ZhiBao draw without item39 should return empty Items");
+  log("zhibao lottery ok (legal CfgId=" + zbBase.obj.Lottery.CfgId + ", insufficient cost rejected cleanly)");
+
+  // 9c) C: CSGetDailyFreeVipExp day1 -> 200 item40 + RoleInfo sign count 1 + counters 59/183.
+  const preFree40 = itemCountInList(latestItemList, 40);
+  const freeReq = await call("CSGetDailyFreeVipExp", {}, "SCGetDailyFreeVipExp");
+  assert((freeReq.obj.Items || []).length === 1 && Number(freeReq.obj.Items[0].ItemId) === 40 && Number(freeReq.obj.Items[0].ItemNum) === 200, "CSGetDailyFreeVipExp day1 reward mismatch: " + JSON.stringify(freeReq.obj));
+  const freeRolePush = await pushed(freeReq.cid, "SCRoleInfoUpdate");
+  assert(freeRolePush && Number(freeRolePush.obj.Role.VipSignCount) === 1 && Number(freeRolePush.obj.Role.VipSignTime) > 0, "daily free vip exp should push RoleInfo VipSignCount=1");
+  const freeItemsFrame = await pushed(freeReq.cid, "SCItemListResp");
+  const freeItemList = (freeItemsFrame && freeItemsFrame.obj.ItemList) || [];
+  assert(itemCountInList(freeItemList, 40) === preFree40 + 200, "daily free vip exp should add 200 item40 to inventory");
+  const freeCounterPush = await pushed(freeReq.cid, "SCNotifyCounterChanged");
+  assert(freeCounterPush && freeCounterPush.obj.info && Number(freeCounterPush.obj.info.DailyCounter["59"]) === 1 && Number(freeCounterPush.obj.info.Counter["183"]) === 1, "daily free vip exp should push counters 59=1/183=1: " + JSON.stringify(freeCounterPush && freeCounterPush.obj));
+  // P0 cserial 根因契约：签到通知/物品/计数帧为 cserial=0，主响应携请求 cid，且保持 RoleInfo 先行顺序。
+  const freeWindow = received.slice(sendMarks.get(freeReq.cid) || 0);
+  const freeRespIdx = freeWindow.indexOf(freeReq);
+  const freeRoleIdx = freeWindow.indexOf(freeRolePush);
+  const freeItemsIdx = freeWindow.indexOf(freeItemsFrame);
+  const freeCounterIdx = freeWindow.indexOf(freeCounterPush);
+  assert(freeReq.cSerialId === freeReq.cid, "daily free vip exp response must carry request cserial=" + freeReq.cid + " got " + freeReq.cSerialId);
+  assert(freeRolePush.cSerialId === 0 && freeItemsFrame.cSerialId === 0 && freeCounterPush.cSerialId === 0, "daily free vip exp pushes must use cserial=0: " + [freeRolePush.cSerialId, freeItemsFrame.cSerialId, freeCounterPush.cSerialId].join(","));
+  assert(freeRoleIdx >= 0 && freeRoleIdx < freeRespIdx && freeRespIdx < freeItemsIdx && freeItemsIdx < freeCounterIdx, "daily free vip exp frame order must stay RoleInfo, Resp, ItemList, Counter: " + [freeRoleIdx, freeRespIdx, freeItemsIdx, freeCounterIdx].join(","));
+  const freeDup = await call("CSGetDailyFreeVipExp", {}, "SCGetDailyFreeVipExp");
+  assert((freeDup.obj.Items || []).length === 0, "daily free vip exp duplicate same day must return empty Items");
+  latestItemList = freeItemList;
+  log("daily free vip exp ok (day1 +200, counters 59=1/183=1, duplicate rejected)");
+
+  // 9d) D: CSChangeCanBaiShiReq must push SCShiTuInfoUpdateNotify{BaiShiStatus} for immediate UI refresh.
+  const bs1 = await call("CSChangeCanBaiShiReq", { BaiShiStatus: 1, CanBaiShi: true }, "SCChangeCanBaiShiResp");
+  assert(bs1.obj.CanBaiShi === true, "CSChangeCanBaiShiReq status1 response mismatch");
+  const bsNotify1 = await pushed(bs1.cid, "SCShiTuInfoUpdateNotify");
+  assert(bsNotify1 && Number(bsNotify1.obj.BaiShiStatus) === 1, "CSChangeCanBaiShiReq must push SCShiTuInfoUpdateNotify BaiShiStatus=1");
+  const bs2 = await call("CSChangeCanBaiShiReq", { BaiShiStatus: 2, CanBaiShi: false }, "SCChangeCanBaiShiResp");
+  assert(bs2.obj.CanBaiShi === false, "CSChangeCanBaiShiReq status2 response mismatch");
+  const bsNotify2 = await pushed(bs2.cid, "SCShiTuInfoUpdateNotify");
+  assert(bsNotify2 && Number(bsNotify2.obj.BaiShiStatus) === 2, "CSChangeCanBaiShiReq must push SCShiTuInfoUpdateNotify BaiShiStatus=2");
+  log("shitu can-baishi notify ok (BaiShiStatus 1/2 pushed)");
+
+  // 9e) E: CSNewRbPointLimitInfoReq explicit response with numeric CurrentVal.
+  const rbLimit = await call("CSNewRbPointLimitInfoReq", {}, "SCNewRbPointLimitInfoResp");
+  assert(rbLimit.obj && Number.isFinite(Number(rbLimit.obj.CurrentVal)) && Number(rbLimit.obj.CurrentVal) >= 0, "SCNewRbPointLimitInfoResp.CurrentVal invalid: " + JSON.stringify(rbLimit.obj));
+  log("new rb point limit info ok (CurrentVal=" + rbLimit.obj.CurrentVal + ")");
+
+  // 9f) P0 root fix: MoneyTree commit returns [SCNotifyActivityInfo(push), SCActMoneyTreeCommitResp(primary)].
+  // Notify must be cserial=0 (so SendWithHandle isn't hijacked and protocol dispatch updates tree state),
+  // primary response carries the request cserial, wire order stays notify-before-response.
+  const mtMark = received.length;
+  const mtCid = send("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 });
+  const mtResp = await waitFor(function (f) { return f.cSerialId === mtCid && f.name === "SCActMoneyTreeCommitResp"; }, 5000, "SCActMoneyTreeCommitResp");
+  const mtWindow = received.slice(mtMark);
+  const mtRespIdx = mtWindow.indexOf(mtResp);
+  const mtNotifyIdx = mtWindow.findIndex(function (f) { return f.name === "SCNotifyActivityInfo" && f.cSerialId === 0; });
+  assert(mtCid > 0 && mtResp.cSerialId === mtCid, "MoneyTree main response must carry request cserial: " + mtResp.cSerialId + " vs " + mtCid);
+  assert(mtNotifyIdx >= 0 && mtNotifyIdx < mtRespIdx, "MoneyTree notify must arrive before main response with cserial=0: notifyIdx=" + mtNotifyIdx + " respIdx=" + mtRespIdx);
+  assert(mtWindow[mtNotifyIdx].obj && Array.isArray(mtWindow[mtNotifyIdx].obj.Infos) && mtWindow[mtNotifyIdx].obj.Infos.length > 0, "MoneyTree notify missing activity infos");
+  assert(mtWindow.slice(mtRespIdx + 1).every(function (f) { return f.cSerialId === 0; }), "MoneyTree trailing pushes must use cserial=0");
+  log("money tree cserial order ok (notify cserial=0 before resp cid=" + mtCid + ")");
 
   console.log("\nALL PROTOCOL REGRESSION CHECKS PASSED (fresh account " + username + ")");
   try { socket.close(); } catch (e) {}

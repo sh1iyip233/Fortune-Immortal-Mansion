@@ -70,6 +70,7 @@ class Client {
     this.received = [];
     this.waiters = [];
     this.serial = 0;
+    this.sendMarks = new Map();
   }
   async registerAndLogin(namePrefix) {
     const username = namePrefix + "_" + Date.now().toString(36) + Math.floor(Math.random() * 1000);
@@ -97,7 +98,7 @@ class Client {
     await this.call("CSServerListLS", { UserId: this.userId, UserName: username, Token: this.token, ClientTS: Date.now() }, "SCServerListResp");
     const cid = this.send("CSLogin", { ServerId: 1, UserId: this.userId, RoleId: 0, ClientTS: Date.now(), ClientPlatform: "windows" });
     const resp = await this.waitFor(function (f) { return f.cSerialId === cid && f.name === "SCLoginResp"; }, 8000, "SCLoginResp");
-    await this.waitFor(function (f) { return f.cSerialId === cid && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
+    await this.waitFor(function (f) { return f.cSerialId === 0 && f.name === "SCLoginComplete"; }, 8000, "SCLoginComplete");
     this.roleId = Number(resp.obj.RoleId);
     this.name = (resp.obj.Role && resp.obj.Role.Name) || namePrefix;
     return this.roleId;
@@ -107,6 +108,7 @@ class Client {
     if (id === null || id === undefined) throw new Error("unknown req " + name);
     this.serial += 1;
     const cid = this.serial;
+    this.sendMarks.set(cid, this.received.length);
     this.socket.send(encodeClientFrame(id, cid, proto.encodeMessage(name, obj || {})), { binary: true });
     return cid;
   }
@@ -134,7 +136,11 @@ class Client {
     return frame;
   }
   async pushed(cid, name, timeoutMs) {
-    return this.waitFor(function (f) { return f.cSerialId === cid && f.name === name; }, timeoutMs || 5000, name);
+    const self = this;
+    const mark = this.sendMarks.has(cid) ? this.sendMarks.get(cid) : 0;
+    return this.waitFor(function (f) {
+      return self.received.indexOf(f) >= mark && f.cSerialId === 0 && f.name === name;
+    }, timeoutMs || 5000, name);
   }
   close() { try { this.socket.close(); } catch (e) {} }
 }

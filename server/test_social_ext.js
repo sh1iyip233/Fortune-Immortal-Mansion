@@ -67,6 +67,15 @@ store.runWithSave(saveKey, function () {
   }
   function first(r) { return r[0].obj || {}; }
   function find(r, name) { return r.find(function (x) { return x.name === name; }); }
+  function dayKeyOf(ts) {
+    const d = new Date(ts || Date.now());
+    return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+  }
+  function yesterdayKeyOf(ts) {
+    const d = new Date(ts || Date.now());
+    d.setDate(d.getDate() - 1);
+    return dayKeyOf(d.getTime());
+  }
 
   const createdOrderIds = [];
 
@@ -358,6 +367,22 @@ store.runWithSave(saveKey, function () {
     assert(first(r).Text === "勤修不辍", "shitu change rule text");
     r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 1, CanBaiShi: true });
     assert(first(r).CanBaiShi === true, "shitu change can baishi");
+    let shNotify = find(r, "SCShiTuInfoUpdateNotify");
+    assert(shNotify && Number(shNotify.obj.BaiShiStatus) === 1, "shitu change can baishi pushes notify status 1");
+    // 切到状态 2：响应 + 推送同步，客户端才能即时刷新按钮状态（Bug D）。
+    r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 2, CanBaiShi: false });
+    assert(first(r).CanBaiShi === false, "shitu change can baishi status 2 response");
+    shNotify = find(r, "SCShiTuInfoUpdateNotify");
+    assert(shNotify && Number(shNotify.obj.BaiShiStatus) === 2, "shitu change can baishi pushes notify status 2");
+    // 切回 0：客户端通知分支忽略 0，服务端追加全量 PageInfo。
+    r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 0, CanBaiShi: false });
+    assert(first(r).CanBaiShi === false, "shitu change can baishi status 0 response");
+    shNotify = find(r, "SCShiTuInfoUpdateNotify");
+    assert(shNotify && Number(shNotify.obj.BaiShiStatus) === 0, "shitu change can baishi pushes notify status 0");
+    const shPagePush = find(r, "SCShiTuPageInfoResp");
+    assert(shPagePush && Number(shPagePush.obj.BaiShiStatus) === 0, "shitu change can baishi status 0 pushes page info");
+    r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 1, CanBaiShi: true });
+    assert(first(r).CanBaiShi === true && find(r, "SCShiTuInfoUpdateNotify"), "shitu change can baishi restore status 1");
     r = call("CSChangeGuanDingFairiesReq", { GuanDingFairyIds: [81000, 82000, 81000] });
     assert(find(r, "SCChangeGuanDingFairiesResp"), "shitu change guanding fairies");
     r = call("CSQueryShiTuCoordsReq", { ShiFuId: userId, TuDiId: userIdB });
@@ -606,19 +631,141 @@ store.runWithSave(saveKey, function () {
     r = call("CSPrivilegeCardFreeTry", { ProdId: "not-exist" });
     assert(find(r, "SCPrivilegeCardInfoNotify"), "unknown privilege prod still responds");
 
-    // 每日 VIP：无 VIP 时不可领
+    // 每日 VIP：无 VIP（未激活）时不可领
     r = call("CSGetDailyVipReward", {});
-    assert(Array.isArray(first(r).Items) && first(r).Items.length === 0, "daily vip reward empty without vip");
-    // 通过 GM 充值 100701 获得 300 VIP 经验 -> VIP1
+    assert(Array.isArray(first(r).Items) && first(r).Items.length === 0, "daily vip reward empty without vip activation");
+    // 通过 GM 充值 100701 获得 300 VIP 经验（道具40）与 30 天特权时间 -> 客户端口径 VIP2
     call("CSGMRecharge", { CommodityId: 100701 });
     assert(Number(s.recharge.history["100701"]) >= 1, "gm recharge recorded for vip exp");
+    assert(Number(s.items["40"]) === 300, "gm recharge grants vip_exp as item 40");
     const before40 = Number(s.items["40"]) || 0;
     r = call("CSGetDailyVipReward", {});
-    assert((first(r).Items || []).length === 4, "daily vip reward granted for vip1");
-    assert(Number(s.items["40"]) === before40 + 15, "daily vip reward item added");
+    assert((first(r).Items || []).length === 5, "daily vip reward granted for vip2 (300 exp -> gift 300101)");
+    assert(Number(s.items["40"]) === before40 + 20, "daily vip reward vip2 adds item40 x20");
+    let rcDaily = find(r, "SCRechargeCounter");
+    assert(rcDaily && Number(rcDaily.obj.Daily["300101"]) === 1, "daily vip reward pushes SCRechargeCounter daily 300101=1");
+    assert(Number(s.recharge.daily["300101"]) === 1, "daily vip reward persists recharge daily counter 300101");
     r = call("CSGetDailyVipReward", {});
     assert((first(r).Items || []).length === 0, "daily vip reward once per day");
-    log("订阅/问卷/特权卡/每日VIP：订阅与奖励记录/开关/信息流订阅/问卷领奖/特权卡试用与每日奖励/VIP每日礼包");
+    // VIP1 档位（0..299 经验）且已激活：重置当日领取状态后应发 300100（4 件，item40 x15）并写每日计数。
+    s.vip.dailyRewardDay = "";
+    if (s.recharge && s.recharge.daily) {
+      delete s.recharge.daily["300101"];
+      delete s.recharge.daily["300100"];
+    }
+    s.items["40"] = 0;
+    r = call("CSGetDailyVipReward", {});
+    assert((first(r).Items || []).length === 4, "daily vip reward granted for vip1 (0 exp -> gift 300100)");
+    assert(Number(s.items["40"]) === 15, "daily vip reward vip1 adds item40 x15");
+    rcDaily = find(r, "SCRechargeCounter");
+    assert(rcDaily && Number(rcDaily.obj.Daily["300100"]) === 1, "daily vip reward pushes SCRechargeCounter daily 300100=1");
+    assert(Number(s.recharge.daily["300100"]) === 1, "daily vip1 reward persists recharge daily counter 300100");
+    r = call("CSGetDailyVipReward", {});
+    assert((first(r).Items || []).length === 0, "daily vip1 reward once per day");
+    // 特权过期后即使有 300 经验也应拒绝每日礼包。
+    const savedActiveVipEnd = Number(s.vip.endTimeMs) || 0;
+    s.vip.dailyRewardDay = "";
+    s.vip.endTimeMs = Date.now() - 1000;
+    s.items["40"] = 300;
+    if (s.recharge && s.recharge.daily) delete s.recharge.daily["300100"];
+    r = call("CSGetDailyVipReward", {});
+    assert((first(r).Items || []).length === 0, "expired VIP cannot claim daily reward despite exp");
+    s.vip.endTimeMs = savedActiveVipEnd;
+
+    // VIP 隐藏商品（show_judge:false）可直购：特权时间道具 191/192/193 与仙尊经验道具 2727..2730。
+    const vipWares = [
+      { id: 201006, item: 191, price: 1000, days: 1 },
+      { id: 201007, item: 192, price: 3000, days: 7 },
+      { id: 201008, item: 193, price: 10000, days: 30 },
+      { id: 201009, item: 2727, price: 20, exp: 10 },
+      { id: 201010, item: 2728, price: 200, exp: 100 },
+      { id: 201011, item: 2729, price: 2000, exp: 1000 },
+      { id: 201012, item: 2730, price: 20000, exp: 10000 }
+    ];
+    const vipEndBeforeAll = Number(s.vip && s.vip.endTimeMs) || 0;
+    vipWares.forEach(function (w) {
+      const before2 = Number(s.items["2"]) || 0;
+      const before40 = Number(s.items["40"]) || 0;
+      const beforeEnd = Number(s.vip && s.vip.endTimeMs) || 0;
+      const at = Date.now();
+      r = call("CSShopBuyItemReq", { ShopItemId: w.id, BuyCount: 1 });
+      const buy = first(r);
+      assert(Number(buy.BuyCount) === 1, "vip hidden ware " + w.id + " direct buy succeeds");
+      assert((buy.Items || []).length === 1, "vip hidden ware " + w.id + " returns granted item");
+      assert(Number(s.items["2"]) === before2 - w.price, "vip hidden ware " + w.id + " deducts lingyu");
+      assert(!s.items[String(w.item)], "vip hidden ware " + w.id + " auto-converted (not left in bag)");
+      let roleFrame = find(r, "SCRoleInfoUpdate");
+      assert(roleFrame && roleFrame.obj.Role, "vip hidden ware " + w.id + " pushes role update");
+      if (w.days) {
+        assert(Number(buy.Items[0].ItemId) === w.item && Number(buy.Items[0].ItemNum) === 1, "vip time ware " + w.id + " response item");
+        const expectedEnd = Math.max(at, beforeEnd) + w.days * 86400 * 1000;
+        assert(Math.abs(Number(s.vip.endTimeMs) - expectedEnd) < 5000, "vip time ware " + w.id + " extends VipEndTime by days");
+        assert(Number(roleFrame.obj.Role.VipEndTime) === Math.floor(Number(s.vip.endTimeMs) / 1000), "vip time ware " + w.id + " RoleInfo VipEndTime matches");
+      } else {
+        assert(Number(buy.Items[0].ItemId) === 40 && Number(buy.Items[0].ItemNum) === w.exp, "vip exp ware " + w.id + " response in item 40");
+        assert(Number(s.items["40"]) === before40 + w.exp, "vip exp ware " + w.id + " grants vip exp item");
+      }
+      assert(find(r, "SCItemListResp"), "vip hidden ware " + w.id + " pushes item list");
+    });
+    assert(Number(s.vip.endTimeMs) > vipEndBeforeAll, "vip privilege time accumulated");
+    // 货币不足仍严格拒绝，且不改变特权时间。
+    const savedAs2 = Number(s.items["2"]) || 0;
+    const savedVipEnd = Number(s.vip.endTimeMs) || 0;
+    s.items["2"] = 50;
+    r = call("CSShopBuyItemReq", { ShopItemId: 201006, BuyCount: 1 });
+    assert(Number(first(r).BuyCount) === 0 && (first(r).Items || []).length === 0, "vip hidden ware rejected on insufficient lingyu");
+    assert(Number(s.items["2"]) === 50 && Number(s.vip.endTimeMs) === savedVipEnd, "rejected buy leaves funds/vip unchanged");
+    s.items["2"] = savedAs2;
+
+    // 每日免费仙尊点数（CSGetDailyFreeVipExp）：首次连续 1 天 = 200 经验，同日防重，次日 +10 递增，封顶 500。
+    let before40Free = Number(s.items["40"]) || 0;
+    r = call("CSGetDailyFreeVipExp", {});
+    let freeResp = find(r, "SCGetDailyFreeVipExp").obj;
+    assert(r[0].name === "SCRoleInfoUpdate", "daily free vip exp updates RoleInfo before reward popup");
+    assert(Number(r[0].obj.Role.VipSignCount) === 1 && Number(r[0].obj.Role.VipSignTime) > 0, "daily free vip exp RoleInfo sign count/time");
+    assert((freeResp.Items || []).length === 1 && Number(freeResp.Items[0].ItemId) === 40 && Number(freeResp.Items[0].ItemNum) === 200, "daily free vip exp grants 200 item40 on first day");
+    assert(Number(s.items["40"]) === before40Free + 200, "daily free vip exp adds item 40");
+    assert(find(r, "SCItemListResp"), "daily free vip exp pushes item list");
+    let counterNotify = find(r, "SCNotifyCounterChanged");
+    assert(counterNotify && Number(counterNotify.obj.info.DailyCounter["59"]) === 1, "daily free vip exp counter 59 marks claimed");
+    assert(Number(counterNotify.obj.info.Counter["183"]) === 1, "daily free vip exp counter 183 counts total sign days");
+    assert(String(s.vip.freeExpDay) === dayKeyOf(Date.now()), "daily free vip exp persisted claim day");
+    // 同日重领：返回空 Items，不重复发奖。
+    let before40Dup = Number(s.items["40"]) || 0;
+    r = call("CSGetDailyFreeVipExp", {});
+    assert(r.length === 1 && r[0].name === "SCGetDailyFreeVipExp" && (r[0].obj.Items || []).length === 0, "daily free vip exp once per day");
+    assert(Number(s.items["40"]) === before40Dup && Number(s.vip.signCount) === 1, "daily free vip exp duplicate leaves state");
+    // 模拟昨日已签（连续第 2 天）：200 + 10*(2-1) = 210。
+    const yKey = yesterdayKeyOf(Date.now());
+    s.vip.freeExpDay = yKey;
+    s.vip.signDayKey = yKey;
+    s.vip.signCount = 1;
+    s.vip.totalSignCount = 1;
+    r = call("CSGetDailyFreeVipExp", {});
+    freeResp = find(r, "SCGetDailyFreeVipExp").obj;
+    counterNotify = find(r, "SCNotifyCounterChanged");
+    assert((freeResp.Items || []).length === 1 && Number(freeResp.Items[0].ItemNum) === 210, "daily free vip exp second consecutive day grants 210");
+    assert(Number(r[0].obj.Role.VipSignCount) === 2, "daily free vip exp consecutive day increments sign count");
+    assert(counterNotify && Number(counterNotify.obj.info.Counter["183"]) === 2, "daily free vip exp total sign days increments");
+    // 模拟连续第 50 天：200 + 10*49 = 690 封顶 500。
+    s.vip.freeExpDay = yKey;
+    s.vip.signDayKey = yKey;
+    s.vip.signCount = 49;
+    s.vip.totalSignCount = 2;
+    r = call("CSGetDailyFreeVipExp", {});
+    freeResp = find(r, "SCGetDailyFreeVipExp").obj;
+    assert((freeResp.Items || []).length === 1 && Number(freeResp.Items[0].ItemNum) === 500, "daily free vip exp capped at 500");
+    assert(Number(r[0].obj.Role.VipSignCount) === 50 && Number(s.vip.totalSignCount) === 3, "daily free vip exp cap day sign counts");
+    // 断签后重回第 1 天。
+    s.vip.freeExpDay = "2000-01-01";
+    s.vip.signDayKey = "2000-01-01";
+    s.vip.signCount = 50;
+    r = call("CSGetDailyFreeVipExp", {});
+    freeResp = find(r, "SCGetDailyFreeVipExp").obj;
+    assert((freeResp.Items || []).length === 1 && Number(freeResp.Items[0].ItemNum) === 200, "daily free vip exp resets consecutive days after gap");
+    assert(Number(r[0].obj.Role.VipSignCount) === 1, "daily free vip exp reset sign count");
+
+    log("订阅/问卷/特权卡/每日VIP：订阅与奖励记录/开关/信息流订阅/问卷领奖/特权卡试用与每日奖励/VIP每日礼包/VIP隐藏商品直购/每日免费仙尊点数");
   })();
 
   // ================= 邮件扩展 =================
@@ -765,7 +912,7 @@ store.runWithSave(saveKey, function () {
     "ShiTu", "ShiFu", "TuDi", "BaiShi", "ShiMen", "GuanDing",
     "Leaderboard", "FightRankList", "HighLight",
     "ShareActionReq", "ReadShareContent", "GiftCode",
-    "Subscribe", "Survey", "PrivilegeCard", "DailyVip"];
+    "Subscribe", "Survey", "PrivilegeCard", "DailyVip", "DailyFreeVipExp"];
   const mailTargets = [
     "CSMail2QueryMailIds", "CSMail2QueryMailContent", "CSMail2ReadReq", "CSMail2DeleteReq", "CSMail2TakeAttachReq",
     "CSReceiveMailAttachmentReq", "CSMailDeleteReq", "CSMailReadReq", "CSSetMailClientFlagReq",

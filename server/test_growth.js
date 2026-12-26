@@ -58,6 +58,11 @@ store.runWithSave(saveKey, function () {
   function find(responses, name) {
     return responses.find(function (r) { return r.name === name; });
   }
+  function sumItems(list, itemId) {
+    return (Array.isArray(list) ? list : []).reduce(function (a, it) {
+      return a + (Number(it && it.ItemId) === Number(itemId) ? (Number(it.ItemNum) || 0) : 0);
+    }, 0);
+  }
 
   // ================= 主角成长 =================
   let r = call("CSMainRoleEatPillReq", { CostItems: [{ ItemId: 1403, Count: 1 }], ActionType: 0 });
@@ -466,13 +471,126 @@ store.runWithSave(saveKey, function () {
   r = call("CSFaBaoCancelRefineSkinReq", { SkinId: 2 });
 
   r = call("CSZhiBaoBaseInfoReq", { RoleId: s.player.roleId });
+  let zBase = first(r);
+  assert(zBase.Lottery && Number(zBase.Lottery.CfgId) >= 1 && Number(zBase.Lottery.CfgId) <= 4, "zhibao base info returns legal lottery cfgId");
+  assert(Number(s.zhibaoLottery.cfgId) === Number(zBase.Lottery.CfgId) && Number(s.zhibaoLottery.startTime) > 0, "zhibao lottery cfgId/startTime persisted");
+  assert(Array.isArray(zBase.ZhiBaoList) && zBase.ZhiBaoList.some(function (z) { return Number(z.CfgId) === 1; }), "zhibao base info starter zhibao");
   r = call("CSZhiBaoUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
   assert(Number(first(r).ZhiBao.Lvl) === 1, "zhibao upgrade");
   r = call("CSZhiBaoChargeEnergyReq", { RoleId: s.player.roleId, CfgId: 1 });
   r = call("CSZhiBaoUseReq", { RoleId: s.player.roleId, CfgId: 1, GiftId: 1 });
   assert(first(r).Items.length > 0, "zhibao use rewards");
+
+  // 旧存档 cfgId=0 兼容：BaseInfo 必须修正为合法档位并落盘。
+  s.zhibaoLottery = { cfgId: 0, startTime: 0, freeCnt: 0 };
+  r = call("CSZhiBaoBaseInfoReq", { RoleId: s.player.roleId });
+  zBase = first(r);
+  assert(Number(zBase.Lottery.CfgId) === 1 && Number(zBase.Lottery.StartTime) > 0, "legacy cfgId=0 normalized to tier 1");
+  assert(Number(s.zhibaoLottery.cfgId) === 1 && Number(s.zhibaoLottery.startTime) > 0, "normalized legacy lottery persisted");
+
+  function setLottery(cfgId, freeCnt) {
+    s.zhibaoLottery = { cfgId: cfgId, startTime: Date.now(), freeCnt: freeCnt || 0 };
+  }
+  function withRandom(value, fn) {
+    const old = Math.random;
+    Math.random = function () { return value; };
+    try { return fn(); } finally { Math.random = old; }
+  }
+
+  // 单抽（不中至宝）：0.999 权重命中 gifts 末尾 [14,1,500]，并附带固定 gift。
+  setLottery(1, 0);
+  s.items["40"] = 0;
+  const b39Single = Number(s.items["39"]) || 0;
+  const b14Single = Number(s.items["14"]) || 0;
+  r = withRandom(0.999, function () {
+    return call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: false });
+  });
+  let lotResp = first(r);
+  assert(Number(lotResp.Lottery.CfgId) === 1 && Number(lotResp.Lottery.FreeCnt) === 0, "zhibao single paid draw keeps tier1 and FreeCnt 0");
+  assert(Number(s.items["39"]) === b39Single - 1, "zhibao single draw consumes 1 item39");
+  assert(Number(s.items["14"]) === b14Single + 501, "zhibao single draw grants gift(500) + weighted outcome(1) of item14");
+  assert(sumItems(lotResp.Items, 80007) === 175 && sumItems(lotResp.Items, 2) === 3000 &&
+    sumItems(lotResp.Items, 80001) === 6300 && sumItems(lotResp.Items, 14) === 501,
+  "zhibao single draw response items match fixed gift + weighted outcome");
+  assert(!find(r, "SCZhiBaoAddResp"), "weighted zhibao draw does not add zhibao");
+
+  // 连抽：客户端 LOTTERY_COUNT_5=5，固定扣 5 个道具 39。
+  setLottery(1, 0);
+  s.items["40"] = 0;
+  const b39Multi = Number(s.items["39"]) || 0;
+  r = withRandom(0.999, function () {
+    return call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: true });
+  });
+  lotResp = first(r);
+  assert(Number(lotResp.Lottery.CfgId) === 1, "zhibao multi draw keeps tier1");
+  assert(Number(s.items["39"]) === b39Multi - 5, "zhibao multi draw consumes 5 item39");
+  assert(lotResp.Items.length === 25 && sumItems(lotResp.Items, 14) === 2505, "zhibao multi draw returns 5 outcomes with gifts");
+  assert(find(r, "SCZhiBaoBaseInfoResp") && Array.isArray(find(r, "SCZhiBaoBaseInfoResp").obj.ZhiBaoList), "zhibao multi draw returns base info list");
+
+  // 道具不足：拒绝且不回退消耗道具 2，也不发奖；旧档/非法 cfgId 在失败分支也应归一化并落盘。
+  s.zhibaoLottery = { cfgId: 0, startTime: 0, freeCnt: 0 };
+  s.items["40"] = 0;
+  const b14Fail = Number(s.items["14"]) || 0;
+  const b2Fail = Number(s.items["2"]) || 0;
+  s.items["39"] = 0;
   r = call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: false });
-  assert(first(r).ZhiBaoLotteryResp !== null, "zhibao lottery");
+  lotResp = first(r);
+  assert((lotResp.Items || []).length === 0, "zhibao draw rejected without cost item39");
+  assert(Number(s.items["39"]) === 0 && Number(s.items["2"]) === b2Fail && Number(s.items["14"]) === b14Fail, "rejected zhibao draw keeps currencies/items untouched");
+  assert(Number(lotResp.Lottery.CfgId) === 1 && Number(lotResp.Lottery.FreeCnt) === 0, "rejected zhibao draw still returns legal normalized lottery cfgId");
+  const failDisk = JSON.parse(fs.readFileSync(store.savePathFor(saveKey), "utf8"));
+  assert(Number(failDisk.zhibaoLottery && failDisk.zhibaoLottery.cfgId) === 1 && Number(failDisk.zhibaoLottery.startTime) > 0, "failed draw persisted normalized zhibao lottery cfgId/startTime");
+
+  // 免费抽：VIP 经验(道具40) >= 当前档位 exp 且未拥有对应至宝时，每档 1 次。
+  setLottery(1, 0);
+  s.items["40"] = 3000;
+  s.items["39"] = 0;
+  r = withRandom(0.999, function () {
+    return call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: false });
+  });
+  lotResp = first(r);
+  assert((lotResp.Items || []).length === 5 && Number(s.items["39"]) === 0, "zhibao free draw succeeds without cost item39");
+  assert(Number(lotResp.Lottery.CfgId) === 1 && Number(lotResp.Lottery.FreeCnt) === 1, "zhibao free draw increments FreeCnt");
+  assert(Number(s.zhibaoLottery.freeCnt) === 1, "zhibao free draw FreeCnt persisted");
+  r = call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: false });
+  lotResp = first(r);
+  assert((lotResp.Items || []).length === 0 && Number(s.zhibaoLottery.freeCnt) === 1, "zhibao free draw only once per tier");
+
+  // 命中至宝：返回激活道具 124（用于客户端新道具标识），自动转 125 并激活 cfgId4，随后档位推进到 tier2。
+  setLottery(1, 0);
+  s.items["40"] = 0;
+  s.items["39"] = 10;
+  const b125Rare = Number(s.items["125"]) || 0;
+  assert(!(s.zhibaos || []).some(function (z) { return Number(z.cfgId) === 4; }), "zhibao4 unowned before rare hit");
+  r = withRandom(0, function () {
+    return call("CSZhiBaoLotteryReq", { RoleId: s.player.roleId, IsMulti: false });
+  });
+  lotResp = first(r);
+  assert(sumItems(lotResp.Items, 124) === 1 && sumItems(lotResp.Items, 14) === 500, "rare zhibao hit returns item124 + fixed gift");
+  assert(!s.items["124"], "rare activation item auto-converted and not left in bag");
+  assert((s.zhibaos || []).some(function (z) { return Number(z.cfgId) === 4; }), "rare hit activates zhibao cfgId4");
+  assert((Number(s.items["125"]) || 0) === b125Rare, "activating zhibao4 consumes converted owning item 125");
+  const zAdd = find(r, "SCZhiBaoAddResp");
+  assert(zAdd && Number(zAdd.obj.ZhiBao.CfgId) === 4, "rare hit pushes SCZhiBaoAddResp for cfgId4");
+  assert(Number(s.items["39"]) === 9, "rare hit consumes 1 item39");
+  assert(Number(lotResp.Lottery.CfgId) === 2 && Number(lotResp.Lottery.FreeCnt) === 0, "after acquiring tier1 target lottery advances to tier2");
+  assert(Number(s.zhibaoLottery.cfgId) === 2, "advanced zhibao lottery tier persisted");
+  const rareDisk = JSON.parse(fs.readFileSync(store.savePathFor(saveKey), "utf8"));
+  assert(Number(rareDisk.zhibaoLottery && rareDisk.zhibaoLottery.cfgId) === 2 && Number(rareDisk.zhibaoLottery.freeCnt) === 0, "advanced zhibao lottery tier(2) and freeCnt persisted on disk");
+  assert(Array.isArray(rareDisk.zhibaos) && rareDisk.zhibaos.some(function (z) { return Number(z.cfgId) === 4; }), "acquired zhibao4 persisted on disk");
+  r = call("CSZhiBaoBaseInfoReq", { RoleId: s.player.roleId });
+  zBase = first(r);
+  assert(Number(zBase.Lottery.CfgId) === 2, "base info returns advanced lottery tier2");
+  assert((zBase.ZhiBaoList || []).some(function (z) { return Number(z.CfgId) === 4; }), "base info list includes acquired zhibao4");
+
+  // 已拥有档位自动跳过：tier2(zhibao2) 与 tier3(zhibao1 初始赠送) 均已拥有时推进到 tier4。
+  s.zhibaos.push({ cfgId: 2, lvl: 0, energy: 200, lastRecoveryEnergyTime: Date.now(), lastChargeEnergyTime: 0, chargeEnergyCnt: 0, createdAt: Date.now() });
+  s.zhibaoLottery = { cfgId: 2, startTime: Date.now(), freeCnt: 1 };
+  r = call("CSZhiBaoBaseInfoReq", { RoleId: s.player.roleId });
+  zBase = first(r);
+  assert(Number(zBase.Lottery.CfgId) === 4 && Number(zBase.Lottery.FreeCnt) === 0, "owned lottery tiers skipped to tier4 with FreeCnt reset");
+  assert(Number(s.zhibaoLottery.cfgId) === 4, "skipped tier persisted");
+
   r = call("CSShowZhiBaoReq", { isShow: true });
   log("装备强化/锻造/重铸、本命法宝、至宝");
 
