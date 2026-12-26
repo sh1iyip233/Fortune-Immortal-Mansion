@@ -581,7 +581,7 @@
   };
 
   // Stable build tag lets mobile browsers cache JS subpackages + V8 bytecode across reloads.
-  var BUILD_TAG = "4.6.3.0-opt17";
+  var BUILD_TAG = "4.6.3.0-opt18";
 
   var isMobileDevice = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || "") ||
     !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
@@ -3527,10 +3527,81 @@
 
   // CommonRewardPop builds its cells while every icon/frame is still loaded
   // asynchronously, so its first frames show untextured white cells (R3 P2).
-  // Warm the reward icons first (one hidden sprite per item, in parallel) and
-  // open the content once they are cached - or after 650ms so a missing asset
-  // can never hang the popup.
+  // Warm the reward icons first (one invisible sprite per item, in parallel) and
+  // open the content as soon as the prewarm finishes (with a short fallback so
+  // a missing asset can never hang the popup).
+  //
+  // window.cc.UIOpacity is undefined in this web build (only
+  // cc.js.getClassByName("cc.UIOpacity") resolves it), so adding it through the
+  // global threw and left the warm sprites fully visible at screen center.
+  // Also keep the "点击任意位置关闭" tip hidden from the start of prewarm until
+  // the real CommonRewardContent has mounted, so no empty shell frame can show.
   var rewardPopPatched = false;
+  var rewardContentOpenHooked = false;
+  function getRewardUIOpacityClass(cc) {
+    try {
+      return (cc && (cc.UIOpacity || (cc.js && cc.js.getClassByName && cc.js.getClassByName("cc.UIOpacity")))) || null;
+    } catch (e) { return null; }
+  }
+  function restoreRewardPopTip(popComp) {
+    if (!popComp) return;
+    try {
+      if (popComp.__zhTipFallbackTimer) {
+        nativeClearTimeout(popComp.__zhTipFallbackTimer);
+        popComp.__zhTipFallbackTimer = 0;
+      }
+      var tip = popComp.__zhLabTip;
+      if (!tip || !tip.isValid) {
+        tip = popComp.node && popComp.node.isValid ? popComp.node.getChildByName("LabTip@") : null;
+      }
+      if (tip && tip.isValid && typeof popComp.__zhLabTipWasActive === "boolean") {
+        tip.active = popComp.__zhLabTipWasActive;
+      }
+      popComp.__zhLabTipPending = false;
+    } catch (e) {}
+  }
+  function abortRewardPopWarm(popComp) {
+    if (!popComp) return;
+    var st = popComp.__zhWarmState;
+    if (st) {
+      popComp.__zhWarmState = null;
+      st.aborted = true;
+      try { if (st.timer) nativeClearTimeout(st.timer); } catch (e) {}
+      st.timer = 0;
+      var stNodes = st.nodes || [];
+      for (var j = 0; j < stNodes.length; j++) {
+        try {
+          if (stNodes[j] && stNodes[j].isValid) {
+            stNodes[j].active = false;
+            stNodes[j].destroy();
+          }
+        } catch (e) {}
+      }
+    }
+    restoreRewardPopTip(popComp);
+  }
+  function hookCommonRewardContentOpen(cc) {
+    if (rewardContentOpenHooked) return;
+    var CC = cc && cc.js && cc.js.getClassByName && cc.js.getClassByName("CommonRewardContent");
+    if (!CC || !CC.prototype || typeof CC.prototype.OnOpen !== "function" || CC.prototype.__zhRewardContentOpenHooked) return;
+    CC.prototype.__zhRewardContentOpenHooked = true;
+    rewardContentOpenHooked = true;
+    var origContentOpen = CC.prototype.OnOpen;
+    CC.prototype.OnOpen = function () {
+      try {
+        var p = this.node && this.node.parent;
+        for (var k = 0; k < 5 && p; k++) {
+          if (p.name === "CommonRewardPop") {
+            var popComp = p.getComponent("CommonRewardPop");
+            if (popComp && popComp.__zhLabTipPending) restoreRewardPopTip(popComp);
+            break;
+          }
+          p = p.parent;
+        }
+      } catch (e) {}
+      return origContentOpen.apply(this, arguments);
+    };
+  }
   function patchCommonRewardPop() {
     if (rewardPopPatched) return;
     var cc = window.cc;
@@ -3539,48 +3610,128 @@
     if (!C || !C.prototype || C.prototype.__zhRewardWarmPatched) return;
     rewardPopPatched = true;
     C.prototype.__zhRewardWarmPatched = true;
+    hookCommonRewardContentOpen(cc);
     var orig = C.prototype.OnOpen;
     if (typeof orig !== "function") return;
+    var origRelease = C.prototype.OnRelease;
+    if (typeof origRelease === "function") {
+      C.prototype.OnRelease = function () {
+        abortRewardPopWarm(this);
+        return origRelease.apply(this, arguments);
+      };
+    }
+    var origClose = C.prototype.OnClose;
+    if (typeof origClose === "function") {
+      C.prototype.OnClose = function () {
+        abortRewardPopWarm(this);
+        return origClose.apply(this, arguments);
+      };
+    }
     C.prototype.OnOpen = function (data) {
       var self = this;
       var list = (data && data.RewardList) || [];
-      if (!list.length || self.__zhRewardWarming) return orig.apply(this, arguments);
-      self.__zhRewardWarming = true;
-      var started = nowMs();
-      var pending = 0, proceeded = false, nodes = [];
-      var proceed = function () {
-        if (proceeded) return;
-        proceeded = true;
-        for (var j = 0; j < nodes.length; j++) {
-          try { if (nodes[j] && nodes[j].isValid) nodes[j].destroy(); } catch (e) {}
+      if (!self.node || !self.node.isValid || typeof self.SetItemSprite !== "function") {
+        return orig.apply(this, arguments);
+      }
+      abortRewardPopWarm(self);
+      hookCommonRewardContentOpen(cc);
+      if (!list.length) return orig.apply(this, arguments);
+      try {
+        var tip = self.node.getChildByName("LabTip@");
+        if (tip && tip.isValid) {
+          self.__zhLabTip = tip;
+          self.__zhLabTipWasActive = !!tip.active;
+          self.__zhLabTipPending = true;
+          tip.active = false;
         }
-        console.log("@@ CommonRewardPop warm: " + self.__zhWarmDone + "/" + self.__zhWarmTotal +
-          " icons in " + (nowMs() - started) + "ms");
-        try { orig.call(self, data); } catch (e) {}
+      } catch (e) {}
+      var started = nowMs();
+      var doneCount = 0;
+      var nodes = [];
+      var state = { aborted: false, proceeded: false, nodes: nodes, timer: 0 };
+      self.__zhWarmState = state;
+      var proceed = function (reason) {
+        if (state.aborted || state.proceeded) return;
+        state.proceeded = true;
+        if (self.__zhWarmState === state) self.__zhWarmState = null;
+        try { if (state.timer) nativeClearTimeout(state.timer); } catch (e) {}
+        state.timer = 0;
+        for (var j = 0; j < nodes.length; j++) {
+          try {
+            if (nodes[j] && nodes[j].isValid) {
+              nodes[j].active = false;
+              nodes[j].destroy();
+            }
+          } catch (e) {}
+        }
+        console.log("@@ CommonRewardPop warm: " + doneCount + "/" + self.__zhWarmTotal +
+          " icons in " + (nowMs() - started) + "ms (" + reason + ")");
+        if (!self.isValid || !self.node || !self.node.isValid) {
+          restoreRewardPopTip(self);
+          return;
+        }
+        try {
+          orig.call(self, data);
+          // Safety fallback: restore the close tip if CommonRewardContent never
+          // mounts (e.g. cancelled/failed prefab load).
+          if (self.__zhLabTipPending) {
+            if (self.__zhTipFallbackTimer) nativeClearTimeout(self.__zhTipFallbackTimer);
+            self.__zhTipFallbackTimer = nativeSetTimeout(function () {
+              self.__zhTipFallbackTimer = 0;
+              if (self.__zhLabTipPending) restoreRewardPopTip(self);
+            }, 1500);
+          }
+        } catch (e) {
+          restoreRewardPopTip(self);
+        }
+      };
+      var one = function () {
+        doneCount++;
+        if (self.__zhWarmState === state) self.__zhWarmDone = doneCount;
+        if (self.__zhWarmState === state && !state.aborted && !state.proceeded && doneCount >= self.__zhWarmTotal) {
+          proceed("ready");
+        }
       };
       self.__zhWarmDone = 0;
       self.__zhWarmTotal = list.length;
-      var timer = nativeSetTimeout(proceed, 750);
-      var one = function () {
-        self.__zhWarmDone++;
-      };
+      // Short safety timeout only as fallback when a texture request never
+      // invokes its callback; normal cache hits proceed immediately on ready.
+      state.timer = nativeSetTimeout(function () { proceed("timeout"); }, 400);
+      if (self.__zhWarmTotal <= 0) { proceed("empty"); return; }
+      var UIOpacity = getRewardUIOpacityClass(cc);
       for (var i = 0; i < list.length; i++) {
         (function (item, idx) {
           var itemId = item && (item.ItemId || item.itemId);
           if (!itemId) { one(); return; }
+          var itemDone = false;
+          var itemOne = function () {
+            if (itemDone) return;
+            itemDone = true;
+            one();
+          };
           try {
             var n = new cc.Node("__zhRewardWarm" + idx);
             n.parent = self.node;
             var sp = n.addComponent(cc.Sprite);
-            try { n.addComponent(cc.UIOpacity).opacity = 0; } catch (e) {}
-            n.setPosition(0, 0);
+            var hidden = false;
+            if (UIOpacity) {
+              try {
+                var op = n.addComponent(UIOpacity);
+                if (op) { op.opacity = 0; hidden = true; }
+              } catch (e) {}
+            }
+            if (!hidden) {
+              // Last-resort fallback when UIOpacity is unavailable: keep the
+              // warm sprite off-screen while still rendering it for upload.
+              try { n.setPosition(-99999, -99999, 0); } catch (e) {}
+            } else {
+              n.setPosition(0, 0);
+            }
             nodes.push(n);
-            pending++;
-            self.SetItemSprite(sp, itemId, 0, null, function () { one(); });
-          } catch (e) { one(); }
+            self.SetItemSprite(sp, itemId, 0, null, itemOne);
+          } catch (e) { itemOne(); }
         })(list[i], i);
       }
-      if (self.__zhWarmTotal <= 0) { nativeClearTimeout(timer); proceed(); }
     };
   }
 
