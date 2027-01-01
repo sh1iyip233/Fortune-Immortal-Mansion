@@ -928,11 +928,14 @@ function hSetupDownloaderEnv() {
 }
 
 function testHarnessFixes() {
-  // 0) Static: BUILD_TAG bumped to opt20 in harness.js and index.html
+  // 0) Static: BUILD_TAG bumped (>= opt21) in harness.js and index.html matches
   const harnessSrc = fs.readFileSync(HARNESS_PATH, "utf8");
   const indexSrc = fs.readFileSync(INDEX_PATH, "utf8");
-  check("harness.js BUILD_TAG is 4.6.3.0-opt20", /var BUILD_TAG = "4\.6\.3\.0-opt20";/.test(harnessSrc));
-  check("index.html loads harness.js?v=4.6.3.0-opt20", indexSrc.indexOf("harness.js?v=4.6.3.0-opt20") >= 0);
+  const buildTagMatch = /var BUILD_TAG = "(4\.6\.3\.0-opt(\d+))";/.exec(harnessSrc);
+  const buildTag = buildTagMatch ? buildTagMatch[1] : "";
+  const buildOpt = buildTagMatch ? Number(buildTagMatch[2]) : 0;
+  check("harness.js BUILD_TAG is bumped (>= 4.6.3.0-opt21, got " + (buildTag || "none") + ")", !!buildTag && buildOpt >= 21);
+  check("index.html loads harness.js?v=" + (buildTag || "<missing>"), !!buildTag && indexSrc.indexOf("harness.js?v=" + buildTag) >= 0);
 
   // 1) Mobile default safe policy + query overrides
   const mobileUA = "Mozilla/5.0 (Linux; Android 12; Pixel) AppleWebKit/537.36 Mobile Safari";

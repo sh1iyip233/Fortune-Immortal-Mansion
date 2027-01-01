@@ -1,6 +1,8 @@
 "use strict";
 /* 编队 / 战前布阵 / 战斗队列 / PVP 与关卡章节奖励 */
 
+const battleStage = require("./battle_stage");
+
 module.exports = function createBattleHandlers(api, C) {
   const store = C.store;
   const num = C.num;
@@ -717,6 +719,135 @@ module.exports = function createBattleHandlers(api, C) {
         }];
       },
 
+      CSBattleStageBattleBackgroundReq: function (ctx, body) {
+        const s = store.get();
+        const battleType = num(body && body.BattleTypeId, 1) || 1;
+        const b = battleStage.ensureBattle(s);
+        const stageId = num(body && body.BattleStageId) || num(b.stage, 1001) || 1001;
+        const reqIndex = num(body && body.ReqIndex);
+        const lookupBarrier = function (id) {
+          return (C.config && typeof C.config.barrierRow === "function")
+            ? C.config.barrierRow(id)
+            : (C.table("barrier_tbbarrier").find(function (r) { return num(r && r.id) === id; }) || null);
+        };
+        const row = lookupBarrier(stageId);
+        const prevPass = num(b.pass, 0);
+        let nextStage = 1001;
+        if (prevPass > 0) {
+          const passRow = lookupBarrier(prevPass);
+          nextStage = num(passRow && passRow.nextId) || (prevPass + 1);
+        }
+        const unlocked = !!row && stageId >= 1001 && stageId <= nextStage;
+        // 仅处理主线讨伐（main_stage=1）且已解锁的合法关卡；其他情况不推进/不污染状态，
+        // 返回 ErrorCode 0 + WinTeamId 2 让客户端 BattleAutoFight 体面 Stop。
+        if (battleType !== 1 || !unlocked) {
+          const fallbackBattle = {
+            Attacker: {
+              RoleID: num(s.player && s.player.roleId),
+              Name: (s.player && s.player.name) || "宗主",
+              Combat: Math.round(api.playerCombatScore(s)),
+              BattleFairyList: [],
+              QueueProps: typeof api.rolePropsObj === "function" ? api.rolePropsObj(s) : {}
+            },
+            Defender: { RoleID: 0, Name: "邪修", Combat: 1, BattleFairyList: [], QueueProps: {} },
+            RandomSeed: 1,
+            ReportUniqueId: "bg-stop-" + battleType + "-" + stageId + "-" + num(s.player && s.player.roleId),
+            MonsterGroupId: 0,
+            SceneId: 100,
+            BattleRound: 0,
+            SkillPause: false,
+            SceneBuffers: []
+          };
+          return [{
+            name: "SCBattleStageBattleBackgroundResp",
+            obj: {
+              resp: {
+                Battle: fallbackBattle,
+                WinTeamId: 2,
+                Details: {
+                  Attacker: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+                  Defender: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+                  FightTime: 0,
+                  comment: 0,
+                  cpPressInfo: 0,
+                  failreason: 0
+                },
+                Params: [],
+                Version: "4.6.3.0",
+                ErrorCode: 0,
+                BattleType: battleType,
+                BattleId: stageId
+              },
+              BattleStageId: stageId,
+              BattleTypeId: battleType,
+              ReqIndex: reqIndex,
+              BattleStageInfo: typeof api.battleStageObj === "function" ? api.battleStageObj(s) : {},
+              ErrorCode: 0
+            }
+          }];
+        }
+        const sim = buildSimulateBattle(s, stageId, battleType);
+        const details = typeof api.buildFightDetailsV2 === "function"
+          ? api.buildFightDetailsV2(s, sim.battle, {
+              win: sim.winTeamId === 1,
+              seed: 1,
+              reportId: sim.reportId,
+              battleType: battleType,
+              stageId: stageId,
+              monsterGroupId: sim.battle.MonsterGroupId
+            })
+          : {
+              Attacker: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+              Defender: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+              FightTime: 12,
+              comment: 0,
+              cpPressInfo: 0,
+              failreason: 0
+            };
+        if (sim.winTeamId === 1 && stageId > prevPass) {
+          const passNow = Date.now();
+          const wasStarted = battleStage.isHookStarted(s);
+          const prevStageId = num(b.stage, 1001) || 1001;
+          battleStage.advanceOnPass(s, {
+            wasStarted: wasStarted,
+            prevStageId: prevStageId,
+            passedStageId: stageId,
+            nextStageId: num(row && row.nextId) || (stageId + 1),
+            now: passNow
+          });
+          if (!Array.isArray(b.hookPassedIds[battleType])) b.hookPassedIds[battleType] = [];
+          if (b.hookPassedIds[battleType].indexOf(stageId) < 0) {
+            b.hookPassedIds[battleType].push(stageId);
+          }
+          if (!(num(b.hookStartTime[battleType], 0) > 0)) {
+            b.hookStartTime[battleType] = Date.now();
+          }
+          if (typeof api.evaluateTasks === "function") api.evaluateTasks(s);
+          store.save();
+        }
+        const resp = {
+          Battle: sim.battle,
+          WinTeamId: sim.winTeamId,
+          Details: details,
+          Params: [],
+          Version: "4.6.3.0",
+          ErrorCode: sim.errorCode,
+          BattleType: battleType,
+          BattleId: stageId
+        };
+        return [{
+          name: "SCBattleStageBattleBackgroundResp",
+          obj: {
+            resp: resp,
+            BattleStageId: stageId,
+            BattleTypeId: battleType,
+            ReqIndex: reqIndex,
+            BattleStageInfo: typeof api.battleStageObj === "function" ? api.battleStageObj(s) : {},
+            ErrorCode: sim.errorCode
+          }
+        }];
+      },
+
       CSGetBattleStageChapterRewardReq: function (ctx, body) {
         const s = store.get();
         const chapterId = num(body && body.ChapterId) || 1;
@@ -747,24 +878,66 @@ module.exports = function createBattleHandlers(api, C) {
       CSBattleStageGetPassedBattleRewardReq: function (ctx, body) {
         const s = store.get();
         const battleType = num(body && body.BattleTypeId, 1) || 1;
-        if (!s.battle) s.battle = { open: false, stage: 1001, pass: 0 };
-        if (!s.battle.passedRewarded || typeof s.battle.passedRewarded !== "object") s.battle.passedRewarded = {};
-        const pass = num(s.battle.pass);
-        const passedIds = [];
-        const rewards = [];
-        // 统计已通关关卡并按未领取的一次性奖励累计发放。
-        C.table("barrier_tbbarrier").forEach(function (r) {
-          const id = num(r.id);
-          if (id <= pass) {
-            passedIds.push(id);
-            const key = battleType + ":" + id;
-            if (!s.battle.passedRewarded[key]) {
-              s.battle.passedRewarded[key] = true;
-              const reward = C.pairListToItems(r.rewards || []);
-              C.grantItems(s, reward, rewards);
-            }
+        const b = battleStage.ensureBattle(s);
+        if (!b.passedRewarded || typeof b.passedRewarded !== "object" || Array.isArray(b.passedRewarded)) {
+          b.passedRewarded = {};
+        }
+        const rawPending = Array.isArray(b.hookPassedIds[battleType]) ? b.hookPassedIds[battleType] : [];
+        const seen = new Set();
+        const pendingIds = [];
+        rawPending.forEach(function (v) {
+          const id = Math.floor(num(v, 0));
+          if (id > 0 && !seen.has(id)) {
+            seen.add(id);
+            pendingIds.push(id);
           }
         });
+        pendingIds.sort(function (a, c) { return a - c; });
+
+        const claimedPassedIds = [];
+        const rewards = [];
+        let dirty = false;
+        if (pendingIds.length) {
+          const rowById = {};
+          if (battleType === 1) {
+            C.table("barrier_tbbarrier").forEach(function (r) {
+              const id = Math.floor(num(r && r.id, 0));
+              if (id > 0) rowById[id] = r;
+            });
+          }
+          pendingIds.forEach(function (id) {
+            const key = battleType + ":" + id;
+            if (b.passedRewarded[key]) return;
+            b.passedRewarded[key] = true;
+            claimedPassedIds.push(id);
+            if (battleType === 1 && rowById[id]) {
+              const reward = C.pairListToItems(rowById[id].rewards || []);
+              C.grantItems(s, reward, rewards);
+            }
+          });
+          dirty = true;
+        }
+
+        let totalFightTime = 0;
+        if (b.hookStartTime && typeof b.hookStartTime === "object") {
+          const startedAt = Math.floor(num(b.hookStartTime[battleType], 0));
+          if (startedAt > 0) {
+            if (claimedPassedIds.length > 0) {
+              const nowMs = Date.now();
+              const elapsed = nowMs > startedAt ? Math.floor(nowMs - startedAt) : 0;
+              totalFightTime = Math.max(0, Math.min(2147483647, elapsed));
+            }
+            delete b.hookStartTime[battleType];
+            dirty = true;
+          }
+        }
+
+        // 先清空待领队列再构造 BattleStageInfo，保证响应中的 PassedIds 不含已领关卡。
+        if (Object.prototype.hasOwnProperty.call(b.hookPassedIds, battleType)) {
+          delete b.hookPassedIds[battleType];
+          dirty = true;
+        }
+
         if (rewards.length) {
           // 合并重复道具，避免响应里出现大量同 ID 小项。
           const merged = {};
@@ -772,17 +945,19 @@ module.exports = function createBattleHandlers(api, C) {
           rewards.length = 0;
           Object.keys(merged).forEach(function (k) { rewards.push({ ItemId: Number(k), ItemNum: merged[k] }); });
           api.evaluateTasks(s);
-          store.save();
+          dirty = true;
         }
+        if (dirty) store.save();
+
         const info = typeof api.battleStageObj === "function" ? api.battleStageObj(s) : {};
         const out = [{
           name: "SCBattleStageGetPassedBattleRewardResp",
           obj: {
             BattleTypeId: battleType,
             BattleStageInfo: info,
-            PassedStageIds: { BattleStageId: passedIds },
+            PassedStageIds: { BattleStageId: claimedPassedIds },
             Rewards: rewards,
-            TotalFightTime: 0
+            TotalFightTime: totalFightTime
           }
         }];
         if (rewards.length) C.pushItems(s, out);

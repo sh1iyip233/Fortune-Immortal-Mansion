@@ -193,10 +193,21 @@ function run() {
   assert(passFrame.obj.BattleStageInfo.CurBattleStageId === 1002 && passFrame.obj.BattleStageInfo.PassBattleStageId === 1001, "pass 1-1 advances to 1002");
   assert(passFrame.obj.BattleStageInfo.BattleStageOfflineList.length === 0, "first clear starts with empty offline list");
   assert(passFrame.obj.BattleStageInfo.LastOfflineUpdate === passTime, "first clear initializes lastOfflineUpdate = pass time");
-  const passedIds1 = passFrame.obj.BattleStageInfo.PassedIds["1"] || passFrame.obj.BattleStageInfo.PassedIds[1];
-  assert(passedIds1 && passedIds1.BattleStageId.indexOf(1001) >= 0, "PassedIds map carries passed stage 1001");
+  assert(passFrame.obj.BattleStageInfo.PassedIds && Object.keys(passFrame.obj.BattleStageInfo.PassedIds).length === 0, "manual pass 1-1 keeps PassedIds empty");
+  assert(s2.battle.passedRewarded && s2.battle.passedRewarded["1:1001"] === true, "manual pass 1-1 marks passedRewarded to block duplicate hook reward");
+  assert(!s2.battle.hookPassedIds || !Object.keys(s2.battle.hookPassedIds).length, "manual pass 1-1 does not queue hookPassedIds");
   assert(s2.battle.lastOfflineUpdate === passTime && s2.battle.offlineList.length === 0 && s2.battle.open === true, "pass 1-1 persists hook state");
-  log("pass 1-1: starts hook at pass time, empty offline list, PassedIds/limit ok");
+  // Regression: requesting hook settlement after manual clear returns empty and never double-grants first-clear rewards.
+  const inv57AfterManual = Number(s2.items["57"]) || 0;
+  const inv80001AfterManual = Number(s2.items["80001"]) || 0;
+  frames = call(key2, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  resp = first(frames);
+  assert(Array.isArray(resp.PassedStageIds.BattleStageId) && resp.PassedStageIds.BattleStageId.length === 0, "settlement after manual pass returns empty PassedStageIds");
+  assert(Array.isArray(resp.Rewards) && resp.Rewards.length === 0, "settlement after manual pass returns empty Rewards (no double first-clear)");
+  assert(resp.TotalFightTime === 0, "settlement after manual pass returns TotalFightTime 0");
+  assert(resp.BattleStageInfo.PassedIds && Object.keys(resp.BattleStageInfo.PassedIds).length === 0, "settlement after manual pass keeps PassedIds empty");
+  assert((Number(s2.items["57"]) || 0) === inv57AfterManual && (Number(s2.items["80001"]) || 0) === inv80001AfterManual, "settlement after manual pass does not duplicate items");
+  log("pass 1-1: starts hook at pass time, empty offline list, PassedIds empty & no double first-clear reward");
 
   // ---------------------------------------------------------------------
   // 3) < 60s claim does not reset; accumulated 70s claim pays stage 1002
@@ -356,8 +367,32 @@ function run() {
   assert(resp.BattleStageInfo.BossStory.join(",") === "1001", "legacy BossStory preserved");
   assert(resp.BattleStageInfo.RewardedBossStageId.join(",") === "1001", "legacy RewardedBossStageId preserved");
   assert(resp.BattleStageInfo.ReceivedMaxChapterId === 1, "legacy ReceivedMaxChapterId preserved");
-  const legsPassed = resp.BattleStageInfo.PassedIds["1"] || resp.BattleStageInfo.PassedIds[1];
-  assert(legsPassed && legsPassed.BattleStageId.indexOf(1001) >= 0, "legacy PassedIds derived from pass");
+  assert(resp.BattleStageInfo.PassedIds && Object.keys(resp.BattleStageInfo.PassedIds).length === 0, "legacy save PassedIds is empty (does not derive from pass)");
+  // Legacy save with passedRewarded already set must also serialize PassedIds as {}.
+  const legacyRewUid = 950011;
+  const legacyRewKey = "u_" + legacyRewUid + "_s_1";
+  fs.writeFileSync(path.join(store.SAVES_DIR, legacyRewKey + ".json"), JSON.stringify({
+    version: 2,
+    createdAt: clock - 86400000,
+    lastLogin: clock - 3600000,
+    player: {
+      userId: legacyRewUid, roleId: legacyRewUid, serverId: 1, name: "老存档已领",
+      level: 1, realm: 1, combot: 0, createTime: clock - 86400000,
+      lastOffline: legacyPlayerOffline
+    },
+    battle: {
+      open: true, stage: 1002, pass: 1001,
+      passedRewarded: { "1:1001": true },
+      lastOfflineUpdate: legacyPlayerOffline, offlineList: []
+    }
+  }));
+  const sLegRew = store.runWithSave(legacyRewKey, function () {
+    return store.loadSave(legacyRewKey, { userId: legacyRewUid, serverId: 1 });
+  });
+  assert(sLegRew.battle.hookPassedIds && typeof sLegRew.battle.hookPassedIds === "object" && Object.keys(sLegRew.battle.hookPassedIds).length === 0, "legacy save initializes empty hookPassedIds");
+  frames = call(legacyRewKey, "CSBattleStageInfoReq", { RoleId: legacyRewUid });
+  resp = first(frames);
+  assert(resp.BattleStageInfo.PassedIds && Object.keys(resp.BattleStageInfo.PassedIds).length === 0, "legacy save with passedRewarded also serializes PassedIds empty");
   frames = call(legacyKey, "CSGetBattleStageOfflineRewardsReq", { RoleId: legacyUid });
   resp = first(frames);
   assert(resp.OfflineDuration === 120000, "legacy 2min OfflineDuration = 120000ms");
@@ -412,8 +447,7 @@ function run() {
     assert(info.BossStory.join(",") === "1001", label + " BossStory");
     assert(info.RewardedBossStageId.join(",") === "1001", label + " RewardedBossStageId");
     assert(info.ReceivedMaxChapterId === 1, label + " ReceivedMaxChapterId");
-    const pid = info.PassedIds["1"] || info.PassedIds[1];
-    assert(pid && pid.BattleStageId.indexOf(1001) >= 0, label + " PassedIds");
+    assert(info.PassedIds && typeof info.PassedIds === "object" && Object.keys(info.PassedIds).length === 0, label + " PassedIds empty");
   }
 
   frames = call(key7, "CSBattleStageInfoReq", { RoleId: 950010 });
@@ -446,6 +480,8 @@ function run() {
   frames = call(key7, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
   resp = first(frames);
   assertUnifiedInfo(resp.BattleStageInfo, "CSBattleStageGetPassedBattleRewardReq");
+  assert(Array.isArray(resp.PassedStageIds.BattleStageId) && resp.PassedStageIds.BattleStageId.length === 0, "CSBattleStageGetPassedBattleRewardReq empty claim PassedStageIds");
+  assert(Array.isArray(resp.Rewards) && resp.Rewards.length === 0, "CSBattleStageGetPassedBattleRewardReq empty claim Rewards");
 
   // Login push: fresh account CSLogin must include SCBattleStageInfoResp with
   // OfflineLimit 43200000 and stay encodable with SCLoginComplete last.
@@ -511,6 +547,182 @@ function run() {
   });
   const reBattle = findFrame(reFrames, "SCBattleStageInfoResp");
   assert(reBattle && reBattle.obj.OfflineLimit === LIMIT, "CSReLogin pushes SCBattleStageInfoResp with OfflineLimit 43200000");
+
+  // Regression: legacy saves (pass=1001, stage=1002, with or without passedRewarded)
+  // must push PassedIds={} on login so the client never enters the hook-reward popup loop.
+  [
+    { user: "leg_plain", label: "legacy login without passedRewarded", passedRewarded: null },
+    { user: "leg_rew", label: "legacy login with passedRewarded", passedRewarded: { "1:1001": true } }
+  ].forEach(function (tc) {
+    const regL = accounts.register({ username: tc.user, password: "test1234", nickname: "老号登录" });
+    assert(regL.status === 200 && regL.body && regL.body.ok === true, tc.label + " register");
+    const uidL = Number(regL.body.userId);
+    const saveKeyL = "u_" + uidL + "_s_1";
+    const saveObj = {
+      version: 2,
+      createdAt: clock - 86400000,
+      lastLogin: clock - 3600000,
+      player: {
+        userId: uidL, roleId: uidL, serverId: 1, name: "老号" + uidL,
+        level: 1, realm: 1, combot: 0, createTime: clock - 86400000,
+        lastOffline: clock - 60000
+      },
+      battle: {
+        open: true, stage: 1002, pass: 1001,
+        bossStory: [1001], rewardedBossStageIds: [1001], receivedMaxChapterId: 1,
+        lastOfflineUpdate: clock - 60000, offlineList: []
+      }
+    };
+    if (tc.passedRewarded) saveObj.battle.passedRewarded = tc.passedRewarded;
+    fs.writeFileSync(path.join(store.SAVES_DIR, saveKeyL + ".json"), JSON.stringify(saveObj));
+    const sessL = {
+      authed: true, userId: uidL, username: tc.user, nickname: "老号登录",
+      token: String(regL.body.token || ""), reLoginToken: "", serverId: 0, roleId: 0,
+      saveKey: null, sSerialId: 0, shopInfoPushes: 0
+    };
+    const ctxL = makeCtx({
+      ws: null, session: sessL,
+      isRoleOnline: function () { return false; },
+      pushToRole: function () { return 0; },
+      pushToAll: function () { return 0; },
+      kickUserSessions: function () {}
+    });
+    const framesL = handlers.handle(ctxL, {
+      name: "CSLogin",
+      body: { ServerId: 1, UserId: uidL, RoleId: 0, ClientTS: clock, ClientPlatform: "windows" },
+      msgId: proto.idByName("CSLogin"),
+      cSerialId: 1
+    });
+    framesL.forEach(function (f) {
+      const buf = proto.encodeMessage(f.name, f.obj || {});
+      const back = proto.decodeMessage(f.name, buf);
+      assert(back && typeof back === "object", tc.label + " frame " + f.name + " decode failed");
+    });
+    const bfL = findFrame(framesL, "SCBattleStageInfoResp");
+    assert(bfL, tc.label + " pushes SCBattleStageInfoResp");
+    assert(bfL.obj.BattleStageInfo.CurBattleStageId === 1002 && bfL.obj.BattleStageInfo.PassBattleStageId === 1001, tc.label + " keeps progress 1002/1001");
+    assert(bfL.obj.BattleStageInfo.PassedIds && Object.keys(bfL.obj.BattleStageInfo.PassedIds).length === 0, tc.label + " PassedIds is {}");
+  });
+
+  // ---------------------------------------------------------------------
+  // 8) Hook background battle (CSBattleStageBattleBackgroundReq) + settlement.
+  // ---------------------------------------------------------------------
+  const key8 = newRole(950020, "托管自动战斗");
+  const s8 = store.runWithSave(key8, function () { return store.get(); });
+
+  // Defeat: fresh role cannot beat stage 1001 (defender 120000 > starter 2650).
+  frames = call(key8, "CSBattleStageBattleBackgroundReq", { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 1 });
+  const bgLose = first(frames);
+  assert(bgLose.ErrorCode === 0, "background defeat returns ErrorCode 0");
+  assert(bgLose.resp && bgLose.resp.WinTeamId === 2, "background defeat sets resp.WinTeamId = 2");
+  assert(bgLose.BattleStageId === 1001 && bgLose.BattleTypeId === 1, "background defeat echoes stage/type id");
+  assert(bgLose.BattleStageInfo.CurBattleStageId === 1001 && bgLose.BattleStageInfo.PassBattleStageId === 0, "background defeat does not advance stage/pass");
+  assert(bgLose.BattleStageInfo.PassedIds && Object.keys(bgLose.BattleStageInfo.PassedIds).length === 0, "background defeat keeps PassedIds empty");
+
+  // Boost combat so background battle wins stages 1001 and 1002.
+  store.runWithSave(key8, function () {
+    const st = store.get();
+    st.fairies = [0, 1, 2, 3, 4].map(function () {
+      return { cfgId: 81000, level: 33, star: 10, starStage: 10, realm: 33, honorLvl: 10, talentUsedTokens: 5000 };
+    });
+  });
+
+  // Regression: invalid / out-of-range / non-main_stage background requests must not mutate state
+  // and must return ErrorCode=0 + resp.WinTeamId=2 so client BattleAutoFight stops cleanly.
+  [
+    { label: "nonexistent stage 999999", body: { RoleId: 950020, BattleTypeId: 1, BattleStageId: 999999, ReqIndex: 11 } },
+    { label: "skip ahead stage 1005 from 1-1", body: { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1005, ReqIndex: 12 } },
+    { label: "invalid stage 999", body: { RoleId: 950020, BattleTypeId: 1, BattleStageId: 999, ReqIndex: 13 } },
+    { label: "non-main_stage type 6", body: { RoleId: 950020, BattleTypeId: 6, BattleStageId: 10001, ReqIndex: 14 } }
+  ].forEach(function (tc) {
+    frames = call(key8, "CSBattleStageBattleBackgroundReq", tc.body);
+    const rj = first(frames);
+    assert(rj.ErrorCode === 0 && rj.resp && rj.resp.WinTeamId === 2, tc.label + " returns ErrorCode 0 + WinTeamId 2");
+    assert(rj.BattleStageInfo.CurBattleStageId === 1001 && rj.BattleStageInfo.PassBattleStageId === 0, tc.label + " does not advance progress");
+    assert(rj.BattleStageInfo.PassedIds && Object.keys(rj.BattleStageInfo.PassedIds).length === 0, tc.label + " keeps PassedIds empty");
+    assert(!s8.battle.hookPassedIds["1"] && !s8.battle.hookStartTime["1"], tc.label + " does not write main_stage hook queues");
+    assert(!s8.battle.hookPassedIds["6"] && !s8.battle.hookStartTime["6"], tc.label + " does not write non-main_stage hook queues");
+  });
+
+  frames = call(key8, "CSBattleStageBattleBackgroundReq", { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 2 });
+  let bgWin = first(frames);
+  assert(bgWin.ErrorCode === 0 && bgWin.resp && bgWin.resp.WinTeamId === 1, "background win returns ErrorCode 0 + WinTeamId 1");
+  assert(bgWin.BattleStageId === 1001 && bgWin.BattleTypeId === 1, "background win echoes stage/type id");
+  assert(bgWin.BattleStageInfo.CurBattleStageId === 1002 && bgWin.BattleStageInfo.PassBattleStageId === 1001, "background win advances 1001 -> 1002");
+  const bgPassed1 = bgWin.BattleStageInfo.PassedIds["1"] || bgWin.BattleStageInfo.PassedIds[1];
+  assert(bgPassed1 && bgPassed1.BattleStageId.indexOf(1001) >= 0, "background win records 1001 in PassedIds[1]");
+  assert(Array.isArray(s8.battle.hookPassedIds["1"]) && s8.battle.hookPassedIds["1"].indexOf(1001) >= 0, "background win stores 1001 in hookPassedIds[1]");
+  assert(Number(s8.battle.hookStartTime["1"]) > 0, "background win sets hookStartTime[1]");
+
+  // Duplicate background pass for same stage does not duplicate hookPassedIds entry.
+  frames = call(key8, "CSBattleStageBattleBackgroundReq", { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 3 });
+  assert(s8.battle.hookPassedIds["1"].filter(function (x) { return x === 1001; }).length === 1, "hookPassedIds dedupes repeated stage id");
+
+  // Advance clock 12s, then also win 1002.
+  advance(12000);
+  frames = call(key8, "CSBattleStageBattleBackgroundReq", { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1002, ReqIndex: 4 });
+  bgWin = first(frames);
+  assert(bgWin.ErrorCode === 0 && bgWin.resp.WinTeamId === 1, "background win 1002 succeeds");
+  assert(bgWin.BattleStageInfo.CurBattleStageId === 1003 && bgWin.BattleStageInfo.PassBattleStageId === 1002, "background win advances 1002 -> 1003");
+  const bgPassed2 = bgWin.BattleStageInfo.PassedIds["1"] || bgWin.BattleStageInfo.PassedIds[1];
+  assert(bgPassed2 && bgPassed2.BattleStageId.indexOf(1001) >= 0 && bgPassed2.BattleStageId.indexOf(1002) >= 0, "PassedIds[1] accumulates hook pending stages");
+
+  // Claim hook rewards: returns claimed ids, rewards, TotalFightTime, and response PassedIds is cleared.
+  const inv57BeforeHook = Number(s8.items["57"]) || 0;
+  advance(3000); // total elapsed since hookStartTime = 15000ms
+  frames = call(key8, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  let claim = first(frames);
+  assert(claim.BattleTypeId === 1, "hook claim BattleTypeId 1");
+  assert(claim.PassedStageIds && Array.isArray(claim.PassedStageIds.BattleStageId), "hook claim PassedStageIds present");
+  assert(claim.PassedStageIds.BattleStageId.join(",") === "1001,1002", "hook claim returns sorted claimed stage ids (got " + claim.PassedStageIds.BattleStageId.join(",") + ")");
+  const r1001 = config.pairsToItems(config.barrierRow(1001).rewards);
+  const r1002 = config.pairsToItems(config.barrierRow(1002).rewards);
+  const exp57 = r1001.find(function (x) { return x.ItemId === 57; }).ItemNum + r1002.find(function (x) { return x.ItemId === 57; }).ItemNum;
+  assert(rewardNum(claim.Rewards, 57) === exp57, "hook claim rewards sum barrier 1001+1002 rewards (57 x " + exp57 + ")");
+  assert(claim.TotalFightTime === 15000, "hook claim TotalFightTime = elapsed ms (15000, got " + claim.TotalFightTime + ")");
+  assert(claim.BattleStageInfo.PassedIds && Object.keys(claim.BattleStageInfo.PassedIds).length === 0, "hook claim response BattleStageInfo.PassedIds cleared");
+  assert(!s8.battle.hookPassedIds["1"], "hookPassedIds[1] deleted after claim");
+  assert(!s8.battle.hookStartTime["1"], "hookStartTime[1] deleted after claim");
+  assert(s8.battle.passedRewarded["1:1001"] === true && s8.battle.passedRewarded["1:1002"] === true, "hook claim marks passedRewarded for claimed stages");
+  assert((Number(s8.items["57"]) || 0) - inv57BeforeHook === exp57, "hook claim items granted to inventory");
+  assert(!!findFrame(frames, "SCItemListResp"), "hook claim with rewards pushes SCItemListResp");
+
+  // Second claim returns empty rewards/ids/time and does not duplicate items.
+  const inv57AfterHook = Number(s8.items["57"]) || 0;
+  frames = call(key8, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  claim = first(frames);
+  assert(Array.isArray(claim.PassedStageIds.BattleStageId) && claim.PassedStageIds.BattleStageId.length === 0, "second hook claim returns empty PassedStageIds");
+  assert(Array.isArray(claim.Rewards) && claim.Rewards.length === 0, "second hook claim returns empty Rewards");
+  assert(claim.TotalFightTime === 0, "second hook claim returns TotalFightTime 0");
+  assert(claim.BattleStageInfo.PassedIds && Object.keys(claim.BattleStageInfo.PassedIds).length === 0, "second hook claim keeps PassedIds empty");
+  assert((Number(s8.items["57"]) || 0) === inv57AfterHook, "second hook claim does not duplicate items");
+
+  // Regression: replaying an already claimed stage via background request must not revive PassedIds or hookStartTime.
+  frames = call(key8, "CSBattleStageBattleBackgroundReq", { RoleId: 950020, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 5 });
+  const bgReplay = first(frames);
+  assert(bgReplay.ErrorCode === 0 && bgReplay.resp && bgReplay.resp.WinTeamId === 1, "replay background 1001 returns WinTeamId 1 without error");
+  assert(bgReplay.BattleStageInfo.CurBattleStageId === 1003 && bgReplay.BattleStageInfo.PassBattleStageId === 1002, "replay background 1001 does not move progress backwards");
+  assert(bgReplay.BattleStageInfo.PassedIds && Object.keys(bgReplay.BattleStageInfo.PassedIds).length === 0, "replay background 1001 does not revive PassedIds");
+  assert(!s8.battle.hookPassedIds["1"] && !s8.battle.hookStartTime["1"], "replay background 1001 does not write hook queues");
+  frames = call(key8, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  claim = first(frames);
+  assert((claim.PassedStageIds.BattleStageId || []).length === 0 && (claim.Rewards || []).length === 0 && claim.TotalFightTime === 0, "settlement after replay background 1001 is empty with TotalFightTime 0");
+  assert(Object.keys(claim.BattleStageInfo.PassedIds || {}).length === 0, "settlement after replay keeps PassedIds empty");
+
+  // Regression: TotalFightTime clamps to int32 max (2147483647) and survives protobuf roundtrip non-negative.
+  store.runWithSave(key8, function () {
+    const st = store.get();
+    st.battle.hookPassedIds = { "1": [1003] };
+    st.battle.hookStartTime = { "1": clock - 3000000000 };
+    st.battle.pass = 1002;
+    st.battle.stage = 1003;
+  });
+  frames = call(key8, "CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  claim = first(frames);
+  assert(claim.PassedStageIds.BattleStageId.join(",") === "1003", "overflow test claims stage 1003");
+  assert(claim.TotalFightTime === 2147483647, "TotalFightTime clamps to int32 max 2147483647 (got " + claim.TotalFightTime + ")");
+  assert(Object.keys(claim.BattleStageInfo.PassedIds || {}).length === 0, "overflow test clears PassedIds");
+  log("background battle hook pass/claim/clear/idempotency/validation/overflow regression ok");
 
   // Sanity: shared module constant matches the 12h millisecond contract.
   assert(battleStage.OFFLINE_LIMIT_MS === 43200000, "battle_stage.OFFLINE_LIMIT_MS === 43200000");

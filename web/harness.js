@@ -581,7 +581,7 @@
   };
 
   // Stable build tag lets mobile browsers cache JS subpackages + V8 bytecode across reloads.
-  var BUILD_TAG = "4.6.3.0-opt20";
+  var BUILD_TAG = "4.6.3.0-opt21";
 
   var isMobileDevice = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || "") ||
     !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);

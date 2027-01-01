@@ -13158,6 +13158,8 @@ const explicit = {
           nextStageId: Number(b.row.nextId) || (stageId + 1),
           now: passNow
         });
+        if (!s.battle.passedRewarded || typeof s.battle.passedRewarded !== "object") s.battle.passedRewarded = {};
+        s.battle.passedRewarded["1:" + stageId] = true;
         config.pairsToItems(b.row.rewards).forEach(function (it) {
           addItem(s, it.ItemId, it.ItemNum);
           rewards.push(it);
@@ -13348,6 +13350,8 @@ const explicit = {
         nextStageId: row && Number(row.nextId) ? Number(row.nextId) : passed + 1,
         now: Date.now()
       });
+      if (!s.battle.passedRewarded || typeof s.battle.passedRewarded !== "object") s.battle.passedRewarded = {};
+      s.battle.passedRewarded["1:" + passed] = true;
       rewards = config.pairsToItems(row && row.rewards);
       rewards.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
       s.battle.pending = null;

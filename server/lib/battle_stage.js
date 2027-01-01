@@ -41,6 +41,37 @@ function ensureBattle(s) {
   if (!Array.isArray(b.offlineList)) b.offlineList = [];
   if (!Array.isArray(b.bossStory)) b.bossStory = [];
   if (!Array.isArray(b.rewardedBossStageIds)) b.rewardedBossStageIds = [];
+  if (!b.hookPassedIds || typeof b.hookPassedIds !== "object" || Array.isArray(b.hookPassedIds)) {
+    b.hookPassedIds = {};
+  }
+  Object.keys(b.hookPassedIds).forEach(function (btKey) {
+    const bt = Math.floor(num(btKey, 0));
+    const raw = b.hookPassedIds[btKey];
+    if (!(bt > 0) || !Array.isArray(raw)) {
+      delete b.hookPassedIds[btKey];
+      return;
+    }
+    const seen = new Set();
+    const cleaned = [];
+    raw.forEach(function (v) {
+      const id = Math.floor(num(v, 0));
+      if (id > 0 && !seen.has(id)) {
+        seen.add(id);
+        cleaned.push(id);
+      }
+    });
+    if (cleaned.length) b.hookPassedIds[btKey] = cleaned;
+    else delete b.hookPassedIds[btKey];
+  });
+  if (!b.hookStartTime || typeof b.hookStartTime !== "object" || Array.isArray(b.hookStartTime)) {
+    b.hookStartTime = {};
+  }
+  Object.keys(b.hookStartTime).forEach(function (btKey) {
+    const bt = Math.floor(num(btKey, 0));
+    const ts = Math.floor(num(b.hookStartTime[btKey], 0));
+    if (!(bt > 0) || !(ts > 0)) delete b.hookStartTime[btKey];
+    else b.hookStartTime[btKey] = ts;
+  });
   return b;
 }
 
@@ -150,23 +181,6 @@ function advanceOnPass(s, opts) {
   b.offlineList = clampOfflineList(sanitizeOfflineList(carriedList), OFFLINE_LIMIT_MS);
   b.lastOfflineUpdate = now;
   return b;
-}
-
-let barrierIdsCache = null;
-
-function barrierIds() {
-  if (!barrierIdsCache) {
-    try {
-      const rows = config.rawTable("barrier_tbbarrier");
-      barrierIdsCache = (Array.isArray(rows) ? rows : [])
-        .map(function (r) { return Math.floor(num(r && r.id, 0)); })
-        .filter(function (id) { return id > 0; })
-        .sort(function (a, b) { return a - b; });
-    } catch (e) {
-      barrierIdsCache = [];
-    }
-  }
-  return barrierIdsCache;
 }
 
 function barrierRow(stageId) {
@@ -320,10 +334,13 @@ function buildInfo(s, now) {
   const lastUpdate = started ? Math.floor(num(b.lastOfflineUpdate, ts)) : ts;
   const pass = Math.floor(num(b.pass, 0));
   const passedIds = {};
-  if (pass > 0) {
-    const ids = barrierIds().filter(function (id) { return id <= pass; });
-    if (ids.length) passedIds[1] = { BattleStageId: ids };
-  }
+  Object.keys(b.hookPassedIds || {}).forEach(function (btKey) {
+    const bt = Math.floor(num(btKey, 0));
+    const list = b.hookPassedIds[btKey];
+    if (bt > 0 && Array.isArray(list) && list.length) {
+      passedIds[bt] = { BattleStageId: list.slice() };
+    }
+  });
   return {
     CurBattleStageId: Math.floor(num(b.stage, 1001)) || 1001,
     BattleStageOfflineList: offlineList,

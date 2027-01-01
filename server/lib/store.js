@@ -403,7 +403,7 @@ function defaults(opts) {
     mine: defaultMine(now),
     chapterId: START_CHAPTER_ID,
     chapterReceived: {},
-    battle: { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [] },
+    battle: { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [], hookPassedIds: {}, hookStartTime: {} },
     shopBought: {},
     shopRefresh: {},
     delegation: { infos: [] },
@@ -643,10 +643,16 @@ function normalizeState(state, opts) {
   if (!state.chapterId) state.chapterId = START_CHAPTER_ID;
   if (!state.chapterReceived || typeof state.chapterReceived !== "object") state.chapterReceived = {};
   if (!state.battle || typeof state.battle !== "object") {
-    state.battle = { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [] };
+    state.battle = { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [], hookPassedIds: {}, hookStartTime: {} };
   }
   if (Number(state.battle.stage) < 1001) state.battle.stage = 1001;
   if (Number(state.battle.pass) < 1001) state.battle.pass = 0;
+  if (!state.battle.hookPassedIds || typeof state.battle.hookPassedIds !== "object" || Array.isArray(state.battle.hookPassedIds)) {
+    state.battle.hookPassedIds = {};
+  }
+  if (!state.battle.hookStartTime || typeof state.battle.hookStartTime !== "object" || Array.isArray(state.battle.hookStartTime)) {
+    state.battle.hookStartTime = {};
+  }
   battleStage.normalizeOfflineState(state, now);
 
   if (!state.shopBought || typeof state.shopBought !== "object") state.shopBought = {};

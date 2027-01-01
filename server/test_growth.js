@@ -477,6 +477,10 @@ store.runWithSave(saveKey, function () {
   const fightFrame = find(r, "SCFightResultRespV2");
   const passFrame = find(r, "SCBattleStagePassResp");
   assert(fightFrame && passFrame, "fight check win frames");
+  assert(passFrame.obj.BattleStageInfo && passFrame.obj.BattleStageInfo.PassedIds && Object.keys(passFrame.obj.BattleStageInfo.PassedIds).length === 0, "manual pass 1-1 keeps PassedIds empty");
+  assert(s.battle.passedRewarded && s.battle.passedRewarded["1:1001"] === true, "manual pass 1-1 sets passedRewarded");
+  r = call("CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  assert((first(r).PassedStageIds.BattleStageId || []).length === 0 && (first(r).Rewards || []).length === 0 && Object.keys(first(r).BattleStageInfo.PassedIds || {}).length === 0, "hook settlement after manual pass returns empty and does not double-grant");
   assert(Number(fightFrame.obj.Battle.Defender.MainCityLv) >= 1 && Number(fightFrame.obj.Battle.Defender.MainCityLv) <= 50, "fight result defender MainCityLv must be valid");
   assert(Number(passFrame.obj.BattleResult) === 1 && Number(passFrame.obj.BattleTypeId) === 1, "fight check win result/type");
   function assertSettlementDetails(det, label) {
@@ -537,12 +541,34 @@ store.runWithSave(saveKey, function () {
   if (origBattle) s.battle = origBattle; else s.battle = { open: true, stage: 1001, pass: 0 };
   r = call("CSBattleStageSimulateBattleReq", { RoleId: s.player.roleId, BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 1 });
   assertSettlementDetails(first(r).resp.Details, "simulate battle details");
-  log("讨伐结算 Details（胜/负/MVP字段/重打/战报/模拟战）");
+  // 托管后台战斗：战败不推进，胜利推进并写入 hookPassedIds/PassedIds
+  s.battle = { open: true, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [], hookPassedIds: {}, hookStartTime: {} };
+  r = call("CSBattleStageBattleBackgroundReq", { RoleId: s.player.roleId, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 1 });
+  const bgDefeat = first(r);
+  assert(bgDefeat.ErrorCode === 0 && bgDefeat.resp && Number(bgDefeat.resp.WinTeamId) === 2, "background battle defeat returns WinTeamId=2");
+  assert(Number(bgDefeat.BattleStageInfo.PassBattleStageId) === 0 && Object.keys(bgDefeat.BattleStageInfo.PassedIds || {}).length === 0, "background battle defeat does not advance or queue PassedIds");
+  // 提升战力使后台战斗胜利
+  const savedFairies = JSON.parse(JSON.stringify(s.fairies || []));
+  s.fairies = [0, 1, 2, 3, 4].map(function () { return { cfgId: 81000, level: 33, star: 10, starStage: 10, realm: 33, honorLvl: 10, talentUsedTokens: 5000 }; });
+  r = call("CSBattleStageBattleBackgroundReq", { RoleId: s.player.roleId, BattleTypeId: 1, BattleStageId: 1001, ReqIndex: 2 });
+  const bgWin = first(r);
+  assert(bgWin.ErrorCode === 0 && bgWin.resp && Number(bgWin.resp.WinTeamId) === 1, "background battle win returns WinTeamId=1");
+  assert(Number(bgWin.BattleStageInfo.CurBattleStageId) === 1002 && Number(bgWin.BattleStageInfo.PassBattleStageId) === 1001, "background battle win advances 1001 -> 1002");
+  assert((bgWin.BattleStageInfo.PassedIds["1"] || bgWin.BattleStageInfo.PassedIds[1] || {}).BattleStageId.indexOf(1001) >= 0, "background battle win records PassedIds[1]");
+  s.fairies = savedFairies;
+  log("讨伐结算 Details（胜/负/MVP字段/重打/战报/模拟战/托管后台战斗）");
   s.battle.pass = 1010;
+  s.battle.hookPassedIds = { "1": [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010] };
+  s.battle.hookStartTime = { "1": Date.now() - 15000 };
   r = call("CSGetBattleStageChapterRewardReq", { ChapterId: 1 });
   assert(first(r).Rewards.length > 0, "chapter reward");
   r = call("CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
-  assert(first(r).PassedStageIds.BattleStageId.length >= 10, "passed battle reward");
+  const passedClaim = first(r);
+  assert(passedClaim.PassedStageIds.BattleStageId.length >= 10, "passed battle reward");
+  assert(passedClaim.Rewards.length > 0 && passedClaim.TotalFightTime > 0, "passed battle reward grants items and TotalFightTime");
+  assert(Object.keys(passedClaim.BattleStageInfo.PassedIds || {}).length === 0, "passed battle claim clears PassedIds in response");
+  r = call("CSBattleStageGetPassedBattleRewardReq", { BattleTypeId: 1 });
+  assert((first(r).PassedStageIds.BattleStageId || []).length === 0 && (first(r).Rewards || []).length === 0 && first(r).TotalFightTime === 0, "second passed battle claim is empty");
   log("布阵/战斗队列/PVP/模拟战/章节与通关奖励");
 
   // ================= 装备 / 法宝 / 至宝 =================
