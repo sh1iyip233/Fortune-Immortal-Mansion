@@ -16,6 +16,8 @@ const { spawn, spawnSync } = require("child_process");
 const WEB_DIR = path.resolve(__dirname, "..", "web");
 const SERVE_PATH = path.join(WEB_DIR, "serve.js");
 const AUTH_PATH = path.join(WEB_DIR, "auth.js");
+const HARNESS_PATH = path.join(WEB_DIR, "harness.js");
+const INDEX_PATH = path.join(WEB_DIR, "index.html");
 const SAMPLE_PATH = SERVE_PATH;
 
 let passed = 0;
@@ -146,7 +148,7 @@ function parseJson(buf) {
 }
 
 async function testSyntax() {
-  for (const file of [SERVE_PATH, AUTH_PATH, __filename]) {
+  for (const file of [SERVE_PATH, AUTH_PATH, HARNESS_PATH, __filename]) {
     const r = spawnSync(process.execPath, ["-c", file], { encoding: "utf8" });
     eq("node -c " + path.basename(file) + " exits 0", r.status, 0);
     if (r.status !== 0) console.error(r.stderr || r.stdout);
@@ -559,10 +561,661 @@ async function testAuthResolution() {
   eq("runtime apiBase only: wsPort derives from apiBase port", scRuntimeOnlyApi.window.__zhAuthGetRuntimeConfig().wsPort, 16666);
 }
 
+// =====================================================================
+// Browser harness (web/harness.js) regression checks in a Node VM stub:
+//   - mobile default safe texture policy (no RGB565 / scaleCanvas rewrite)
+//   - WebGL texture hook error rollback + session fuse
+//   - ?astc=0 extension masking + compressedTexImage2D diagnostics
+//   - LobbyMapBgLoader auto-bundle load, per-tile retry, partial tolerance,
+//     background backfill, empty-ground self-heal, ReleaseBg reset
+//   - LobbyMapNewView culling guard + read-only diagnostics
+// =====================================================================
+
+function hCreateClock() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  function setTimeoutFn(fn, ms) {
+    const t = { id: ++seq, at: now + (Number(ms) || 0), fn: fn, cleared: false };
+    timers.set(t.id, t);
+    return t.id;
+  }
+  function clearTimeoutFn(id) {
+    const t = timers.get(id);
+    if (t) { t.cleared = true; timers.delete(id); }
+  }
+  function advance(ms) {
+    const target = now + ms;
+    let guard = 0;
+    while (guard++ < 10000) {
+      let next = null;
+      for (const t of timers.values()) {
+        if (t.cleared) continue;
+        if (t.at <= target && (!next || t.at < next.at || (t.at === next.at && t.id < next.id))) next = t;
+      }
+      if (!next) break;
+      timers.delete(next.id);
+      now = Math.max(now, next.at);
+      try { next.fn(); } catch (e) { /* harness background ticks are isolated */ }
+    }
+    now = target;
+  }
+  return { setTimeout: setTimeoutFn, clearTimeout: clearTimeoutFn, setInterval: function () { return 0; }, clearInterval: function () {}, advance: advance, now: function () { return now; } };
+}
+
+function hCreateMockGL(opts) {
+  opts = opts || {};
+  return {
+    TEXTURE_2D: 3553, TEXTURE_CUBE_MAP: 34067, TEXTURE0: 33984,
+    RGBA: 6408, RGB: 6407, UNSIGNED_BYTE: 5121, UNSIGNED_SHORT_5_6_5: 33635,
+    _extensions: opts.astc === false ? { OES_vertex_array_object: {} } : {
+      WEBGL_compressed_texture_astc: { COMPRESSED_RGBA_ASTC_6x6_KHR: 0x93B4 },
+      OES_vertex_array_object: {}
+    },
+    _nextError: 0, _getErrorCalls: 0, _calls: [],
+    _failRgb565: !!opts.failRgb565, _throwRgb565: !!opts.throwRgb565,
+    _compressedErrorOnce: opts.compressedErrorOnce || 0,
+    getExtension: function (name) { return this._extensions[name] || null; },
+    getSupportedExtensions: function () { return Object.keys(this._extensions); },
+    getError: function () {
+      this._getErrorCalls++;
+      const e = this._nextError || 0;
+      this._nextError = 0;
+      return e;
+    },
+    activeTexture: function () {}, bindTexture: function () {}, deleteTexture: function () {},
+    texImage2D: function () {
+      const args = Array.prototype.slice.call(arguments);
+      this._calls.push({ method: "texImage2D", args: args });
+      const is565 = args[2] === this.RGB || args[4] === this.UNSIGNED_SHORT_5_6_5;
+      if (is565 && this._failRgb565) {
+        if (this._throwRgb565) throw new Error("simulated rgb565 texImage2D throw");
+        this._nextError = 0x0502;
+      }
+    },
+    texSubImage2D: function () {
+      this._calls.push({ method: "texSubImage2D", args: Array.prototype.slice.call(arguments) });
+    },
+    compressedTexImage2D: function () {
+      this._calls.push({ method: "compressedTexImage2D", args: Array.prototype.slice.call(arguments) });
+      if (this._compressedErrorOnce > 0) {
+        this._compressedErrorOnce--;
+        this._nextError = 0x0502;
+      }
+    }
+  };
+}
+
+function hMakeEl(tag, gl) {
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    style: { setProperty: function () {}, removeProperty: function () {} },
+    dataset: {}, children: [], classList: { add: function () {}, remove: function () {}, toggle: function () {}, contains: function () { return false; } },
+    className: "", id: "", textContent: "", innerHTML: "", value: "", src: "", currentSrc: "", href: "", title: "", disabled: false,
+    clientWidth: 720, clientHeight: 1280, width: 720, height: 1280, complete: true, naturalWidth: 0, naturalHeight: 0, parentNode: null,
+    addEventListener: function () {}, removeEventListener: function () {},
+    appendChild: function (c) { this.children.push(c); if (c) c.parentNode = this; return c; },
+    removeChild: function (c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); },
+    insertBefore: function (c) { this.children.unshift(c); return c; },
+    setAttribute: function () {}, getAttribute: function () { return null; }, removeAttribute: function () {},
+    querySelector: function () { return null; }, querySelectorAll: function () { return []; },
+    getBoundingClientRect: function () { return { left: 0, top: 0, width: 720, height: 1280, right: 720, bottom: 1280 }; },
+    focus: function () {}, blur: function () {}, click: function () {}, remove: function () {}, contains: function () { return false; }, closest: function () { return null; }
+  };
+  if (String(tag).toLowerCase() === "canvas") {
+    el.getContext = function (type) {
+      if (type === "webgl" || type === "webgl2" || type === "experimental-webgl") return gl;
+      if (type === "2d") return { imageSmoothingEnabled: true, imageSmoothingQuality: "medium", clearRect: function () {}, fillRect: function () {}, drawImage: function () {} };
+      return null;
+    };
+  }
+  return el;
+}
+
+function hCreateEnv(opts) {
+  opts = opts || {};
+  const clock = hCreateClock();
+  const gl = opts.gl || hCreateMockGL(opts.glOpts || {});
+  const doc = {
+    hidden: false, readyState: "complete", body: hMakeEl("body", gl), head: hMakeEl("head", gl), documentElement: hMakeEl("html", gl),
+    getElementById: function () { return null; }, querySelector: function () { return null; }, querySelectorAll: function () { return []; },
+    createElement: function (tag) { return hMakeEl(tag, gl); },
+    addEventListener: function () {}, removeEventListener: function () {}, execCommand: function () { return false; }, fonts: { add: function () {} }
+  };
+  const storeMap = new Map();
+  const storage = {
+    getItem: function (k) { return storeMap.has(k) ? storeMap.get(k) : null; },
+    setItem: function (k, v) { storeMap.set(String(k), String(v)); },
+    removeItem: function (k) { storeMap.delete(k); }, clear: function () { storeMap.clear(); }
+  };
+  function FakeImage() {
+    this.complete = true; this.naturalWidth = 512; this.naturalHeight = 440;
+    this.width = 512; this.height = 440; this.src = ""; this.currentSrc = "";
+  }
+  FakeImage.prototype.setAttribute = function (k, v) { this[k] = v; };
+  FakeImage.prototype.removeAttribute = function (k) { delete this[k]; };
+  FakeImage.prototype.addEventListener = function () {};
+  FakeImage.prototype.removeEventListener = function () {};
+  const quietConsole = { log: function () {}, warn: function () {}, error: function () {}, info: function () {}, debug: function () {} };
+  const sandbox = {
+    console: opts.console || quietConsole,
+    Promise: Promise, URL: URL, URLSearchParams: URLSearchParams, TextEncoder: TextEncoder, TextDecoder: TextDecoder, AbortController: AbortController,
+    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, setInterval: clock.setInterval, clearInterval: clock.clearInterval,
+    performance: { now: function () { return clock.now(); } },
+    document: doc,
+    location: {
+      hostname: "127.0.0.1", search: opts.search || "",
+      href: "http://127.0.0.1:8088/" + (opts.search || ""),
+      origin: "http://127.0.0.1:8088", protocol: "http:", pathname: "/", replace: function () {}, reload: function () {}
+    },
+    localStorage: storage, sessionStorage: storage,
+    navigator: {
+      userAgent: opts.ua || "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+      language: "zh", deviceMemory: opts.mem || 8, hardwareConcurrency: opts.cores || 8
+    },
+    innerWidth: 720, innerHeight: 1280, devicePixelRatio: opts.dpr || 2,
+    matchMedia: function () { return { matches: false, addListener: function () {}, removeListener: function () {} }; },
+    addEventListener: function () {}, removeEventListener: function () {},
+    getComputedStyle: function () { return { getPropertyValue: function () { return ""; } }; },
+    fetch: function () { return Promise.reject(new Error("offline")); },
+    Image: FakeImage, Audio: function () { return hMakeEl("audio", gl); },
+    WebSocket: function () { return { addEventListener: function () {}, close: function () {}, send: function () {} }; },
+    XMLHttpRequest: function () { return { open: function () {}, send: function () {}, setRequestHeader: function () {}, addEventListener: function () {}, abort: function () {}, responseText: "", status: 0 }; },
+    Element: { prototype: { getBoundingClientRect: function () {} } }, Document: { prototype: {} },
+    HTMLElement: {}, HTMLMediaElement: {}, WebGLRenderingContext: {}, WebGL2RenderingContext: {},
+    FontFace: function () { return { load: function () { return Promise.resolve(); } }; }, FileReader: function () {}, Blob: function () {}
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  URL.createObjectURL = function () { return "blob:x"; };
+  URL.revokeObjectURL = function () {};
+  const harnessSrc = fs.readFileSync(HARNESS_PATH, "utf8");
+  vm.runInNewContext(harnessSrc, sandbox, { filename: "harness.js" });
+  return { sandbox: sandbox, clock: clock, gl: gl, FakeImage: FakeImage };
+}
+
+function hSetupMapBgEnv() {
+  const env = hCreateEnv({});
+  const sandbox = env.sandbox;
+  const moduleExports = {};
+  sandbox.System = {
+    register: function (id, deps, declare) {
+      if (typeof declare === "function" && /LobbyMapBgLoader\.ts|LobbyMapNewView\.ts/.test(id)) {
+        const exp = {};
+        declare(function (name, val) { exp[name] = val; return val; }, {});
+        moduleExports[id] = exp;
+      }
+    }
+  };
+  sandbox.wx.loadSubpackage({ name: "framework", success: function () {} });
+
+  function MockL() {}
+  MockL.mBasePath = "Images/NoPack/LobbyMap/";
+  MockL.mBgNames = ["mapbg1"];
+  MockL.mBgTileXs = [10, 20];
+  MockL.mBgTileYs = [30, 40];
+  MockL.mBgList = [];
+  MockL.mCurLoadBgPath = "";
+  MockL.mLoadingBgPath = "";
+  MockL.mPendingLoadCallbacks = [];
+  MockL.mBgLoadVersion = 0;
+  MockL.mBgBudgetVersion = 0;
+  Object.defineProperty(MockL, "BgPath", { get: function () { return this.mBasePath + "mapbg1"; } });
+  Object.defineProperty(MockL, "IsBgDark", { get: function () { return false; } });
+  MockL.GetBgSpriteFramePaths = function (bgPath) {
+    const parts = String(bgPath || "").split("/");
+    const name = parts[parts.length - 1];
+    const out = [];
+    for (let i = 0; i < this.mBgTileXs.length; i++) {
+      for (let j = 0; j < this.mBgTileYs.length; j++) {
+        out.push(bgPath + "/" + name + "_" + this.mBgTileXs[i] + "_" + this.mBgTileYs[j] + "/spriteFrame");
+      }
+    }
+    return out;
+  };
+  MockL.prototype.IsAlive = function () { return !!(this.node && this.node.isValid !== false); };
+  MockL.prototype.CreateBgItems = function (list, cb) {
+    const names = {};
+    for (let i = 0; i < (list || []).length; i++) names[list[i].name] = 1;
+    this.node.children = this.node.children.filter(function (ch) { return names[ch.name]; });
+    for (let j = 0; j < (list || []).length; j++) {
+      const sf = list[j];
+      if (!this.node.children.some(function (ch) { return ch.name === sf.name; })) {
+        this.node.children.push({ name: sf.name, k_opacity: 255, isValid: true });
+      }
+    }
+    if (typeof cb === "function") cb();
+  };
+  MockL.prototype.LoadBg = function (cb, isDark) {
+    const self = this;
+    if (MockL.mCurLoadBgPath == MockL.BgPath && MockL.mBgList.length > 0) {
+      this.CreateBgItems(MockL.mBgList, cb, isDark);
+    } else {
+      MockL.PreLoadBg(function () {
+        self.CreateBgItems(MockL.mBgList, cb, isDark);
+      }, isDark);
+    }
+  };
+  MockL.prototype.PreLoadBg = function (cb) { if (typeof cb === "function") cb(); };
+  MockL.prototype.ReleaseBg = function () {
+    MockL.mBgList.forEach(function (e) { if (e && e.decRef) e.decRef(); });
+    MockL.mBgList = [];
+  };
+  MockL.PreDownloadNext = function (cb) { if (typeof cb === "function") cb(); };
+  sandbox.System.register("chunks:///_virtual/LobbyMapBgLoader.ts", [], function (exportsFn) {
+    exportsFn("LobbyMapBgLoader", MockL);
+  });
+  const L = moduleExports["chunks:///_virtual/LobbyMapBgLoader.ts"].LobbyMapBgLoader;
+
+  function MockLMNV(opts) {
+    opts = opts || {};
+    this.keepOne = !!opts.keepOne;
+    this.node = { isValid: true, activeInHierarchy: true };
+    this.m_Node_bgSmall = {
+      isValid: true, activeInHierarchy: true,
+      children: [
+        { name: "mapbg1_10_30", isValid: true, k_opacity: 255 },
+        { name: "mapbg1_20_40", isValid: true, k_opacity: 255 }
+      ]
+    };
+  }
+  MockLMNV.prototype.CullingOutsideNode = function () {
+    for (let i = 0; i < this.m_Node_bgSmall.children.length; i++) {
+      this.m_Node_bgSmall.children[i].k_opacity = (this.keepOne && i === 0) ? 255 : 0;
+    }
+  };
+  sandbox.System.register("chunks:///_virtual/LobbyMapNewView.ts", [], function (exportsFn) {
+    exportsFn("LobbyMapNewView", MockLMNV);
+  });
+  const LMNV = moduleExports["chunks:///_virtual/LobbyMapNewView.ts"].LobbyMapNewView;
+  return { env: env, sandbox: sandbox, L: L, LMNV: LMNV };
+}
+
+function hMakeMockCC(loadBehavior) {
+  const state = { bundleLoaded: false, loadBundleCalls: 0, loadPaths: [], releaseCalls: [], attempts: {} };
+  function makeSF(p) {
+    const parts = p.split("/");
+    return { name: parts[parts.length - 2], path: p, packable: true, refs: 0, addRef: function () { this.refs++; return this; }, decRef: function () { this.refs--; return this; } };
+  }
+  const bundle = {
+    _config: { getInfoWithPath: function () { return null; } },
+    load: function (p, type, cb) {
+      state.loadPaths.push({ path: p, isArray: Array.isArray(p) });
+      state.attempts[p] = (state.attempts[p] || 0) + 1;
+      if (loadBehavior(p, state.attempts[p])) cb(null, makeSF(p));
+      else cb(new Error("simulated tile load fail #" + state.attempts[p]), null);
+    },
+    release: function (p) { state.releaseCalls.push(p); }
+  };
+  const cc = {
+    SpriteFrame: function SF() {},
+    assetManager: {
+      getBundle: function (name) { return name === "EffectBundle" && state.bundleLoaded ? bundle : null; },
+      loadBundle: function (name, cb) { state.loadBundleCalls++; state.bundleLoaded = true; cb(null, bundle); },
+      _files: { removed: [], remove: function (u) { this.removed.push(u); } },
+      _parsed: { removed: [], remove: function (u) { this.removed.push(u); } }
+    },
+    find: function () { return null; },
+    director: { getScene: function () { return null; } }
+  };
+  return { state: state, cc: cc, bundle: bundle };
+}
+
+function hMakeInst(L) {
+  const MockCtor = L;
+  const inst = new MockCtor();
+  inst.node = {
+    name: "bgSmall@", isValid: true, activeInHierarchy: true, children: [],
+    getChildByName: function (n) { return this.children.find(function (c) { return c.name === n; }) || null; },
+    addChild: function (c) { this.children.push(c); return c; }
+  };
+  inst.mCurIsDark = false;
+  return inst;
+}
+
+function hSetupDownloaderEnv() {
+  const env = hCreateEnv({});
+  const sandbox = env.sandbox;
+  const exportsMap = {};
+  sandbox.System = {
+    register: function (id, deps, declare) {
+      if (id === "chunks:///_virtual/DownloaderUtils.ts" && typeof declare === "function") {
+        const exp = {};
+        declare(function (name, val) { exp[name] = val; return val; }, {});
+        exportsMap[id] = exp;
+      }
+    }
+  };
+  sandbox.wx.loadSubpackage({ name: "framework", success: function () {} });
+  // Mimic the real minified DownloaderUtils.Init: generic/404 errors never invoke the final callback.
+  function MockDownloaderUtils() {}
+  MockDownloaderUtils.Init = function () {
+    const am = sandbox.cc.assetManager;
+    const dl = am.downloader;
+    dl.maxRetryCount = 0;
+    const orig = dl.download;
+    const clockSetTimeout = env.clock.setTimeout;
+    dl.download = function (id, url, ext, options, cb) {
+      orig.call(this, id, url, ext, options, function (err, data) {
+        if (err) {
+          if (String(err.message) === "404") return;
+          clockSetTimeout(function () { dl.download(id, url, ext, options, cb); }, 1000);
+          return;
+        }
+        if (typeof cb === "function") cb(null, data);
+      });
+    };
+  };
+  sandbox.System.register("chunks:///_virtual/DownloaderUtils.ts", [], function (exportsFn) {
+    exportsFn("DownloaderUtils", MockDownloaderUtils);
+  });
+  const DU = exportsMap["chunks:///_virtual/DownloaderUtils.ts"].DownloaderUtils;
+  const state = { baseCalls: 0, baseBehavior: null };
+  const dl = {
+    download: function (id, url, ext, options, cb) {
+      state.baseCalls++;
+      if (state.baseBehavior) state.baseBehavior(id, url, ext, options, cb, state.baseCalls);
+    }
+  };
+  const cc = {
+    assetManager: { downloader: dl, loadBundle: function () {}, getBundle: function () { return null; } },
+    find: function () { return null; },
+    director: { getScene: function () { return null; } }
+  };
+  sandbox.cc = cc;
+  return { env: env, sandbox: sandbox, DU: DU, dl: dl, state: state };
+}
+
+function testHarnessFixes() {
+  // 0) Static: BUILD_TAG bumped to opt20 in harness.js and index.html
+  const harnessSrc = fs.readFileSync(HARNESS_PATH, "utf8");
+  const indexSrc = fs.readFileSync(INDEX_PATH, "utf8");
+  check("harness.js BUILD_TAG is 4.6.3.0-opt20", /var BUILD_TAG = "4\.6\.3\.0-opt20";/.test(harnessSrc));
+  check("index.html loads harness.js?v=4.6.3.0-opt20", indexSrc.indexOf("harness.js?v=4.6.3.0-opt20") >= 0);
+
+  // 1) Mobile default safe policy + query overrides
+  const mobileUA = "Mozilla/5.0 (Linux; Android 12; Pixel) AppleWebKit/537.36 Mobile Safari";
+  let env = hCreateEnv({ search: "", ua: mobileUA, mem: 4, cores: 4 });
+  const perfMobile = env.sandbox.__zhPerf;
+  eq("mobile low tier auto", env.sandbox.__perfStats.tier, "low");
+  check("mobile low default disables rgb565Opaque", perfMobile.rgb565Opaque === false, String(perfMobile.rgb565Opaque));
+  eq("mobile low default mapScale 1", perfMobile.mapScale, 1);
+  const mobileCanvas = env.sandbox.wx.createCanvas();
+  const mobileGl = mobileCanvas.getContext("webgl");
+  const mobileImg = new env.FakeImage();
+  mobileImg.src = "https://172-zhxf-volcdn.bjxuejing.cn/x/08/08f9f90d-de92-46aa-9e41-1dfa44ca285e.df7c1.jpg";
+  mobileGl.texImage2D(mobileGl.TEXTURE_2D, 0, mobileGl.RGBA, mobileGl.RGBA, mobileGl.UNSIGNED_BYTE, mobileImg);
+  check("mobile default uploads original RGBA (no RGB565/scaleCanvas)",
+    mobileGl._calls.length === 1 && mobileGl._calls[0].args[2] === mobileGl.RGBA && mobileGl._calls[0].args[5] === mobileImg &&
+    env.sandbox.__perfStats.gpuTexOptimizedCount === 0 && env.sandbox.__perfStats.gpuTexRgb565Count === 0);
+
+  env = hCreateEnv({ search: "", ua: "Mozilla/5.0 (Linux; Android 13) Mobile", mem: 8, cores: 8 });
+  check("mobile mid default disables rgb565Opaque and mapScale=1", env.sandbox.__perfStats.tier === "mid" && env.sandbox.__zhPerf.rgb565Opaque === false && env.sandbox.__zhPerf.mapScale === 1);
+  env = hCreateEnv({ search: "?quality=high&rgb565=1&texScale=0.5", ua: mobileUA, mem: 4, cores: 4 });
+  check("explicit ?quality=high&rgb565=1&texScale=0.5 overrides mobile defaults", env.sandbox.__zhPerf.rgb565Opaque === true && env.sandbox.__zhPerf.mapScale === 0.5);
+  env = hCreateEnv({ search: "?rgb565=0" });
+  check("desktop ?rgb565=0 disables rgb565Opaque", env.sandbox.__zhPerf.rgb565Opaque === false);
+  env = hCreateEnv({ search: "" });
+  check("desktop high default keeps rgb565Opaque (backward compatible)", env.sandbox.__zhPerf.rgb565Opaque === true && env.sandbox.__zhPerf.mapScale === 1);
+
+  // 2) WebGL hook rollback + fuse (GL error and thrown exception)
+  env = hCreateEnv({ search: "?quality=high&rgb565=1&texScale=0.5", glOpts: { failRgb565: true } });
+  const cFallback = env.sandbox.wx.createCanvas();
+  const glFallback = cFallback.getContext("webgl");
+  const imgFallback = new env.FakeImage();
+  imgFallback.src = "https://cdn.test/x/a.jpg";
+  glFallback.texImage2D(glFallback.TEXTURE_2D, 0, glFallback.RGBA, glFallback.RGBA, glFallback.UNSIGNED_BYTE, imgFallback);
+  check("hook rollback: RGB565 attempt failed then RGBA original image rolled back",
+    glFallback._calls.length === 2 &&
+    glFallback._calls[0].args[4] === glFallback.UNSIGNED_SHORT_5_6_5 &&
+    glFallback._calls[1].args[2] === glFallback.RGBA &&
+    glFallback._calls[1].args[4] === glFallback.UNSIGNED_BYTE &&
+    glFallback._calls[1].args[5] === imgFallback,
+    JSON.stringify(glFallback._calls.map(function (c) { return Array.prototype.slice.call(c.args, 0, 5); })));
+  check("hook rollback: fallback count 1 and fused", env.sandbox.__zhPerf.gpuTexFallbackCount === 1 && env.sandbox.__zhPerf.texHookFused === true &&
+    env.sandbox.__perfStats.gpuTexRgb565Count === 0);
+  const imgFallback2 = new env.FakeImage();
+  imgFallback2.src = "https://cdn.test/x/b.jpg";
+  glFallback.texImage2D(glFallback.TEXTURE_2D, 0, glFallback.RGBA, glFallback.RGBA, glFallback.UNSIGNED_BYTE, imgFallback2);
+  check("hook fuse: subsequent texture uploads go native RGBA without further attempts",
+    glFallback._calls.length === 3 && glFallback._calls[2].args[2] === glFallback.RGBA && glFallback._calls[2].args[5] === imgFallback2 &&
+    env.sandbox.__zhPerf.gpuTexFallbackCount === 1);
+
+  env = hCreateEnv({ search: "?quality=high&rgb565=1&texScale=0.5", glOpts: { failRgb565: true, throwRgb565: true } });
+  const glThrow = env.sandbox.wx.createCanvas().getContext("webgl");
+  const imgThrow = new env.FakeImage();
+  imgThrow.src = "https://cdn.test/x/a.jpg";
+  glThrow.texImage2D(glThrow.TEXTURE_2D, 0, glThrow.RGBA, glThrow.RGBA, glThrow.UNSIGNED_BYTE, imgThrow);
+  check("hook exception path also rolls back original RGBA and fuses",
+    glThrow._calls.length === 2 && glThrow._calls[1].args[2] === glThrow.RGBA && glThrow._calls[1].args[5] === imgThrow &&
+    env.sandbox.__zhPerf.texHookFused === true && env.sandbox.__zhPerf.gpuTexFallbackCount === 1);
+
+  // texSubImage2D path (preallocated RGBA texture -> optimize attempted -> failure rolls back)
+  env = hCreateEnv({ search: "?quality=high&rgb565=1&texScale=0.5", glOpts: { failRgb565: true } });
+  const glSubFail = env.sandbox.wx.createCanvas().getContext("webgl");
+  const imgSubFail = new env.FakeImage();
+  imgSubFail.src = "https://cdn.test/x/a.jpg";
+  glSubFail.texImage2D(glSubFail.TEXTURE_2D, 0, glSubFail.RGBA, 512, 440, 0, glSubFail.RGBA, glSubFail.UNSIGNED_BYTE, null);
+  glSubFail.texSubImage2D(glSubFail.TEXTURE_2D, 0, 0, 0, glSubFail.RGBA, glSubFail.UNSIGNED_BYTE, imgSubFail);
+  check("texSubImage2D hook failure rolls back full RGBA image upload",
+    glSubFail._calls.length === 3 &&
+    glSubFail._calls[1].args[4] === glSubFail.UNSIGNED_SHORT_5_6_5 &&
+    glSubFail._calls[2].method === "texImage2D" && glSubFail._calls[2].args[2] === glSubFail.RGBA && glSubFail._calls[2].args[5] === imgSubFail &&
+    env.sandbox.__zhPerf.gpuTexFallbackCount === 1 && env.sandbox.__zhPerf.texHookFused === true);
+
+  env = hCreateEnv({ search: "?quality=high&rgb565=1&texScale=0.5" });
+  const glSubOk = env.sandbox.wx.createCanvas().getContext("webgl");
+  const imgSubOk = new env.FakeImage();
+  imgSubOk.src = "https://cdn.test/x/a.jpg";
+  glSubOk.texImage2D(glSubOk.TEXTURE_2D, 0, glSubOk.RGBA, 512, 440, 0, glSubOk.RGBA, glSubOk.UNSIGNED_BYTE, null);
+  glSubOk.texSubImage2D(glSubOk.TEXTURE_2D, 0, 0, 0, glSubOk.RGBA, glSubOk.UNSIGNED_BYTE, imgSubOk);
+  check("texSubImage2D success still optimizes (RGB565 scaled canvas) when explicitly enabled",
+    glSubOk._calls.length === 2 && glSubOk._calls[1].args[4] === glSubOk.UNSIGNED_SHORT_5_6_5 &&
+    env.sandbox.__perfStats.gpuTexRgb565Count === 1 && env.sandbox.__perfStats.gpuTexFallbackCount === 0);
+
+  // 3) ?astc=0 + compressedTexImage2D diagnostics
+  env = hCreateEnv({ search: "?astc=0" });
+  const glAstcOff = env.sandbox.wx.createCanvas().getContext("webgl");
+  check("?astc=0 masks WEBGL_compressed_texture_astc via getExtension",
+    glAstcOff.getExtension("WEBGL_compressed_texture_astc") === null &&
+    glAstcOff.getSupportedExtensions().every(function (n) { return !/astc/i.test(n); }) &&
+    env.sandbox.__zhPerf.astcSupported === false && env.sandbox.__perfStats.astcDisabledByQuery === true);
+  env = hCreateEnv({ search: "" });
+  const glAstcOn = env.sandbox.wx.createCanvas().getContext("webgl");
+  check("default reports astcSupported=true when extension present",
+    glAstcOn.getExtension("WEBGL_compressed_texture_astc") !== null && env.sandbox.__zhPerf.astcSupported === true && env.sandbox.__perfStats.astcDisabledByQuery === false);
+
+  env = hCreateEnv({ search: "", glOpts: { compressedErrorOnce: 1 } });
+  const glComp = env.sandbox.wx.createCanvas().getContext("webgl");
+  glComp.compressedTexImage2D(glComp.TEXTURE_2D, 0, 0x93B4, 512, 440, 0, new Uint8Array(16));
+  check("compressedTexImage2D error is monitored into astcErrorCount", env.sandbox.__perfStats.astcErrorCount === 1 && env.sandbox.__zhMapBgDebug.astcErrorCount === 1);
+  const errBeforeBatch = glComp._getErrorCalls;
+  for (let i = 0; i < 20; i++) glComp.compressedTexImage2D(glComp.TEXTURE_2D, 0, 0x93B4, 512, 512, 0, new Uint8Array(16));
+  const errAfterPOT = glComp._getErrorCalls;
+  glComp.compressedTexImage2D(glComp.TEXTURE_2D, 0, 0x93B4, 120, 440, 0, new Uint8Array(16));
+  check("compressedTexImage2D monitoring stays bounded for repeated POT calls but watches new NPOT size",
+    (errAfterPOT - errBeforeBatch) <= 34 && glComp._getErrorCalls > errAfterPOT && env.sandbox.__perfStats.astcCompressedCalls === 22,
+    JSON.stringify({ delta: errAfterPOT - errBeforeBatch, afterNpot: glComp._getErrorCalls, calls: env.sandbox.__perfStats.astcCompressedCalls }));
+
+  env = hCreateEnv({ search: "", glOpts: { compressedErrorOnce: 1 } });
+  const glNonAstc = env.sandbox.wx.createCanvas().getContext("webgl");
+  glNonAstc.compressedTexImage2D(glNonAstc.TEXTURE_2D, 0, 0x83F0, 64, 64, 0, new Uint8Array(16)); // S3TC/DXT1
+  check("non-ASTC compressedTexImage2D error only increments compressedTexErrorCount (not astcErrorCount)",
+    env.sandbox.__perfStats.compressedTexErrorCount === 1 && env.sandbox.__perfStats.astcErrorCount === 0 && env.sandbox.__zhMapBgDebug.astcErrorCount === 0,
+    JSON.stringify({ c: env.sandbox.__perfStats.compressedTexErrorCount, a: env.sandbox.__perfStats.astcErrorCount }));
+
+  // 3b) DownloaderUtils.Init infinite-retry wrapper must be replaced by bounded retries + final callback.
+  let dlCtx = hSetupDownloaderEnv();
+  const dlSandbox = dlCtx.sandbox, dlClock = dlCtx.env.clock, dlState = dlCtx.state;
+  dlCtx.DU.Init();
+  const dlWrapped = dlSandbox.cc.assetManager.downloader;
+  let transientResult = null;
+  dlState.baseCalls = 0;
+  dlState.baseBehavior = function (id, url, ext, options, cb, calls) { if (calls === 1) cb(new Error("http 500")); else cb(null, { ok: true, url: url }); };
+  dlWrapped.download("id-transient", "transient://tile", ".json", {}, function (err, data) { transientResult = { err: err, data: data }; });
+  dlClock.advance(1000);
+  check("DownloaderUtils bounded wrapper retries transient error and succeeds", !!transientResult && !transientResult.err && !!(transientResult.data && transientResult.data.ok) && dlState.baseCalls === 2,
+    JSON.stringify({ res: !!transientResult, calls: dlState.baseCalls }));
+  let permanentResult = null, permanentCbCalls = 0;
+  dlState.baseCalls = 0;
+  dlState.baseBehavior = function (id, url, ext, options, cb) { cb(new Error("http 500")); };
+  dlWrapped.download("id-permanent", "permanent://tile", ".json", {}, function (err, data) { permanentCbCalls++; permanentResult = { err: err, data: data }; });
+  dlClock.advance(5000);
+  check("DownloaderUtils bounded wrapper stops after max retries and invokes final error callback", permanentCbCalls === 1 && !!permanentResult && !!permanentResult.err && dlState.baseCalls === 3,
+    JSON.stringify({ cb: permanentCbCalls, calls: dlState.baseCalls, err: permanentResult && String(permanentResult.err && permanentResult.err.message) }));
+  dlClock.advance(5000);
+  check("DownloaderUtils bounded wrapper does not keep retrying forever", dlState.baseCalls === 3, String(dlState.baseCalls));
+  let err404 = null;
+  dlState.baseCalls = 0;
+  dlState.baseBehavior = function (id, url, ext, options, cb) { cb(new Error("404")); };
+  dlWrapped.download("id-404", "missing://asset", ".json", {}, function (err) { err404 = err; });
+  dlClock.advance(3000);
+  check("DownloaderUtils bounded wrapper reports 404 error to final callback instead of swallowing it", !!err404 && dlState.baseCalls === 3,
+    JSON.stringify({ hasErr: !!err404, calls: dlState.baseCalls }));
+  check("DownloaderUtils bounded wrapper tracks retries in __zhDownloadDebug", dlSandbox.__zhDownloadDebug && dlSandbox.__zhDownloadDebug.retries >= 5, JSON.stringify(dlSandbox.__zhDownloadDebug));
+
+  // 4) LobbyMapBgLoader partial failure / retry / backfill / ReleaseBg
+  let ctx = hSetupMapBgEnv();
+  let L = ctx.L, sandbox = ctx.sandbox, mclock = ctx.env.clock;
+  const paths = L.GetBgSpriteFramePaths(L.BgPath);
+  const t1 = paths[1], t2 = paths[2];
+  let allowT2 = false;
+  const mock = hMakeMockCC(function (p, attemptNo) {
+    if (p === t1) return attemptNo >= 3; // fail first 2 attempts, succeed on 3rd
+    if (p === t2) return allowT2;        // fail initial load, succeed in backfill
+    return true;
+  });
+  sandbox.cc = mock.cc;
+  maybeAttachWindowCC(sandbox, mock.cc);
+  const inst = hMakeInst(L);
+  let cbFired = 0;
+  inst.LoadBg(function () { cbFired++; }, false);
+  mclock.advance(4000);
+  check("LobbyMapBgLoader auto-loads EffectBundle when missing", mock.state.loadBundleCalls === 1);
+  check("LobbyMapBgLoader loads per-tile (never batch array)", mock.state.loadPaths.length > 0 && mock.state.loadPaths.every(function (x) { return !x.isArray && typeof x.path === "string"; }));
+  check("LobbyMapBgLoader keeps partial successes (3/4) and does not discard all tiles",
+    L.mBgList.length === 3 && inst.node.children.length === 3 && sandbox.__zhMapBgDebug.tilesLoaded === 3 && sandbox.__zhMapBgDebug.tilesFailed === 1 && cbFired >= 1,
+    JSON.stringify({ list: L.mBgList.length, children: inst.node.children.length, d: snapshotDiag(sandbox) }));
+  check("LobbyMapBgLoader retries failed tiles with backoff (2 retries on transient tile + 3 on hard-fail tile)",
+    sandbox.__zhMapBgDebug.retryCount === 5 && mock.state.attempts[t1] === 3 && mock.state.attempts[t2] === 4,
+    JSON.stringify({ retry: sandbox.__zhMapBgDebug.retryCount, a1: mock.state.attempts[t1], a2: mock.state.attempts[t2] }));
+  check("LobbyMapBgLoader cleans failed tile cache entries", mock.state.releaseCalls.filter(function (p) { return p === t2; }).length >= 1);
+
+  allowT2 = true;
+  mclock.advance(1600);
+  check("LobbyMapBgLoader background backfill recovers missing tile and appends to live node",
+    L.mBgList.length === 4 && inst.node.children.length === 4 &&
+    inst.node.children.some(function (c) { return c.name === "mapbg1_20_30"; }) &&
+    sandbox.__zhMapBgDebug.tilesLoaded === 4 && sandbox.__zhMapBgDebug.tilesFailed === 0 && sandbox.__zhMapBgDebug.backfillRounds >= 1,
+    JSON.stringify({ list: L.mBgList.length, kids: inst.node.children.map(function (c) { return c.name; }), d: snapshotDiag(sandbox) }));
+
+  inst.ReleaseBg();
+  check("LobbyMapBgLoader.ReleaseBg clears list and resets mCurLoadBgPath/mLoadingBgPath",
+    L.mBgList.length === 0 && L.mCurLoadBgPath === "" && L.mLoadingBgPath === "",
+    JSON.stringify({ n: L.mBgList.length, cur: L.mCurLoadBgPath, loading: L.mLoadingBgPath }));
+
+  // 5) Empty-ground self-heal
+  ctx = hSetupMapBgEnv();
+  L = ctx.L; sandbox = ctx.sandbox; mclock = ctx.env.clock;
+  let failAll = true;
+  const mock2 = hMakeMockCC(function () { return !failAll; });
+  sandbox.cc = mock2.cc;
+  maybeAttachWindowCC(sandbox, mock2.cc);
+  const inst2 = hMakeInst(L);
+  inst2.LoadBg(function () {}, false);
+  mclock.advance(3400);
+  check("all-tiles-failed first pass leaves ground empty", L.mBgList.length === 0 && inst2.node.children.length === 0);
+  failAll = false;
+  mclock.advance(2000);
+  check("empty-ground self-heal retries LoadBg and restores all tiles",
+    L.mBgList.length === 4 && inst2.node.children.length === 4 && sandbox.__zhMapBgDebug.tilesLoaded === 4 && sandbox.__zhMapBgDebug.selfHealRounds >= 1,
+    JSON.stringify({ list: L.mBgList.length, kids: inst2.node.children.length, d: snapshotDiag(sandbox) }));
+
+  // 5b) Per-tile load timeout: a hung bundle.load must not block the other tiles forever.
+  ctx = hSetupMapBgEnv();
+  L = ctx.L; sandbox = ctx.sandbox; mclock = ctx.env.clock;
+  const hangPaths = L.GetBgSpriteFramePaths(L.BgPath);
+  const hungPath = hangPaths[2];
+  const mockHang = hMakeMockCC(function () { return true; });
+  const origHangLoad = mockHang.bundle.load;
+  mockHang.bundle._config.getInfoWithPath = function (p) {
+    if (p && (p === hungPath || p === hungPath.replace(/\/spriteFrame$/, ""))) return { uuid: "hung-uuid-0001" };
+    return null;
+  };
+  mockHang.bundle.load = function (p, type, cb) {
+    if (p === hungPath) {
+      mockHang.state.loadPaths.push({ path: p, isArray: false });
+      mockHang.state.attempts[p] = (mockHang.state.attempts[p] || 0) + 1;
+      return; // never invokes callback -> must be settled by the per-tile timeout
+    }
+    origHangLoad(p, type, cb);
+  };
+  sandbox.cc = mockHang.cc;
+  maybeAttachWindowCC(sandbox, mockHang.cc);
+  const instHang = hMakeInst(L);
+  let hangCbFired = 0;
+  instHang.LoadBg(function () { hangCbFired++; }, false);
+  mclock.advance(6500);
+  mclock.advance(30000);
+  check("per-tile timeout settles hung tile and renders the remaining 3 tiles",
+    L.mBgList.length === 3 && instHang.node.children.length === 3 && sandbox.__zhMapBgDebug.tilesLoaded === 3 && sandbox.__zhMapBgDebug.tilesFailed === 1 &&
+    hangCbFired >= 1 && sandbox.__zhMapBgDebug.retryCount >= 3,
+    JSON.stringify({ list: L.mBgList.length, kids: instHang.node.children.length, d: snapshotDiag(sandbox), attempts: mockHang.state.attempts[hungPath] }));
+
+  // 5c) ReleaseBg flushes/clears pending PreLoadBg callbacks so callers never hang.
+  ctx = hSetupMapBgEnv();
+  L = ctx.L; sandbox = ctx.sandbox; mclock = ctx.env.clock;
+  const mockPending = hMakeMockCC(function () { return true; });
+  mockPending.bundle.load = function () { /* hang: keep pending */ };
+  sandbox.cc = mockPending.cc;
+  maybeAttachWindowCC(sandbox, mockPending.cc);
+  const instPending = hMakeInst(L);
+  let pendingCbFired = 0;
+  instPending.LoadBg(function () { pendingCbFired++; }, false);
+  check("PreLoadBg queues pending callback while load is in flight", L.mPendingLoadCallbacks.length === 1 && L.mLoadingBgPath === L.BgPath);
+  instPending.ReleaseBg();
+  check("ReleaseBg flushes/clears pending callbacks and resets loading state",
+    pendingCbFired === 1 && L.mPendingLoadCallbacks.length === 0 && L.mLoadingBgPath === "" && L.mCurLoadBgPath === "",
+    JSON.stringify({ fired: pendingCbFired, pending: L.mPendingLoadCallbacks.length, loading: L.mLoadingBgPath }));
+
+  // 6) Culling guard
+  const vAll = new ctx.LMNV();
+  vAll.CullingOutsideNode();
+  check("culling guard restores all-hidden ground tiles to opacity 255",
+    vAll.m_Node_bgSmall.children.every(function (c) { return c.k_opacity === 255; }) && sandbox.__zhMapBgDebug.cullGuardHits === 1,
+    JSON.stringify({ ops: vAll.m_Node_bgSmall.children.map(function (c) { return c.k_opacity; }), hits: sandbox.__zhMapBgDebug.cullGuardHits }));
+  const vPart = new ctx.LMNV({ keepOne: true });
+  vPart.CullingOutsideNode();
+  check("culling guard does not interfere when at least one tile is visible",
+    vPart.m_Node_bgSmall.children[0].k_opacity === 255 && vPart.m_Node_bgSmall.children[1].k_opacity === 0 && sandbox.__zhMapBgDebug.cullGuardHits === 1);
+
+  // 7) Read-only diagnostics surface
+  const requiredKeys = ["tilesTotal", "tilesLoaded", "tilesFailed", "retryCount", "gpuTexFallbackCount", "astcSupported", "astcErrorCount", "rgb565Opaque", "mapScale", "cullGuardHits"];
+  const perEnv = hCreateEnv({ search: "" });
+  check("__zhMapBgDebug exposes read-only diagnostics fields",
+    requiredKeys.every(function (k) { const d = Object.getOwnPropertyDescriptor(perEnv.sandbox.__zhMapBgDebug, k); return !!d && typeof d.get === "function" && d.set === undefined; }));
+  check("__zhPerf exposes the same diagnostics getters",
+    requiredKeys.every(function (k) { const d = Object.getOwnPropertyDescriptor(perEnv.sandbox.__zhPerf, k); return !!d && typeof d.get === "function" && d.set === undefined; }));
+  check("diagnostic getters read live state", perEnv.sandbox.__zhPerf.rgb565Opaque === true && perEnv.sandbox.__zhPerf.mapScale === 1 && perEnv.sandbox.__zhPerf.astcSupported === false);
+}
+
+function maybeAttachWindowCC(sandbox, cc) {
+  sandbox.cc = cc;
+  if (sandbox.window && sandbox.window !== sandbox) sandbox.window.cc = cc;
+  else sandbox.window = sandbox;
+}
+
+function snapshotDiag(sandbox) {
+  const d = sandbox.__zhMapBgDebug;
+  return { total: d.tilesTotal, loaded: d.tilesLoaded, failed: d.tilesFailed, retry: d.retryCount, selfHeal: d.selfHealRounds, backfill: d.backfillRounds };
+}
+
 async function main() {
   await testSyntax();
   await testHttpRangeAndRuntimeConfig();
   await testAuthResolution();
+  testHarnessFixes();
   console.log("----------------------------------------------");
   console.log("Web runtime checks: " + passed + " passed, " + failed + " failed");
   if (failed > 0) {

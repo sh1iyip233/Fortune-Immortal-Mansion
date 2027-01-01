@@ -581,7 +581,7 @@
   };
 
   // Stable build tag lets mobile browsers cache JS subpackages + V8 bytecode across reloads.
-  var BUILD_TAG = "4.6.3.0-opt19";
+  var BUILD_TAG = "4.6.3.0-opt20";
 
   var isMobileDevice = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || "") ||
     !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
@@ -600,6 +600,9 @@
     }
   }
 
+  var forceDisableAstc = String(query.astc || "").toLowerCase();
+  forceDisableAstc = forceDisableAstc === "0" || forceDisableAstc === "false";
+
   var QUALITY_PROFILES = {
     low: {
       label: "流畅省内存",
@@ -607,10 +610,10 @@
       fps: 30,
       idleFps: 18,
       antialias: false,
-      mapScale: 0.5,
+      mapScale: isMobileDevice ? 1.0 : 0.5,
       atlasScale: 0.5,
       atlasMinDim: 1024,
-      rgb565Opaque: true,
+      rgb565Opaque: isMobileDevice ? false : true,
       releaseDelay: 2,
       maxConcurrency: 6,
       maxRequestsPerFrame: 8
@@ -621,10 +624,10 @@
       fps: 45,
       idleFps: 24,
       antialias: false,
-      mapScale: 0.5,
+      mapScale: isMobileDevice ? 1.0 : 0.5,
       atlasScale: 0.75,
       atlasMinDim: 1400,
-      rgb565Opaque: true,
+      rgb565Opaque: isMobileDevice ? false : true,
       releaseDelay: 3,
       maxConcurrency: 8,
       maxRequestsPerFrame: 16
@@ -638,7 +641,7 @@
       mapScale: 1.0,
       atlasScale: 1.0,
       atlasMinDim: 99999,
-      rgb565Opaque: true,
+      rgb565Opaque: isMobileDevice ? false : true,
       releaseDelay: 5,
       maxConcurrency: 12,
       maxRequestsPerFrame: 32
@@ -648,6 +651,7 @@
   if (query.aa === "0" || query.aa === "false") profile.antialias = false;
   else if (query.aa === "1" || query.aa === "true") profile.antialias = true;
   if (query.rgb565 === "0" || query.rgb565 === "false") profile.rgb565Opaque = false;
+  else if (query.rgb565 === "1" || query.rgb565 === "true") profile.rgb565Opaque = true;
   if (query.texScale && !isNaN(parseFloat(query.texScale))) {
     var tsVal = Math.max(0.25, Math.min(1, parseFloat(query.texScale)));
     profile.mapScale = tsVal;
@@ -682,11 +686,69 @@
     gpuTexOrigBytes: 0,
     gpuTexOptimizedCount: 0,
     gpuTexRgb565Count: 0,
+    gpuTexFallbackCount: 0,
+    texHookFused: false,
+    astcSupported: false,
+    astcDisabledByQuery: forceDisableAstc,
+    astcErrorCount: 0,
+    compressedTexErrorCount: 0,
+    astcCompressedCalls: 0,
     textCacheEvictedBytes: 0,
     curFps: 0
   };
   window.__perfProfile = profile;
   window.__perfStats = perfStats;
+
+  // Read-only diagnostics for the lobby map background loader / texture hook / culling guard.
+  var mapBgDebug = {
+    tilesTotal: 0,
+    tilesLoaded: 0,
+    tilesFailed: 0,
+    retryCount: 0,
+    cullGuardHits: 0,
+    selfHealRounds: 0,
+    backfillRounds: 0,
+    path: ""
+  };
+  function installDiagGetters(target) {
+    Object.defineProperties(target, {
+      tilesTotal: { enumerable: true, get: function () { return mapBgDebug.tilesTotal || 0; } },
+      tilesLoaded: { enumerable: true, get: function () { return mapBgDebug.tilesLoaded || 0; } },
+      tilesFailed: { enumerable: true, get: function () { return mapBgDebug.tilesFailed || 0; } },
+      retryCount: { enumerable: true, get: function () { return mapBgDebug.retryCount || 0; } },
+      gpuTexFallbackCount: { enumerable: true, get: function () { return perfStats.gpuTexFallbackCount || 0; } },
+      astcSupported: { enumerable: true, get: function () { return !!perfStats.astcSupported; } },
+      astcErrorCount: { enumerable: true, get: function () { return perfStats.astcErrorCount || 0; } },
+      rgb565Opaque: { enumerable: true, get: function () { return !!profile.rgb565Opaque; } },
+      mapScale: { enumerable: true, get: function () { return profile.mapScale; } },
+      cullGuardHits: { enumerable: true, get: function () { return mapBgDebug.cullGuardHits || 0; } },
+      selfHealRounds: { enumerable: true, get: function () { return mapBgDebug.selfHealRounds || 0; } },
+      backfillRounds: { enumerable: true, get: function () { return mapBgDebug.backfillRounds || 0; } },
+      texHookFused: { enumerable: true, get: function () { return !!perfStats.texHookFused; } },
+      path: { enumerable: true, get: function () { return mapBgDebug.path || ""; } }
+    });
+  }
+  window.__zhPerf = {};
+  window.__zhMapBgDebug = {};
+  installDiagGetters(window.__zhPerf);
+  installDiagGetters(window.__zhMapBgDebug);
+
+  // Downloader guard diagnostics + active token registry (shared by DownloaderUtils hook and LobbyMapBgLoader).
+  var downloadDebug = { calls: 0, retries: 0, failures: 0, timeouts: 0, cancelled: 0 };
+  window.__zhDownloadDebug = downloadDebug;
+  var activeDownloadTokens = [];
+  function cancelPendingDownloadsForUuid(uuid) {
+    if (!uuid) return;
+    var key = String(uuid).split("@")[0];
+    if (!key) return;
+    for (var i = activeDownloadTokens.length - 1; i >= 0; i--) {
+      var tok = activeDownloadTokens[i];
+      if (!tok) continue;
+      if (String(tok.id || "").indexOf(key) >= 0 || String(tok.url || "").indexOf(key) >= 0) {
+        try { if (typeof tok.cancel === "function") tok.cancel("cancelled by tile timeout"); } catch (e) {}
+      }
+    }
+  }
 
   function computeViewport() {
     if (viewportMode === "full") return { w: fullW, h: fullH };
@@ -714,6 +776,17 @@
   var scaleCanvas = null;
   var scaleCtx = null;
   var scaleResetTimer = 0;
+  var texOptimizeFused = false;
+  var texFallbackLogged = false;
+
+  function drainGlErrors(gl) {
+    try {
+      if (!gl || typeof gl.getError !== "function") return;
+      for (var i = 0; i < 8; i++) {
+        if (!gl.getError()) break;
+      }
+    } catch (e) {}
+  }
 
   function scheduleScaleCanvasReset() {
     if (scaleResetTimer) nativeClearTimeout(scaleResetTimer);
@@ -759,6 +832,91 @@
     var origDeleteTexture = gl.deleteTexture.bind(gl);
     var origTexImage2D = gl.texImage2D.bind(gl);
     var origTexSubImage2D = gl.texSubImage2D.bind(gl);
+    var origGetExtension = typeof gl.getExtension === "function" ? gl.getExtension.bind(gl) : null;
+    var origGetSupportedExtensions = typeof gl.getSupportedExtensions === "function" ? gl.getSupportedExtensions.bind(gl) : null;
+
+    function isAstcExtName(name) {
+      return /compressed_texture_astc/i.test(String(name || ""));
+    }
+    function isAstcInternalFormat(fmt) {
+      return (fmt >= 0x93B0 && fmt <= 0x93BD) || (fmt >= 0x93D0 && fmt <= 0x93DD);
+    }
+    try {
+      var rawAstcExt = null;
+      if (origGetExtension) {
+        rawAstcExt = origGetExtension("WEBGL_compressed_texture_astc") ||
+          origGetExtension("WEBKIT_WEBGL_compressed_texture_astc") || null;
+      }
+      if (forceDisableAstc) {
+        perfStats.astcSupported = false;
+      } else if (rawAstcExt) {
+        perfStats.astcSupported = true;
+      }
+    } catch (e) {}
+    if (forceDisableAstc && origGetExtension) {
+      gl.getExtension = function (name) {
+        if (isAstcExtName(name)) return null;
+        return origGetExtension(name);
+      };
+      if (origGetSupportedExtensions) {
+        gl.getSupportedExtensions = function () {
+          var list = origGetSupportedExtensions() || [];
+          var out = [];
+          for (var i = 0; i < list.length; i++) {
+            if (!isAstcExtName(list[i])) out.push(list[i]);
+          }
+          return out;
+        };
+      }
+    }
+    if (typeof gl.compressedTexImage2D === "function") {
+      var origCompressedTexImage2D = gl.compressedTexImage2D.bind(gl);
+      var ctiCalls = 0;
+      var ctiFmtSeen = Object.create(null);
+      var ctiNpotSeen = Object.create(null);
+      var ctiErrLogged = false;
+      var isPotDim = function (n) { return n > 0 && (n & (n - 1)) === 0; };
+      gl.compressedTexImage2D = function (target, level, internalformat, width, height, border, data) {
+        ctiCalls++;
+        perfStats.astcCompressedCalls = ctiCalls;
+        var watch = ctiCalls <= 16;
+        var fkey = String(internalformat);
+        if (!ctiFmtSeen[fkey]) { ctiFmtSeen[fkey] = 1; watch = true; }
+        if (!(isPotDim(width) && isPotDim(height))) {
+          var nkey = width + "x" + height;
+          if (!ctiNpotSeen[nkey]) { ctiNpotSeen[nkey] = 1; watch = true; }
+        }
+        if (!watch) return origCompressedTexImage2D.apply(gl, arguments);
+        drainGlErrors(gl);
+        var out;
+        try {
+          out = origCompressedTexImage2D.apply(gl, arguments);
+          var err = typeof gl.getError === "function" ? gl.getError() : 0;
+          if (err) {
+            perfStats.compressedTexErrorCount = (perfStats.compressedTexErrorCount || 0) + 1;
+            if (isAstcInternalFormat(Number(internalformat))) {
+              perfStats.astcErrorCount = (perfStats.astcErrorCount || 0) + 1;
+            }
+            if (!ctiErrLogged) {
+              ctiErrLogged = true;
+              console.log("@@ compressedTexImage2D GL error " + err + " fmt=0x" + (Number(internalformat) || 0).toString(16) +
+                " " + width + "x" + height + " level=" + level);
+            }
+          }
+        } catch (e) {
+          perfStats.compressedTexErrorCount = (perfStats.compressedTexErrorCount || 0) + 1;
+          if (isAstcInternalFormat(Number(internalformat))) {
+            perfStats.astcErrorCount = (perfStats.astcErrorCount || 0) + 1;
+          }
+          if (!ctiErrLogged) {
+            ctiErrLogged = true;
+            console.log("@@ compressedTexImage2D threw: " + ((e && e.message) || e));
+          }
+          throw e;
+        }
+        return out;
+      };
+    }
 
     function updateTexStats(tex, newBytes, origBytes, w, h) {
       if (!tex) return;
@@ -797,7 +955,19 @@
       return origDeleteTexture(tex);
     };
 
-    function optimizeImageToTex(target, level, fmt, type, source, curTex) {
+    function noteTexFallbackFuse(reason) {
+      texOptimizeFused = true;
+      perfStats.texHookFused = true;
+      perfStats.gpuTexFallbackCount = (perfStats.gpuTexFallbackCount || 0) + 1;
+      if (!texFallbackLogged) {
+        texFallbackLogged = true;
+        console.log("@@ WebGL texture optimization fallback (fused): " + reason);
+      }
+    }
+
+    function optimizeImageToTex(target, level, fmt, type, source, curTex, fromSub) {
+      if (texOptimizeFused) return false;
+      if (!source || source.complete === false) return false;
       var sw = source.naturalWidth || source.width || 0;
       var sh = source.naturalHeight || source.height || 0;
       if (!sw || !sh) return false;
@@ -817,31 +987,66 @@
       if (scale < 1.0) {
         dw = Math.max(1, Math.round(sw * scale));
         dh = Math.max(1, Math.round(sh * scale));
-        if (!scaleCanvas) {
-          scaleCanvas = newCanvasElement();
-          scaleCtx = scaleCanvas.getContext("2d", { alpha: true });
+        try {
+          if (!scaleCanvas) {
+            scaleCanvas = newCanvasElement();
+            scaleCtx = scaleCanvas.getContext("2d", { alpha: true });
+          }
+          if (!scaleCtx || typeof scaleCtx.drawImage !== "function") {
+            noteTexFallbackFuse("2d scale canvas unavailable");
+            return false;
+          }
+          if (scaleCanvas.width !== dw || scaleCanvas.height !== dh) {
+            scaleCanvas.width = dw;
+            scaleCanvas.height = dh;
+          } else if (!opaque) {
+            scaleCtx.clearRect(0, 0, dw, dh);
+          }
+          scaleCtx.imageSmoothingEnabled = true;
+          if ("imageSmoothingQuality" in scaleCtx) scaleCtx.imageSmoothingQuality = "medium";
+          scaleCtx.drawImage(source, 0, 0, dw, dh);
+          uploadSrc = scaleCanvas;
+          scheduleScaleCanvasReset();
+        } catch (e) {
+          noteTexFallbackFuse("scaleCanvas draw error: " + ((e && e.message) || e));
+          return false;
         }
-        if (scaleCanvas.width !== dw || scaleCanvas.height !== dh) {
-          scaleCanvas.width = dw;
-          scaleCanvas.height = dh;
-        } else if (!opaque) {
-          scaleCtx.clearRect(0, 0, dw, dh);
-        }
-        scaleCtx.imageSmoothingEnabled = true;
-        if ("imageSmoothingQuality" in scaleCtx) scaleCtx.imageSmoothingQuality = "medium";
-        scaleCtx.drawImage(source, 0, 0, dw, dh);
-        uploadSrc = scaleCanvas;
-        scheduleScaleCanvasReset();
       }
 
       var targetFmt = useRgb565 ? gl.RGB : fmt;
       var targetType = useRgb565 ? gl.UNSIGNED_SHORT_5_6_5 : type;
-      origTexImage2D(target, level, targetFmt, targetFmt, targetType, uploadSrc);
-      var bpp = useRgb565 ? 2 : bytesPerPixel(gl, fmt, type);
-      updateTexStats(curTex, dw * dh * bpp, sw * sh * 4, sw, sh);
-      perfStats.gpuTexOptimizedCount++;
-      if (useRgb565) perfStats.gpuTexRgb565Count++;
-      return true;
+      drainGlErrors(gl);
+      var uploadErr = 0;
+      var threw = false;
+      try {
+        origTexImage2D(target, level, targetFmt, targetFmt, targetType, uploadSrc);
+        uploadErr = gl.getError();
+      } catch (e) {
+        threw = true;
+        uploadErr = -1;
+      }
+      if (!threw && uploadErr === 0) {
+        var bpp = useRgb565 ? 2 : bytesPerPixel(gl, fmt, type);
+        updateTexStats(curTex, dw * dh * bpp, sw * sh * 4, sw, sh);
+        perfStats.gpuTexOptimizedCount++;
+        if (useRgb565) perfStats.gpuTexRgb565Count++;
+        return true;
+      }
+
+      // Optimization upload failed: clear the GL error, roll back to the original RGBA image upload,
+      // count the fallback and fuse the optimization for the rest of this session (never leave a black texture).
+      drainGlErrors(gl);
+      var rollbackOk = false;
+      try {
+        origTexImage2D(target, level, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+        rollbackOk = (gl.getError() === 0);
+      } catch (e2) {
+        rollbackOk = false;
+      }
+      if (!rollbackOk) drainGlErrors(gl);
+      if (rollbackOk) updateTexStats(curTex, sw * sh * 4, sw * sh * 4, sw, sh);
+      noteTexFallbackFuse("upload error=" + uploadErr + (threw ? " (exception)" : "") + (fromSub ? " [texSubImage2D]" : ""));
+      return rollbackOk;
     }
 
     gl.texImage2D = function () {
@@ -852,7 +1057,7 @@
           arguments[2] === gl.RGBA && arguments[4] === gl.UNSIGNED_BYTE &&
           arguments[5] instanceof NativeImage) {
         try {
-          if (optimizeImageToTex(target, 0, gl.RGBA, gl.UNSIGNED_BYTE, arguments[5], curTex)) return;
+          if (optimizeImageToTex(target, 0, gl.RGBA, gl.UNSIGNED_BYTE, arguments[5], curTex, false)) return;
         } catch (e) {}
       }
       var res = origTexImage2D.apply(gl, arguments);
@@ -889,7 +1094,7 @@
         // Only optimize full-texture uploads (never partial sub-region atlas writes).
         if (!meta || (meta.w === sw && meta.h === sh)) {
           try {
-            if (optimizeImageToTex(arguments[0], 0, gl.RGBA, gl.UNSIGNED_BYTE, src, curTex)) return;
+            if (optimizeImageToTex(arguments[0], 0, gl.RGBA, gl.UNSIGNED_BYTE, src, curTex, true)) return;
           } catch (e) {}
         }
       }
@@ -1532,6 +1737,94 @@
     }
   };
 
+  // Bounded wrapper installed after DownloaderUtils.Init(). The original DownloaderUtils wrapper
+  // retries generic/404 download errors forever without invoking the final callback (h), which
+  // hangs assetManager.loadAny and prevents our per-tile retry/partial rendering from running.
+  function installBoundedDownloader(dl, baseDownload) {
+    if (!dl || typeof baseDownload !== "function" || dl.__zhBoundedDlInstalled) return;
+    dl.__zhBoundedDlInstalled = true;
+    var DL_MAX_RETRIES = 2;
+    var DL_RETRY_DELAYS = [200, 500];
+    var DL_ATTEMPT_TIMEOUT_MS = 20000;
+    dl.download = function (id, url, ext, options, onComplete) {
+      var self = this || dl;
+      var argsLen = arguments.length;
+      if (argsLen < 2) return;
+      var reqId = String(id == null ? "" : id);
+      var reqUrl = String(url == null ? "" : url);
+      var attempt = 0;
+      var finished = false;
+      var retryTimer = 0;
+      var attemptTimer = 0;
+      var token = { id: reqId, url: reqUrl, cancel: null };
+      downloadDebug.calls++;
+      activeDownloadTokens.push(token);
+
+      function cleanupToken() {
+        var idx = activeDownloadTokens.indexOf(token);
+        if (idx >= 0) activeDownloadTokens.splice(idx, 1);
+      }
+      function clearTimers() {
+        if (retryTimer) { try { nativeClearTimeout(retryTimer); } catch (e) {} retryTimer = 0; }
+        if (attemptTimer) { try { nativeClearTimeout(attemptTimer); } catch (e) {} attemptTimer = 0; }
+      }
+      function finish(err, data) {
+        if (finished) return;
+        finished = true;
+        clearTimers();
+        cleanupToken();
+        if (err) downloadDebug.failures++;
+        if (typeof onComplete === "function") {
+          try { onComplete(err || null, data); } catch (e) {
+            console.log("@@ [Downloader] callback error: " + ((e && e.message) || e));
+          }
+        }
+      }
+      token.cancel = function (reason) {
+        if (finished) return;
+        downloadDebug.cancelled++;
+        finish(new Error(reason || "download cancelled"), null);
+      };
+      function scheduleRetry() {
+        attempt++;
+        downloadDebug.retries++;
+        var delay = DL_RETRY_DELAYS[Math.min(attempt - 1, DL_RETRY_DELAYS.length - 1)];
+        retryTimer = nativeSetTimeout(attemptOnce, delay);
+      }
+      function attemptOnce() {
+        if (finished) return;
+        var cbDone = false;
+        function settle(err, data) {
+          if (cbDone) return;
+          cbDone = true;
+          if (attemptTimer) { try { nativeClearTimeout(attemptTimer); } catch (e) {} attemptTimer = 0; }
+          if (finished) return;
+          if (!err) { finish(null, data); return; }
+          if (attempt < DL_MAX_RETRIES) {
+            scheduleRetry();
+          } else {
+            finish(err instanceof Error ? err : new Error(String((err && (err.message || err)) || "download failed")), null);
+          }
+        }
+        attemptTimer = nativeSetTimeout(function () {
+          attemptTimer = 0;
+          if (cbDone || finished) return;
+          cbDone = true; // ignore any late base callback
+          if (attempt < DL_MAX_RETRIES) {
+            scheduleRetry();
+          } else {
+            downloadDebug.timeouts++;
+            finish(new Error("download timeout"), null);
+          }
+        }, DL_ATTEMPT_TIMEOUT_MS);
+        try {
+          baseDownload.call(self, id, url, ext, options || {}, function (err, data) { settle(err, data); });
+        } catch (e) { settle(e, null); }
+      }
+      attemptOnce();
+    };
+  }
+
   var sysRegHooked = false;
   var patchedCM = null;
   function hookSystemRegister() {
@@ -1558,7 +1851,9 @@
         var isLog2 = id === "chunks:///_virtual/Log2.ts";
         var isTowerRA = id === "chunks:///_virtual/TowerResourceAdapter.ts";
         var isGameNet = id === "chunks:///_virtual/GameNet.ts";
-        if (isCM || isZip || isMap || isAR || isGC || isGuide || isCUI || isFacePop || isTL || isLog2 || isTowerRA || isGameNet) {
+        var isLMNV = id === "chunks:///_virtual/LobbyMapNewView.ts";
+        var isDU = id === "chunks:///_virtual/DownloaderUtils.ts";
+        if (isCM || isZip || isMap || isAR || isGC || isGuide || isCUI || isFacePop || isTL || isLog2 || isTowerRA || isGameNet || isLMNV || isDU) {
           var origDeclare = declare;
           declare = function (exportsFn, ctx) {
             var wrappedExports = function (name, val) {
@@ -1595,25 +1890,479 @@
                   };
                 } else if (isMap && name === "LobbyMapBgLoader" && val) {
                   var L = val;
-                  var origPreLoad = L.PreLoadBg;
-                  if (typeof origPreLoad === "function") {
-                    L.PreLoadBg = function () {
-                      try {
-                        var cc = window.cc;
-                        var b = cc && cc.assetManager && cc.assetManager.getBundle("EffectBundle");
-                        if (b && b._config && typeof L.GetBgSpriteFramePaths === "function") {
-                          var paths = L.GetBgSpriteFramePaths(L.BgPath);
-                          for (var i = 0; i < paths.length; i++) {
-                            var basePath = paths[i].replace(/\/spriteFrame$/, "");
-                            var info = b._config.getInfoWithPath(basePath) || b._config.getInfoWithPath(paths[i]);
-                            if (info && info.uuid) opaqueUuids.add(String(info.uuid).split("@")[0]);
+                  var MAP_BG_CONCURRENCY = 8;
+                  var MAP_BG_MAX_RETRIES = 3;
+                  var MAP_BG_RETRY_DELAYS = [400, 1000, 1800];
+                  var MAP_BG_BACKFILL_DELAYS = [1500, 3000, 6000, 6000, 6000, 6000];
+                  var MAP_BG_BACKFILL_MAX_ROUNDS = 6;
+                  var MAP_BG_EMPTY_DELAYS = [1500, 3000, 6000, 6000, 6000];
+                  var MAP_BG_EMPTY_MAX_ROUNDS = 5;
+                  var MAP_BG_TILE_TIMEOUT_MS = 6000;
+                  var liveLoaders = [];
+                  var mapBgState = { path: "", failedPaths: [], backfillTimer: 0, backfillRound: 0, backfillBusy: false, generation: 0 };
+                  var bgPendingBundleWaiters = [];
+                  var bgBundleLoading = false;
+
+                  function isLoaderAlive(inst) {
+                    try { return !!(inst && (!inst.IsAlive || inst.IsAlive())); } catch (e) { return false; }
+                  }
+                  function registerLoader(inst) {
+                    if (!inst) return;
+                    pruneLoaders();
+                    if (liveLoaders.indexOf(inst) < 0) liveLoaders.push(inst);
+                  }
+                  function pruneLoaders() {
+                    for (var i = liveLoaders.length - 1; i >= 0; i--) {
+                      if (!isLoaderAlive(liveLoaders[i])) liveLoaders.splice(i, 1);
+                    }
+                  }
+                  function countGroundTileChildren(inst) {
+                    try {
+                      var node = inst && inst.node;
+                      if (!node || node.isValid === false) return 0;
+                      var kids = node.children || [];
+                      var cnt = 0;
+                      for (var i = 0; i < kids.length; i++) {
+                        var nm = String((kids[i] && kids[i].name) || "");
+                        if (nm === "DayNightSceneOverlay" || nm === "prestigeBuidlingMap") continue;
+                        cnt++;
+                      }
+                      return cnt;
+                    } catch (e) { return 0; }
+                  }
+                  function releaseList(list) {
+                    if (!list) return;
+                    for (var i = 0; i < list.length; i++) {
+                      try { list[i] && list[i].decRef && list[i].decRef(); } catch (e) {}
+                    }
+                  }
+                  function flushPendingBgCallbacks() {
+                    var cbs = (L.mPendingLoadCallbacks || []).slice();
+                    L.mPendingLoadCallbacks.length = 0;
+                    for (var i = 0; i < cbs.length; i++) {
+                      try { if (typeof cbs[i] === "function") cbs[i](); } catch (e) {
+                        console.log("@@ [MapBg] pending callback error: " + ((e && e.message) || e));
+                      }
+                    }
+                  }
+                  function collectOpaqueUuids(bundle, bgPath) {
+                    try {
+                      if (bundle && bundle._config && typeof L.GetBgSpriteFramePaths === "function") {
+                        var paths = L.GetBgSpriteFramePaths(bgPath || L.BgPath);
+                        for (var i = 0; i < paths.length; i++) {
+                          var basePath = paths[i].replace(/\/spriteFrame$/, "");
+                          var info = bundle._config.getInfoWithPath(basePath) || bundle._config.getInfoWithPath(paths[i]);
+                          if (info && info.uuid) opaqueUuids.add(String(info.uuid).split("@")[0]);
+                        }
+                      }
+                    } catch (e) {}
+                  }
+                  function cleanupFailedTile(bundle, path, type) {
+                    try {
+                      if (bundle && typeof bundle.release === "function") bundle.release(path, type);
+                    } catch (e) {}
+                    try {
+                      var info = (bundle && bundle._config && typeof bundle._config.getInfoWithPath === "function")
+                        ? (bundle._config.getInfoWithPath(path, type) || bundle._config.getInfoWithPath(path)) : null;
+                      var uuid = info && info.uuid;
+                      var am = window.cc && window.cc.assetManager;
+                      if (uuid && am) {
+                        if (am._files && typeof am._files.remove === "function") am._files.remove(uuid);
+                        if (am._parsed && typeof am._parsed.remove === "function") am._parsed.remove(uuid);
+                      }
+                    } catch (e) {}
+                  }
+                  function loadPathsControlled(bundle, paths, type, onDone) {
+                    var total = paths.length;
+                    if (!total) { onDone([], []); return; }
+                    var results = new Array(total);
+                    var failed = [];
+                    var completed = 0;
+                    var active = 0;
+                    var pending = [];
+
+                    function finishTask() {
+                      active = Math.max(0, active - 1);
+                      while (pending.length && active < MAP_BG_CONCURRENCY) {
+                        var nextFn = pending.shift();
+                        active++;
+                        try { nextFn(); } catch (e) {}
+                      }
+                    }
+                    function startTask(fn) {
+                      if (active < MAP_BG_CONCURRENCY) {
+                        active++;
+                        try { fn(); } catch (e) {}
+                      } else {
+                        pending.push(fn);
+                      }
+                    }
+                    function finishAll() {
+                      var okList = [];
+                      for (var k = 0; k < results.length; k++) if (results[k]) okList.push(results[k]);
+                      onDone(okList, failed);
+                    }
+                    function attemptTile(idx, attempt) {
+                      var p = paths[idx];
+                      startTask(function () {
+                        var settled = false;
+                        var tileTimer = 0;
+                        function cancelPendingForTile() {
+                          try {
+                            var info = (bundle && bundle._config && typeof bundle._config.getInfoWithPath === "function")
+                              ? (bundle._config.getInfoWithPath(p) || bundle._config.getInfoWithPath(String(p).replace(/\/spriteFrame$/, "")))
+                              : null;
+                            var uuid = info && info.uuid;
+                            if (uuid) cancelPendingDownloadsForUuid(uuid);
+                          } catch (e) {}
+                        }
+                        function settle(err, asset, timedOut) {
+                          if (settled) return;
+                          settled = true;
+                          if (tileTimer) { try { nativeClearTimeout(tileTimer); } catch (e) {} tileTimer = 0; }
+                          finishTask();
+                          if (!err && asset) {
+                            results[idx] = asset;
+                            completed++;
+                            if (completed >= total) finishAll();
+                            return;
+                          }
+                          var msg = (err && (err.message || err)) || "asset empty";
+                          try { cleanupFailedTile(bundle, p, type); } catch (e) {}
+                          if (attempt < MAP_BG_MAX_RETRIES) {
+                            mapBgDebug.retryCount = (Number(mapBgDebug.retryCount) || 0) + 1;
+                            var delay = MAP_BG_RETRY_DELAYS[Math.min(attempt, MAP_BG_RETRY_DELAYS.length - 1)];
+                            // Free the concurrency slot while backing off so slow/failed tiles never starve the rest.
+                            nativeSetTimeout(function () { attemptTile(idx, attempt + 1); }, delay);
+                          } else {
+                            failed.push({ path: p, error: msg, index: idx, timeout: !!timedOut });
+                            completed++;
+                            if (completed >= total) finishAll();
                           }
                         }
-                      } catch (e) {}
-                      return origPreLoad.apply(this, arguments);
+                        tileTimer = nativeSetTimeout(function () {
+                          tileTimer = 0;
+                          if (settled) return;
+                          cancelPendingForTile();
+                          settle(new Error("tile load timeout (" + MAP_BG_TILE_TIMEOUT_MS + "ms)"), null, true);
+                        }, MAP_BG_TILE_TIMEOUT_MS);
+                        try {
+                          bundle.load(p, type, function (err, asset) { settle(err, asset, false); });
+                        } catch (e) { settle(e, null, false); }
+                      });
+                    }
+                    for (var i = 0; i < total; i++) attemptTile(i, 0);
+                  }
+                  function ensureEffectBundle(cb) {
+                    var am = window.cc && window.cc.assetManager;
+                    var b = am && typeof am.getBundle === "function" ? am.getBundle("EffectBundle") : null;
+                    if (b) { cb(null, b); return; }
+                    bgPendingBundleWaiters.push(cb);
+                    if (bgBundleLoading) return;
+                    bgBundleLoading = true;
+                    function finish(err, bundle) {
+                      bgBundleLoading = false;
+                      var waiters = bgPendingBundleWaiters.slice();
+                      bgPendingBundleWaiters.length = 0;
+                      for (var i = 0; i < waiters.length; i++) {
+                        try { waiters[i](err, bundle); } catch (e) {}
+                      }
+                    }
+                    if (!am || typeof am.loadBundle !== "function") {
+                      finish(new Error("assetManager 不可用"), null);
+                      return;
+                    }
+                    try {
+                      am.loadBundle("EffectBundle", function (err, loaded) {
+                        if (err || !loaded) finish(err || new Error("EffectBundle 加载失败"), null);
+                        else finish(null, loaded);
+                      });
+                    } catch (e) { finish(e, null); }
+                  }
+                  function cancelBackfill() {
+                    if (mapBgState.backfillTimer) {
+                      try { nativeClearTimeout(mapBgState.backfillTimer); } catch (e) {}
+                      mapBgState.backfillTimer = 0;
+                    }
+                    mapBgState.generation = (Number(mapBgState.generation) || 0) + 1;
+                    mapBgState.failedPaths = [];
+                    mapBgState.backfillRound = 0;
+                    mapBgState.backfillBusy = false;
+                  }
+                  function rebuildLiveLoaders() {
+                    pruneLoaders();
+                    var list = (L.mBgList || []).slice();
+                    for (var i = 0; i < liveLoaders.length; i++) {
+                      var inst = liveLoaders[i];
+                      try {
+                        if (inst && inst.IsAlive && inst.IsAlive() && typeof inst.CreateBgItems === "function") {
+                          inst.CreateBgItems(list.slice(), null, !!inst.mCurIsDark);
+                        }
+                      } catch (e) {
+                        console.log("@@ [MapBg] live loader refresh error: " + ((e && e.message) || e));
+                      }
+                    }
+                  }
+                  function armBackfillTimer() {
+                    if (!mapBgState.failedPaths || !mapBgState.failedPaths.length) return;
+                    if (mapBgState.backfillRound >= MAP_BG_BACKFILL_MAX_ROUNDS) return;
+                    if (mapBgState.backfillTimer) {
+                      try { nativeClearTimeout(mapBgState.backfillTimer); } catch (e) {}
+                    }
+                    var delay = MAP_BG_BACKFILL_DELAYS[Math.min(mapBgState.backfillRound, MAP_BG_BACKFILL_DELAYS.length - 1)];
+                    mapBgState.backfillTimer = nativeSetTimeout(runBackfillRound, delay);
+                  }
+                  function runBackfillRound() {
+                    mapBgState.backfillTimer = 0;
+                    if (mapBgState.backfillBusy) return;
+                    if (!mapBgState.failedPaths || !mapBgState.failedPaths.length) return;
+                    if (mapBgState.path && mapBgState.path !== L.BgPath) return;
+                    var am = window.cc && window.cc.assetManager;
+                    var bundle = am && typeof am.getBundle === "function" ? am.getBundle("EffectBundle") : null;
+                    var type = window.cc && window.cc.SpriteFrame;
+                    if (!bundle || !type) {
+                      mapBgState.backfillRound++;
+                      armBackfillTimer();
+                      return;
+                    }
+                    mapBgState.backfillBusy = true;
+                    var myGen = mapBgState.generation;
+                    var paths = mapBgState.failedPaths.slice();
+                    mapBgDebug.backfillRounds = (Number(mapBgDebug.backfillRounds) || 0) + 1;
+                    console.log("@@ [MapBg] backfill round " + (mapBgState.backfillRound + 1) + ": retrying " + paths.length + " tile(s)");
+                    collectOpaqueUuids(bundle, mapBgState.path || L.BgPath);
+                    loadPathsControlled(bundle, paths, type, function (okList, failed) {
+                      if (myGen !== mapBgState.generation) {
+                        releaseList(okList);
+                        return;
+                      }
+                      mapBgState.backfillBusy = false;
+                      mapBgState.backfillRound++;
+                      var added = 0;
+                      var curList = L.mBgList || [];
+                      var existingNames = Object.create(null);
+                      for (var i = 0; i < curList.length; i++) {
+                        var nm = curList[i] && curList[i].name;
+                        if (nm) existingNames[nm] = 1;
+                      }
+                      for (var j = 0; j < okList.length; j++) {
+                        var sf = okList[j];
+                        if (!sf) continue;
+                        var key = sf.name || "";
+                        if (key && existingNames[key]) {
+                          try { sf.decRef && sf.decRef(); } catch (e) {}
+                          continue;
+                        }
+                        if (key) existingNames[key] = 1;
+                        try { sf.packable = false; sf.addRef(); } catch (e) {}
+                        curList.push(sf);
+                        added++;
+                      }
+                      if (added > 0) {
+                        L.mBgList = curList;
+                        if (!L.mLoadingBgPath || L.mLoadingBgPath === L.BgPath) L.mCurLoadBgPath = L.BgPath;
+                        mapBgDebug.tilesLoaded = curList.length;
+                        mapBgDebug.tilesFailed = failed.length;
+                        console.log("@@ [MapBg] backfill added " + added + " tile(s); loaded=" + curList.length + " failed=" + failed.length);
+                        rebuildLiveLoaders();
+                      } else {
+                        mapBgDebug.tilesFailed = failed.length;
+                      }
+                      mapBgState.failedPaths = [];
+                      for (var k = 0; k < failed.length; k++) mapBgState.failedPaths.push(failed[k].path);
+                      if (mapBgState.failedPaths.length) armBackfillTimer();
+                    });
+                  }
+                  function scheduleBackfill(failed, path) {
+                    mapBgState.path = path;
+                    mapBgState.failedPaths = [];
+                    for (var i = 0; i < (failed || []).length; i++) mapBgState.failedPaths.push(failed[i].path);
+                    mapBgDebug.tilesFailed = mapBgState.failedPaths.length;
+                    mapBgState.backfillRound = 0;
+                    if (mapBgState.backfillTimer) {
+                      try { nativeClearTimeout(mapBgState.backfillTimer); } catch (e) {}
+                      mapBgState.backfillTimer = 0;
+                    }
+                    if (!mapBgState.failedPaths.length) return;
+                    armBackfillTimer();
+                  }
+                  function scheduleEmptyGroundGuard(inst) {
+                    if (!inst || !isLoaderAlive(inst)) return;
+                    if (countGroundTileChildren(inst) > 0) {
+                      inst.__zhEmptyGroundAttempts = 0;
+                      if (inst.__zhEmptyGroundTimer) {
+                        try { nativeClearTimeout(inst.__zhEmptyGroundTimer); } catch (e) {}
+                        inst.__zhEmptyGroundTimer = 0;
+                      }
+                      return;
+                    }
+                    if (inst.__zhEmptyGroundTimer) return;
+                    var attempts = Number(inst.__zhEmptyGroundAttempts) || 0;
+                    if (attempts >= MAP_BG_EMPTY_MAX_ROUNDS) return;
+                    var delay = MAP_BG_EMPTY_DELAYS[Math.min(attempts, MAP_BG_EMPTY_DELAYS.length - 1)];
+                    inst.__zhEmptyGroundTimer = nativeSetTimeout(function () {
+                      inst.__zhEmptyGroundTimer = 0;
+                      if (!isLoaderAlive(inst)) return;
+                      if (countGroundTileChildren(inst) > 0) { inst.__zhEmptyGroundAttempts = 0; return; }
+                      if (L.mLoadingBgPath === L.BgPath) {
+                        scheduleEmptyGroundGuard(inst);
+                        return;
+                      }
+                      inst.__zhEmptyGroundAttempts = (Number(inst.__zhEmptyGroundAttempts) || 0) + 1;
+                      mapBgDebug.selfHealRounds = Math.max(Number(mapBgDebug.selfHealRounds) || 0, inst.__zhEmptyGroundAttempts);
+                      console.log("@@ [MapBg] empty-ground self-heal retry " + inst.__zhEmptyGroundAttempts + "/" + MAP_BG_EMPTY_MAX_ROUNDS + " (path=" + L.BgPath + ")");
+                      try {
+                        if (!L.mBgList || L.mBgList.length === 0) {
+                          L.mCurLoadBgPath = "";
+                          L.mLoadingBgPath = "";
+                        }
+                        inst.LoadBg(undefined, !!L.IsBgDark);
+                      } catch (e) {
+                        console.log("@@ [MapBg] self-heal LoadBg error: " + ((e && e.message) || e));
+                      }
+                    }, delay);
+                  }
+                  function onAllTilesLoaded(path, okList, failed, prevList, myVer, totalPaths) {
+                    if (myVer !== L.mBgLoadVersion) {
+                      releaseList(okList);
+                      return;
+                    }
+                    mapBgDebug.tilesTotal = totalPaths;
+                    mapBgDebug.path = path;
+                    if (okList.length > 0) {
+                      for (var i = 0; i < okList.length; i++) {
+                        try { okList[i].packable = false; okList[i].addRef(); } catch (e) {}
+                      }
+                      L.mBgList = okList;
+                      L.mCurLoadBgPath = path;
+                      L.mLoadingBgPath = "";
+                      mapBgDebug.tilesLoaded = okList.length;
+                      mapBgDebug.tilesFailed = failed.length;
+                      if (failed.length) {
+                        console.log("@@ [MapBg] " + path + " partial load " + okList.length + "/" + totalPaths + " tiles; firstErr=" +
+                          (failed[0] ? (failed[0].path + " :: " + failed[0].error) : "?"));
+                        scheduleBackfill(failed, path);
+                      } else {
+                        cancelBackfill();
+                      }
+                      try {
+                        flushPendingBgCallbacks();
+                      } finally {
+                        releaseList(prevList);
+                      }
+                      try { if (typeof L.PreDownloadNext === "function") L.PreDownloadNext(); } catch (e) {}
+                    } else {
+                      L.mLoadingBgPath = "";
+                      if (!L.mBgList || !L.mBgList.length) L.mBgList = prevList || [];
+                      mapBgDebug.tilesLoaded = (L.mBgList && L.mBgList.length) || 0;
+                      mapBgDebug.tilesFailed = failed.length;
+                      console.log("@@ [MapBg] 背景图加载失败：all " + totalPaths + " tiles failed (path=" + path +
+                        (failed[0] ? "; firstErr=" + failed[0].path + " :: " + failed[0].error : "") + "); scheduling backfill");
+                      flushPendingBgCallbacks();
+                      scheduleBackfill(failed, path);
+                    }
+                  }
+
+                  L.PreLoadBg = function (cb, workBudget) {
+                    var n = L.BgPath;
+                    if (L.mCurLoadBgPath == n && L.mBgList && L.mBgList.length > 0) {
+                      if (mapBgState.path === n && mapBgState.failedPaths && mapBgState.failedPaths.length &&
+                          !mapBgState.backfillTimer && !mapBgState.backfillBusy &&
+                          mapBgState.backfillRound < MAP_BG_BACKFILL_MAX_ROUNDS) {
+                        armBackfillTimer();
+                      }
+                      if (typeof cb === "function") cb();
+                      return;
+                    }
+                    if (L.mLoadingBgPath == n) {
+                      if (typeof cb === "function") L.mPendingLoadCallbacks.push(cb);
+                      return;
+                    }
+                    cancelBackfill();
+                    mapBgState.path = n;
+                    var prevList = L.mBgList || [];
+                    L.mLoadingBgPath = n;
+                    L.mBgLoadVersion = (Number(L.mBgLoadVersion) || 0) + 1;
+                    var myVer = L.mBgLoadVersion;
+                    if (typeof cb === "function") L.mPendingLoadCallbacks.push(cb);
+                    if (workBudget && workBudget.active) {
+                      L.mBgBudgetVersion = (Number(L.mBgBudgetVersion) || 0) + 1;
+                    }
+                    var paths = (typeof L.GetBgSpriteFramePaths === "function") ? L.GetBgSpriteFramePaths(n) : [];
+                    var totalPaths = paths ? paths.length : 0;
+                    mapBgDebug.tilesTotal = totalPaths;
+                    mapBgDebug.tilesLoaded = 0;
+                    mapBgDebug.tilesFailed = 0;
+                    mapBgDebug.path = n;
+                    if (!totalPaths) {
+                      L.mLoadingBgPath = "";
+                      if (!L.mBgList || !L.mBgList.length) L.mBgList = prevList;
+                      console.log("@@ [MapBg] 背景图加载失败：文件清单为空，path=" + n);
+                      flushPendingBgCallbacks();
+                      return;
+                    }
+                    ensureEffectBundle(function (err, bundle) {
+                      if (myVer !== L.mBgLoadVersion) return;
+                      var type = window.cc && window.cc.SpriteFrame;
+                      if (err || !bundle || !type) {
+                        L.mLoadingBgPath = "";
+                        if (!L.mBgList || !L.mBgList.length) L.mBgList = prevList;
+                        console.log("@@ [MapBg] 背景图加载失败：EffectBundle 未加载/不可用（" +
+                          ((err && (err.message || err)) || "unknown") + "）");
+                        flushPendingBgCallbacks();
+                        return;
+                      }
+                      collectOpaqueUuids(bundle, n);
+                      loadPathsControlled(bundle, paths, type, function (okList, failed) {
+                        onAllTilesLoaded(n, okList, failed, prevList, myVer, totalPaths);
+                      });
+                    });
+                  };
+                  L.PreDownloadNext = function (cb) { if (typeof cb === "function") cb(); };
+                  if (L.prototype && typeof L.prototype.ReleaseBg === "function") {
+                    var origReleaseBg = L.prototype.ReleaseBg;
+                    L.prototype.ReleaseBg = function () {
+                      var res;
+                      try {
+                        res = origReleaseBg.apply(this, arguments);
+                      } finally {
+                        L.mCurLoadBgPath = "";
+                        L.mLoadingBgPath = "";
+                        L.mBgLoadVersion = (Number(L.mBgLoadVersion) || 0) + 1;
+                        cancelBackfill();
+                        mapBgDebug.tilesLoaded = 0;
+                        mapBgDebug.tilesFailed = 0;
+                        for (var ri = 0; ri < liveLoaders.length; ri++) {
+                          var rli = liveLoaders[ri];
+                          if (rli && rli.__zhEmptyGroundTimer) {
+                            try { nativeClearTimeout(rli.__zhEmptyGroundTimer); } catch (e) {}
+                            rli.__zhEmptyGroundTimer = 0;
+                          }
+                        }
+                        // Answer/clear any pending PreLoadBg callbacks so a destroyed caller never hangs.
+                        try { flushPendingBgCallbacks(); } catch (e) {
+                          try { L.mPendingLoadCallbacks.length = 0; } catch (x) {}
+                        }
+                      }
+                      return res;
                     };
                   }
-                  L.PreDownloadNext = function (cb) { if (typeof cb === "function") cb(); };
+                  if (L.prototype && typeof L.prototype.LoadBg === "function") {
+                    var origLoadBg = L.prototype.LoadBg;
+                    L.prototype.LoadBg = function (e, t) {
+                      registerLoader(this);
+                      return origLoadBg.apply(this, arguments);
+                    };
+                  }
+                  if (L.prototype && typeof L.prototype.CreateBgItems === "function") {
+                    var origCreateBgItems = L.prototype.CreateBgItems;
+                    L.prototype.CreateBgItems = function (e, t, n) {
+                      registerLoader(this);
+                      var res = origCreateBgItems.apply(this, arguments);
+                      try { scheduleEmptyGroundGuard(this); } catch (err) {}
+                      return res;
+                    };
+                  }
                 } else if (isAR && name === "AssetRelease" && val && val.prototype) {
                   var origUpdate = val.prototype.update;
                   val.prototype.update = function (dt) {
@@ -1755,6 +2504,88 @@
                     };
                     val.prototype.OnRelease.__zhWrapped = true;
                   }
+                } else if (isDU && name === "DownloaderUtils" && val && typeof val.Init === "function" && !val.__zhBoundedInitPatched) {
+                  var DU = val;
+                  var origDUInit = DU.Init;
+                  DU.Init = function () {
+                    var am = window.cc && window.cc.assetManager;
+                    var dl = am && am.downloader;
+                    if (dl && !dl.__zhBaseDownload && typeof dl.download === "function") {
+                      try { dl.__zhBaseDownload = dl.download; } catch (e) {}
+                    }
+                    var res = origDUInit.apply(this, arguments);
+                    try {
+                      dl = am && am.downloader;
+                      var baseDl = dl && dl.__zhBaseDownload ? dl.__zhBaseDownload : null;
+                      if (dl && typeof baseDl === "function") {
+                        dl.__zhBoundedDlInstalled = false; // re-install if Init is called more than once
+                        installBoundedDownloader(dl, baseDl);
+                      }
+                    } catch (e2) {
+                      console.log("@@ [Downloader] bounded wrapper install error: " + ((e2 && e2.message) || e2));
+                    }
+                    return res;
+                  };
+                  DU.__zhBoundedInitPatched = true;
+                } else if (isLMNV && name === "LobbyMapNewView" && val && val.prototype &&
+                           typeof val.prototype.CullingOutsideNode === "function" &&
+                           !val.prototype.__zhCullGuardPatched) {
+                  var origCullOutsideNode = val.prototype.CullingOutsideNode;
+                  val.prototype.CullingOutsideNode = function () {
+                    var res = origCullOutsideNode.apply(this, arguments);
+                    try {
+                      var bgNode = this.m_Node_bgSmall;
+                      var selfNode = this.node;
+                      if (bgNode && bgNode.isValid !== false && bgNode.activeInHierarchy !== false &&
+                          bgNode.children && bgNode.children.length > 0 &&
+                          selfNode && selfNode.isValid !== false && selfNode.activeInHierarchy !== false) {
+                        var tiles = [];
+                        for (var ti = 0; ti < bgNode.children.length; ti++) {
+                          var tch = bgNode.children[ti];
+                          if (!tch || tch.isValid === false) continue;
+                          var tnm = String(tch.name || "");
+                          if (tnm === "DayNightSceneOverlay" || tnm === "prestigeBuidlingMap") continue;
+                          tiles.push(tch);
+                        }
+                        if (tiles.length > 0) {
+                          var visibleCount = 0;
+                          for (var tj = 0; tj < tiles.length; tj++) {
+                            var top = 0;
+                            try {
+                              if (typeof tiles[tj].k_opacity === "number") {
+                                top = tiles[tj].k_opacity;
+                              } else if (typeof tiles[tj].getComponent === "function") {
+                                var tu = tiles[tj].getComponent("cc.UIOpacity");
+                                top = tu ? tu.opacity : 255;
+                              } else {
+                                top = 255;
+                              }
+                            } catch (e) { top = 255; }
+                            if (top > 0) visibleCount++;
+                          }
+                          if (visibleCount === 0) {
+                            mapBgDebug.cullGuardHits = (Number(mapBgDebug.cullGuardHits) || 0) + 1;
+                            if (!mapBgDebug.cullGuardLogged) {
+                              mapBgDebug.cullGuardLogged = true;
+                              console.log("@@ [CullingGuard] all " + tiles.length + " ground tiles were culled to opacity 0; restoring visible (hits=" + mapBgDebug.cullGuardHits + ")");
+                            }
+                            for (var tk = 0; tk < tiles.length; tk++) {
+                              try {
+                                if (typeof tiles[tk].k_opacity === "number") {
+                                  tiles[tk].k_opacity = 255;
+                                } else if (typeof tiles[tk].getComponent === "function") {
+                                  var tuo = tiles[tk].getComponent("cc.UIOpacity");
+                                  if (tuo) tuo.opacity = 255;
+                                }
+                              } catch (e) {}
+                            }
+                          }
+                        }
+                      }
+                    } catch (e) {}
+                    return res;
+                  };
+                  val.prototype.__zhCullGuardPatched = true;
                 }
               } catch (e) {
                 console.log("@@ modHook err " + id + ": " + e);
