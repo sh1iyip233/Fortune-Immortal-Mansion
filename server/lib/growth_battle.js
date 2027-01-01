@@ -678,17 +678,27 @@ module.exports = function createBattleHandlers(api, C) {
         const battleType = num(body && body.BattleTypeId, 1) || 1;
         const reqIndex = num(body && body.ReqIndex);
         const sim = buildSimulateBattle(s, stageId, battleType);
+        const details = typeof api.buildFightDetailsV2 === "function"
+          ? api.buildFightDetailsV2(s, sim.battle, {
+              win: sim.winTeamId === 1,
+              seed: 1,
+              reportId: sim.reportId,
+              battleType: battleType,
+              stageId: stageId,
+              monsterGroupId: sim.battle.MonsterGroupId
+            })
+          : {
+              Attacker: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+              Defender: { FairysDetail: [], FaBaosDetail: [], SutraDetail: [], totalDamage: 1 },
+              FightTime: 12,
+              comment: 0,
+              cpPressInfo: 0,
+              failreason: 0
+            };
         const resp = {
           Battle: sim.battle,
           WinTeamId: sim.winTeamId,
-          Details: {
-            Attacker: {},
-            Defender: {},
-            FightTime: 12,
-            comment: 0,
-            cpPressInfo: 0,
-            failreason: 0
-          },
+          Details: details,
           Params: [],
           Version: "4.6.3.0",
           ErrorCode: sim.errorCode,

@@ -3269,6 +3269,212 @@ function fairyBattleSkillMaps(row, starNum, starStage) {
   return { ids: ids, lvs: lvs };
 }
 
+let showSkinIdCache = null;
+function validShowSkinId(raw) {
+  const id = Number(raw);
+  if (!Number.isFinite(id) || id <= 0) return 0;
+  if (!showSkinIdCache) {
+    showSkinIdCache = new Set();
+    try {
+      const rows = config.rawTable("show_tbshowskin") || [];
+      (Array.isArray(rows) ? rows : []).forEach(function (row) {
+        const sid = Number(row && row.id);
+        if (sid > 0 && row && row.image) showSkinIdCache.add(sid);
+      });
+    } catch (e) { showSkinIdCache = new Set(); }
+  }
+  return showSkinIdCache.has(id) ? id : 0;
+}
+
+function hashSeed32(text) {
+  let h = 2166136261 >>> 0;
+  const str = String(text || "");
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h >>> 0;
+}
+
+const FIGHT_STAT_MULTIPLIERS = [1.0, 1.28, 0.86, 1.14, 0.95, 1.09, 0.92, 1.2];
+
+// Build a FightDetailsStructV2 with deterministic per-fighter damage/hurt stats.
+// The client uses FighterDetailStruct.Id (fairy CfgId), FighterId (unique),
+// SkinId (0 or a valid TbShowSkin id) and Details[8]/[21000] for both the MVP
+// showcase and the 输出/承伤 analysis list.
+function buildFightDetailsV2(s, battleOrBundle, opts) {
+  const o = opts || {};
+  const src = battleOrBundle || {};
+  const attacker = src.Attacker || src.attacker || {};
+  const defender = src.Defender || src.defender || {};
+  const seedStr = [
+    String(o.reportId || src.ReportUniqueId || "battle"),
+    String(o.seed || src.RandomSeed || 0),
+    String(o.battleType || 0),
+    String(o.stageId || 0)
+  ].join("|");
+  const seedHash = hashSeed32(seedStr);
+  const atkCombat = Math.max(1, Number(attacker.Combat) || (s ? playerCombatScore(s) : 1000));
+  const defCombat = Math.max(1, Number(defender.Combat) || 1000);
+  const fightTime = Math.max(1, 8 + (seedHash % 15));
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  function buildTeamDetails(team, baseCombat, teamTag, isDefender) {
+    const rawList = [];
+    const battleFairies = Array.isArray(team && team.BattleFairyList) ? team.BattleFairyList : [];
+    battleFairies.slice(0, 8).forEach(function (entry) {
+      if (entry) rawList.push({ entry: entry, fairy: entry.Fairy || entry.fairy || entry });
+    });
+    if (!rawList.length && !isDefender) {
+      const sex = Number(s && s.player && s.player.sex) === 0 ? 0 : 1;
+      const fallbackId = sex === 0 ? 82000 : 81000;
+      rawList.push({
+        entry: { PosId: 1, Fairy: { CfgId: fallbackId, Combat: baseCombat, CurrentSkinId: 0 } },
+        fairy: { CfgId: fallbackId, Combat: baseCombat, CurrentSkinId: 0 }
+      });
+    }
+    if (!rawList.length && isDefender) {
+      const groupId = Number(o.monsterGroupId || src.MonsterGroupId || 0);
+      let mids = [];
+      if (groupId > 0) {
+        try {
+          const groups = config.rawTable("monster_tbmonstergroup") || [];
+          const groupRow = (Array.isArray(groups) ? groups : []).find(function (g) {
+            return Number(g && (g.groupId !== undefined ? g.groupId : g.id)) === groupId;
+          });
+          if (groupRow && Array.isArray(groupRow.monsterId)) mids = groupRow.monsterId.slice(0, 5);
+          else if (groupRow && Number(groupRow.monsterId) > 0) mids = [Number(groupRow.monsterId)];
+        } catch (e) { mids = []; }
+      }
+      if (!mids.length) mids = [81000];
+      mids.forEach(function (mid, idx) {
+        const fid = Number(mid) || 81000;
+        const power = Math.max(1, Math.round(baseCombat / Math.max(1, mids.length)));
+        rawList.push({
+          entry: { PosId: idx + 1, Fairy: { CfgId: fid, Combat: power, CurrentSkinId: 0 } },
+          fairy: { CfgId: fid, Combat: power, CurrentSkinId: 0 }
+        });
+      });
+    }
+    const powers = rawList.map(function (item) {
+      const f = item.fairy || {};
+      return Math.max(1, Number(f.Combat) || Number(item.entry && item.entry.Combat) || Math.round(baseCombat / Math.max(1, rawList.length)));
+    });
+    const avgPower = powers.reduce(function (a, b) { return a + b; }, 0) / Math.max(1, powers.length);
+    const base = isDefender
+      ? Math.max(1000, Math.round(defCombat * 0.08 + atkCombat * 2))
+      : Math.max(1000, Math.round(atkCombat * 4 + defCombat * 0.08));
+    const rot = seedHash % FIGHT_STAT_MULTIPLIERS.length;
+    const fairysDetail = rawList.map(function (item, idx) {
+      const f = item.fairy || {};
+      const entry = item.entry || {};
+      let cfgId = Number(f.CfgId !== undefined ? f.CfgId : (entry.Id !== undefined ? entry.Id : f.cfgId));
+      if (!(cfgId > 0)) cfgId = Number(entry.Fairy && entry.Fairy.CfgId) || (isDefender ? 81000 : (Number(s && s.player && s.player.sex) === 0 ? 82000 : 81000));
+      const pos = Number(entry.PosId || entry.PosIndex || f.PosIndex) || (idx + 1);
+      const skinRaw = (f.CurrentSkinId !== undefined) ? f.CurrentSkinId : ((f.currentSkinId !== undefined) ? f.currentSkinId : entry.SkinId);
+      const skinId = validShowSkinId(skinRaw);
+      const mult = FIGHT_STAT_MULTIPLIERS[(idx + rot) % FIGHT_STAT_MULTIPLIERS.length];
+      const unit = (hashSeed32(seedStr + "|" + teamTag + "|" + idx + "|" + cfgId) % 100000) / 100000;
+      const powerScale = 0.78 + 0.44 * (powers[idx] / Math.max(1, avgPower));
+      let dmg = Math.max(120, Math.round(base * mult * powerScale * (0.94 + unit * 0.12))) + idx;
+      if (!Number.isFinite(dmg) || dmg <= 0) dmg = 120 + idx;
+      const hurtUnit = (hashSeed32(seedStr + "|" + teamTag + "|hurt|" + idx + "|" + cfgId) % 100000) / 100000;
+      let hurt = Math.max(80, Math.round(dmg * (0.36 + hurtUnit * 0.32)));
+      if (!Number.isFinite(hurt) || hurt <= 0) hurt = 80 + idx;
+      return {
+        Id: cfgId,
+        FighterId: (isDefender ? 200000 : 100000) + idx + 1,
+        PosIndex: pos,
+        SkinId: skinId,
+        Details: { "8": dmg, "21000": hurt }
+      };
+    });
+    fairysDetail.forEach(function (fd, idx) {
+      for (let j = 0; j < idx; j++) {
+        if (Number(fairysDetail[j].Details["8"]) === Number(fd.Details["8"])) {
+          fd.Details["8"] = Number(fd.Details["8"]) + (idx - j) * 37;
+        }
+      }
+    });
+    function buildExtraDetails(list, tag, idBase) {
+      if (!Array.isArray(list)) return [];
+      const out = [];
+      list.slice(0, 5).forEach(function (entry, idx) {
+        const holder = entry && (entry.Fabao || entry.Artifact || entry.Fairy || entry);
+        const id = Number((holder && (holder.CfgId !== undefined ? holder.CfgId : holder.FabaoId)) || (entry && (entry.FabaoId || entry.Id)) || 0);
+        if (!(id > 0)) return;
+        const unit = (hashSeed32(seedStr + "|" + teamTag + "|" + tag + "|" + idx + "|" + id) % 100000) / 100000;
+        const dmg = Math.max(100, Math.round(base * 0.22 * (0.8 + unit * 0.4))) + idx;
+        const hurt = Math.max(60, Math.round(dmg * (0.32 + unit * 0.2)));
+        out.push({
+          Id: id,
+          FighterId: idBase + idx + 1,
+          PosIndex: Number(entry.PosId || entry.PosIndex) || (idx + 1),
+          SkinId: validShowSkinId(holder && holder.SkinId),
+          Details: { "8": dmg, "21000": hurt }
+        });
+      });
+      return out;
+    }
+    const faBaosDetail = buildExtraDetails(team && team.BattleFabaoList, "fabao", isDefender ? 220000 : 120000);
+    const sutraDetail = buildExtraDetails(team && team.BattleArtifactList, "sutra", isDefender ? 230000 : 130000);
+    const totalDamage = fairysDetail.concat(faBaosDetail, sutraDetail).reduce(function (sum, fd) {
+      return sum + (Number(fd.Details && fd.Details["8"]) || 0);
+    }, 0);
+    return {
+      FairysDetail: fairysDetail,
+      FaBaosDetail: faBaosDetail,
+      SutraDetail: sutraDetail,
+      totalDamage: Math.max(1, totalDamage),
+      fightTs: nowSec
+    };
+  }
+
+  const attackerDetails = buildTeamDetails(attacker, atkCombat, "atk", false);
+  const defenderDetails = buildTeamDetails(defender, defCombat, "def", true);
+  return {
+    Attacker: attackerDetails,
+    Defender: defenderDetails,
+    RoleBoss: defenderDetails,
+    FightTime: fightTime,
+    comment: 0,
+    cpPressInfo: 0,
+    failreason: 0,
+    MonsterInheritPros: [],
+    PreMonsterInheritPros: [],
+    RoleBossInfo: {
+      Name: String(defender.Name || "邪修"),
+      Skills: [],
+      Props: { "1": Math.max(1, Math.round(defCombat * 12)), "21000": Math.max(1, Math.round(defCombat * 12)) },
+      Combat: Math.max(1, Math.round(defCombat))
+    },
+    MonsterDetail: []
+  };
+}
+
+function storeProtoBattleRecord(s, recordId, respObj) {
+  const id = String(recordId || "");
+  if (!id || !respObj || typeof proto.encodeMessage !== "function") return;
+  try {
+    const buf = proto.encodeMessage("SCFightResultRespV2", respObj);
+    if (!s.battleRecords || typeof s.battleRecords !== "object") s.battleRecords = {};
+    s.battleRecords[id] = {
+      createdAt: Date.now(),
+      encoding: "proto",
+      data: Buffer.from(buf).toString("base64")
+    };
+    const keys = Object.keys(s.battleRecords);
+    if (keys.length > 50) {
+      keys.sort(function (a, b) {
+        return (Number(s.battleRecords[a] && s.battleRecords[a].createdAt) || 0) - (Number(s.battleRecords[b] && s.battleRecords[b].createdAt) || 0);
+      });
+      while (keys.length > 50) {
+        delete s.battleRecords[keys.shift()];
+      }
+    }
+  } catch (e) {}
+}
+
 function fairyBattleStruct(s, f, posId) {
   const cfg = fairyCfgById(f.cfgId) || {};
   const level = Number(f.level) || 1;
@@ -3287,6 +3493,9 @@ function fairyBattleStruct(s, f, posId) {
       SkillLvs: sk.lvs,
       BattleSkillIds: bsk.ids,
       BattleSkillLvs: bsk.lvs,
+      CurrentSkinId: validShowSkinId(f.currentSkinId),
+      SkinIds: Array.isArray(f.skinIds) ? f.skinIds.map(Number) : [],
+      CurrentCamp: Number(f.camp) || 0,
       Attrs: {
         Props: {
           1: props[1],
@@ -3326,7 +3535,7 @@ function pveStageBattleBundle(s, stageId, rowOverride) {
     GuildName: s.guild ? s.guild.name : "",
     GuildSimpleName: s.guild ? (s.guild.simpleName || s.guild.name) : "",
     Skins: [],
-    Sex: Number(p.sex) || 1,
+    Sex: Number(p.sex) === 0 ? 0 : 1,
     BattleFairyList: fairies,
     AvgSoldierLvl: 1,
     SoliderNum: 0,
@@ -3338,6 +3547,24 @@ function pveStageBattleBundle(s, stageId, rowOverride) {
     BattleFormation: DEFAULT_FORMATION,
     MainCityLv: buildingLevel(s, 1001) || 1
   };
+  const monsterGroupId = Number(row.monstersId) || 0;
+  let monsterGroupRow = null;
+  if (monsterGroupId > 0) {
+    try {
+      const groups = config.rawTable("monster_tbmonstergroup") || [];
+      monsterGroupRow = (Array.isArray(groups) ? groups : []).find(function (g) {
+        return Number(g && (g.groupId !== undefined ? g.groupId : g.id)) === monsterGroupId;
+      }) || null;
+    } catch (e) { monsterGroupRow = null; }
+  }
+  // Client analysis (BattleResultPVPAnalyse) gates the defender rows on
+  // TbAssistBuffValue.get(MainCityLv) (ids 1..50); leaving it unset (=0)
+  // hides the entire enemy section. Keep Defender.BattleFairyList empty so
+  // the client PVE simulation does not spawn monster ids as fairy fighters.
+  const defenderMainCityLv = Math.max(1, Math.min(50,
+    Number(monsterGroupRow && monsterGroupRow.jingjie_level) ||
+    Number(attacker.MainCityLv) || 1
+  ));
   const defender = {
     // PVE: Defender must not look like a PvP opponent (RoleID 0), otherwise the
     // client treats the fight as 5v5 and instantly fails it for lacking fairies.
@@ -3355,13 +3582,14 @@ function pveStageBattleBundle(s, stageId, rowOverride) {
     QueueProps: { 1: 20000, 2: 100, 3: 800, 4: 300, 21000: 20000, 22000: 800, 23000: 300 },
     CpDetails: {},
     SoliderPercent: 100,
-    BattleFormation: DEFAULT_FORMATION
+    BattleFormation: DEFAULT_FORMATION,
+    MainCityLv: defenderMainCityLv
   };
   return {
     row: row,
     attacker: attacker,
     defender: defender,
-    monsterGroupId: Number(row.monstersId) || 0,
+    monsterGroupId: monsterGroupId,
     sceneId: Number(row.sceneId) || 100
   };
 }
@@ -12477,29 +12705,37 @@ const explicit = {
       }
     }
     if (s.battle && pending && validPending) s.battle.pending = null;
+    const reportUniqueId = reportId || (pending && pending.reportId) || "";
+    const details = buildFightDetailsV2(s, b, {
+      win: win,
+      seed: Number(pending && pending.seed) || 0,
+      reportId: reportUniqueId,
+      battleType: battleType,
+      stageId: stageId,
+      monsterGroupId: b.monsterGroupId
+    });
+    const fightResp = {
+      Battle: {
+        Attacker: b.attacker,
+        Defender: b.defender,
+        RandomSeed: Number(pending && pending.seed) || 0,
+        ReportUniqueId: reportUniqueId,
+        MonsterGroupId: b.monsterGroupId,
+        SceneId: b.sceneId
+      },
+      WinTeamId: win ? 1 : 2,
+      Details: details,
+      Params: [],
+      Version: "4.6.3.0",
+      ErrorCode: validPending ? 0 : 1,
+      BattleType: battleType,
+      BattleId: stageId
+    };
+    storeProtoBattleRecord(s, reportUniqueId, fightResp);
     const changed = evaluateTasks(s);
     store.save();
     const out = [
-      {
-        name: "SCFightResultRespV2",
-        obj: {
-          Battle: {
-            Attacker: b.attacker,
-            Defender: b.defender,
-            RandomSeed: Number(pending && pending.seed) || 0,
-            ReportUniqueId: reportId || (pending && pending.reportId) || "",
-            MonsterGroupId: b.monsterGroupId,
-            SceneId: b.sceneId
-          },
-          WinTeamId: win ? 1 : 2,
-          Details: {},
-          Params: [],
-          Version: "",
-          ErrorCode: validPending ? 0 : 1,
-          BattleType: battleType,
-          BattleId: stageId
-        }
-      },
+      { name: "SCFightResultRespV2", obj: fightResp },
       {
         name: "SCBattleStagePassResp",
         obj: {
@@ -12510,7 +12746,8 @@ const explicit = {
           RewardItems: rewards,
           BattleTypeId: battleType,
           BattleResult: win ? 1 : 2,
-          BattleReportUrl: reportId || (pending && pending.reportId) || ""
+          BattleDetailsV2: details,
+          BattleReportUrl: reportUniqueId
         }
       }
     ];
@@ -12608,6 +12845,7 @@ const explicit = {
     const row = config.barrierRow(passed);
     const pending = s.battle.pending || null;
     let rewards = [];
+    let settled = false;
     // Only settle a real, just-finished battle for this exact stage; never let
     // the client self-report an arbitrary/unlocked stage id for rewards.
     const nextStageRowOk = !!(row && pending && Number(pending.stageId) === passed &&
@@ -12623,7 +12861,30 @@ const explicit = {
       rewards = config.pairsToItems(row && row.rewards);
       rewards.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
       s.battle.pending = null;
+      settled = true;
     }
+    const alreadyPassed = passed > 0 && passed <= prevPass;
+    const win = !!row && (settled || alreadyPassed);
+    const battleType = Number(pending && Number(pending.stageId) === passed && pending.battleType) || 1;
+    let rowOverride = null;
+    if (battleType === 6) {
+      const ports = config.rawTable("climbing_tbclimbingport");
+      const pr = Array.isArray(ports) ? ports.find(function (r) { return Number(r.id) === passed; }) : null;
+      if (pr) {
+        const mons = Array.isArray(pr.monstersId) ? pr.monstersId[0] : pr.monstersId;
+        rowOverride = { showCombat: Number(pr.suggest_power) || 0, monstersId: Number(mons) || 0, sceneId: Number(pr.scene_id) || 100 };
+      }
+    }
+    const battleBundle = pveStageBattleBundle(s, passed, rowOverride);
+    const reportUniqueId = (pending && Number(pending.stageId) === passed && pending.reportId) || "";
+    const details = buildFightDetailsV2(s, battleBundle, {
+      win: win,
+      seed: Number(pending && pending.seed) || 0,
+      reportId: reportUniqueId,
+      battleType: battleType,
+      stageId: passed,
+      monsterGroupId: battleBundle.monsterGroupId
+    });
     const changed = evaluateTasks(s);
     store.save();
     const out = [
@@ -12635,7 +12896,10 @@ const explicit = {
           PassBattleStageId: passed,
           BattleStageInfo: battleStageObj(s),
           RewardItems: rewards,
-          BattleResult: rewards.length ? 1 : 2
+          BattleTypeId: battleType,
+          BattleResult: win ? 1 : 2,
+          BattleDetailsV2: details,
+          BattleReportUrl: reportUniqueId
         }
       }
     ];
@@ -21404,6 +21668,7 @@ const growth = createGrowthHandlers({
   firstNumeric: firstNumeric,
   bumpCounter: bumpCounter,
   pveStageBattleBundle: pveStageBattleBundle,
+  buildFightDetailsV2: buildFightDetailsV2,
   battleStageObj: battleStageObj
 });
 Object.assign(explicit, growth.handlers);

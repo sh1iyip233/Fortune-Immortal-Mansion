@@ -401,6 +401,84 @@ store.runWithSave(saveKey, function () {
   assert(first(r).BattleV2.Attacker.RoleID > 0, "pvp start");
   r = call("CSBattleStageSimulateBattleReq", { RoleId: s.player.roleId, BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 1 });
   assert(first(r).resp.Details.FightTime > 0, "simulate battle details");
+  // 讨伐/主线结算：FightDetailsStructV2（MVP/输出/承伤/战报/重打/失败/模拟战）
+  const origBattle = s.battle ? JSON.parse(JSON.stringify(s.battle)) : null;
+  s.battle = { open: true, stage: 1001, pass: 0 };
+  r = call("CSBattleStageStartReq", { BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 2, Query: false });
+  const stFrame = find(r, "SCBattleStartResp");
+  assert(stFrame, "battle start mapping");
+  const bf0 = ((stFrame.obj.BattleV2.Attacker.BattleFairyList || [])[0] || {}).Fairy || {};
+  assert(typeof bf0.CurrentSkinId === "number" && bf0.CurrentSkinId >= 0, "battle fairy CurrentSkinId numeric");
+  assert(Number(stFrame.obj.BattleV2.Attacker.Sex) === 0 || Number(stFrame.obj.BattleV2.Attacker.Sex) === 1, "battle attacker sex normalized");
+  const defMainLv = Number(stFrame.obj.BattleV2.Defender.MainCityLv);
+  assert(defMainLv >= 1 && defMainLv <= 50, "battle defender MainCityLv must be within assist buff 1..50");
+  assert((stFrame.obj.BattleV2.Defender.BattleFairyList || []).length === 0, "PVE defender BattleFairyList must stay empty for battle sim");
+  const winReportId = String(stFrame.obj.BattleV2.ReportUniqueId || "");
+  r = call("CSFightCheckReq", { BattleType: 1, BattleId: 1001, IsPass: true, Result: 1, ReportUniqueId: winReportId });
+  const fightFrame = find(r, "SCFightResultRespV2");
+  const passFrame = find(r, "SCBattleStagePassResp");
+  assert(fightFrame && passFrame, "fight check win frames");
+  assert(Number(fightFrame.obj.Battle.Defender.MainCityLv) >= 1 && Number(fightFrame.obj.Battle.Defender.MainCityLv) <= 50, "fight result defender MainCityLv must be valid");
+  assert(Number(passFrame.obj.BattleResult) === 1 && Number(passFrame.obj.BattleTypeId) === 1, "fight check win result/type");
+  function assertSettlementDetails(det, label) {
+    assert(det && det.Attacker && det.Defender, label + " attacker/defender missing");
+    assert(Number(det.FightTime) > 0, label + " FightTime must be >0");
+    ["Attacker", "Defender"].forEach(function (side) {
+      const pd = det[side];
+      assert(Array.isArray(pd.FairysDetail) && pd.FairysDetail.length >= 1, label + " " + side + " FairysDetail empty");
+      assert(Array.isArray(pd.FaBaosDetail) && Array.isArray(pd.SutraDetail), label + " " + side + " extra detail arrays missing");
+      assert(Number(pd.totalDamage) > 0, label + " " + side + " totalDamage must be >0");
+      const seen = new Set();
+      pd.FairysDetail.forEach(function (fd) {
+        assert(Number(fd.Id) > 0, label + " " + side + " fighter Id invalid");
+        assert(Number(fd.FighterId) > 0 && !seen.has(Number(fd.FighterId)), label + " " + side + " FighterId must be unique non-zero");
+        seen.add(Number(fd.FighterId));
+        assert(Number(fd.SkinId) === 0 || Number(fd.SkinId) > 0, label + " " + side + " SkinId numeric");
+        assert(Number(fd.Details && fd.Details["8"]) > 0, label + " " + side + " Details[8] damage must be >0");
+        assert(Number(fd.Details && fd.Details["21000"]) > 0, label + " " + side + " Details[21000] hurt must be >0");
+      });
+    });
+  }
+  assertSettlementDetails(fightFrame.obj.Details, "win SCFightResultRespV2");
+  assertSettlementDetails(passFrame.obj.BattleDetailsV2, "win SCBattleStagePassResp");
+  const atkBattleFairies = stFrame.obj.BattleV2.Attacker.BattleFairyList || [];
+  assert(passFrame.obj.BattleDetailsV2.Attacker.FairysDetail.length === atkBattleFairies.length, "FairysDetail covers all attacker fairies");
+  atkBattleFairies.forEach(function (entry, idx) {
+    const fd = passFrame.obj.BattleDetailsV2.Attacker.FairysDetail[idx];
+    assert(Number(fd.Id) === Number(entry.Fairy.CfgId) && Number(fd.PosIndex) === Number(entry.PosId), "FairysDetail Id/PosIndex align with BattleFairyList");
+  });
+  r = call("CSGetBattleRecordReq", { RoleId: s.player.roleId, RecordId: winReportId });
+  const recData = first(r).RecordData;
+  assert(recData && recData.length > 0, "fight check battle record bytes missing");
+  const recDecoded = proto.decodeMessage("SCFightResultRespV2", recData);
+  assert(recDecoded.Details && recDecoded.Details.Attacker && recDecoded.Details.Attacker.FairysDetail.length === atkBattleFairies.length, "fight check battle record proto decodes with Details");
+  // 重打已通关卡：不发奖但仍应胜利且带 Details
+  r = call("CSBattleStageStartReq", { BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 3, Query: false });
+  const replayReport = String(first(r).BattleV2.ReportUniqueId || "");
+  r = call("CSFightCheckReq", { BattleType: 1, BattleId: 1001, IsPass: true, Result: 1, ReportUniqueId: replayReport });
+  const replayPass = find(r, "SCBattleStagePassResp");
+  assert(replayPass && Number(replayPass.obj.BattleResult) === 1 && (replayPass.obj.RewardItems || []).length === 0, "replay cleared stage stays Win without rewards");
+  assertSettlementDetails(replayPass.obj.BattleDetailsV2, "replay SCBattleStagePassResp");
+  // 旧 CSBattleStagePassReq：重打已通关卡不得误报失败，且补齐字段
+  r = call("CSBattleStagePassReq", { PassBattleStageId: 1001 });
+  const legacyPass = find(r, "SCBattleStagePassResp");
+  assert(legacyPass && Number(legacyPass.obj.BattleResult) === 1, "CSBattleStagePassReq replay must report Win");
+  assert(legacyPass.obj.BattleTypeId !== undefined && legacyPass.obj.BattleDetailsV2 && legacyPass.obj.BattleReportUrl !== undefined, "CSBattleStagePassReq missing fields");
+  // 失败结算：两侧 Details 仍非空
+  s.battle = { open: true, stage: 1002, pass: 1001 };
+  r = call("CSBattleStageStartReq", { BattleStageId: 1002, BattleTypeId: 1, ReqIndex: 4, Query: false });
+  const loseReport = String(first(r).BattleV2.ReportUniqueId || "");
+  r = call("CSFightCheckReq", { BattleType: 1, BattleId: 1002, IsPass: false, Result: 2, ReportUniqueId: loseReport });
+  const loseFight = find(r, "SCFightResultRespV2");
+  const losePass = find(r, "SCBattleStagePassResp");
+  assert(loseFight && Number(loseFight.obj.WinTeamId) === 2 && losePass && Number(losePass.obj.BattleResult) === 2, "lose settlement result mismatch");
+  assertSettlementDetails(loseFight.obj.Details, "lose SCFightResultRespV2");
+  assertSettlementDetails(losePass.obj.BattleDetailsV2, "lose SCBattleStagePassResp");
+  // 模拟战 Details 复用同一构建器
+  if (origBattle) s.battle = origBattle; else s.battle = { open: true, stage: 1001, pass: 0 };
+  r = call("CSBattleStageSimulateBattleReq", { RoleId: s.player.roleId, BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 1 });
+  assertSettlementDetails(first(r).resp.Details, "simulate battle details");
+  log("讨伐结算 Details（胜/负/MVP字段/重打/战报/模拟战）");
   s.battle.pass = 1010;
   r = call("CSGetBattleStageChapterRewardReq", { ChapterId: 1 });
   assert(first(r).Rewards.length > 0, "chapter reward");

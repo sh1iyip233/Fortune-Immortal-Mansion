@@ -277,10 +277,18 @@ module.exports = function createMiscHandlers(api, C) {
     if (!s.battleRecords || typeof s.battleRecords !== "object") s.battleRecords = {};
     const id = String(recordId || "");
     if (!id) return;
-    s.battleRecords[id] = {
-      createdAt: C.now(),
-      data: typeof payload === "string" ? payload : JSON.stringify(payload || {})
-    };
+    if (Buffer.isBuffer(payload) || payload instanceof Uint8Array) {
+      s.battleRecords[id] = {
+        createdAt: C.now(),
+        encoding: "proto",
+        data: Buffer.from(payload).toString("base64")
+      };
+    } else {
+      s.battleRecords[id] = {
+        createdAt: C.now(),
+        data: typeof payload === "string" ? payload : JSON.stringify(payload || {})
+      };
+    }
     const keys = Object.keys(s.battleRecords);
     if (keys.length > 50) {
       keys.sort(function (a, b) { return num(s.battleRecords[a].createdAt) - num(s.battleRecords[b].createdAt); });
@@ -289,6 +297,16 @@ module.exports = function createMiscHandlers(api, C) {
         delete s.battleRecords[k];
       }
     }
+  }
+
+  function battleRecordBytes(rec) {
+    if (!rec || rec.data === undefined || rec.data === null) return Buffer.alloc(0);
+    if (rec.encoding === "proto") {
+      try { return Buffer.from(String(rec.data || ""), "base64"); } catch (e) { return Buffer.alloc(0); }
+    }
+    if (Buffer.isBuffer(rec.data)) return Buffer.from(rec.data);
+    if (rec.data && rec.data.type === "Buffer" && Array.isArray(rec.data.data)) return Buffer.from(rec.data.data);
+    return Buffer.from(String(rec.data), "utf8");
   }
 
   function battleStageInfo(s) {
@@ -773,7 +791,7 @@ module.exports = function createMiscHandlers(api, C) {
           else return [{ name: "SCGetBattleRecordResp", obj: { RoleId: roleId, RecordId: recordId, RecordData: Buffer.alloc(0) } }];
         }
         const rec = target.battleRecords && recordId ? target.battleRecords[recordId] : null;
-        const data = rec && rec.data ? Buffer.from(String(rec.data), "utf8") : Buffer.alloc(0);
+        const data = battleRecordBytes(rec);
         return [{
           name: "SCGetBattleRecordResp",
           obj: { RoleId: roleId, RecordId: recordId, RecordData: data }
@@ -793,7 +811,7 @@ module.exports = function createMiscHandlers(api, C) {
         }
         const datas = ids.map(function (id) {
           const rec = target && target.battleRecords ? target.battleRecords[id] : null;
-          return rec && rec.data ? Buffer.from(String(rec.data), "utf8") : Buffer.alloc(0);
+          return battleRecordBytes(rec);
         });
         return [{
           name: "SCGetBattleRecordRespV2",
