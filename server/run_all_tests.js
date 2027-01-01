@@ -34,6 +34,7 @@ const OFFLINE_TESTS = [
   "test_social_ext.js",
   "test_build_queue.js",
   "test_chapter_reward.js",
+  "test_battle_offline.js",
   "test_issue2.js",
   "test_accounts.js",
   "test_tutorial_74001.js",

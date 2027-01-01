@@ -15,6 +15,7 @@ const path = require("path");
 const { AsyncLocalStorage } = require("async_hooks");
 const config = require("./config");
 const paths = require("./paths");
+const battleStage = require("./battle_stage");
 
 const DATA_DIR = paths.DATA_DIR;
 const SAVE_PATH = paths.LEGACY_SAVE_PATH; // legacy backup, never written here
@@ -402,7 +403,7 @@ function defaults(opts) {
     mine: defaultMine(now),
     chapterId: START_CHAPTER_ID,
     chapterReceived: {},
-    battle: { open: false, stage: 1001, pass: 0 },
+    battle: { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [] },
     shopBought: {},
     shopRefresh: {},
     delegation: { infos: [] },
@@ -642,10 +643,11 @@ function normalizeState(state, opts) {
   if (!state.chapterId) state.chapterId = START_CHAPTER_ID;
   if (!state.chapterReceived || typeof state.chapterReceived !== "object") state.chapterReceived = {};
   if (!state.battle || typeof state.battle !== "object") {
-    state.battle = { open: false, stage: 1001, pass: 0 };
+    state.battle = { open: false, stage: 1001, pass: 0, lastOfflineUpdate: 0, offlineList: [] };
   }
   if (Number(state.battle.stage) < 1001) state.battle.stage = 1001;
   if (Number(state.battle.pass) < 1001) state.battle.pass = 0;
+  battleStage.normalizeOfflineState(state, now);
 
   if (!state.shopBought || typeof state.shopBought !== "object") state.shopBought = {};
   if (!state.shopRefresh || typeof state.shopRefresh !== "object") state.shopRefresh = {};

@@ -1,6 +1,8 @@
 "use strict";
 /* 心魔清理 / 宗门灵气 / 自动挂机 / 训练场 / 斗法台 / 关卡剧情与通关奖励 / 科技阶段 */
 
+const battleStage = require("./battle_stage");
+
 module.exports = function createMiscHandlers(api, C) {
   const store = C.store;
   const num = C.num;
@@ -290,20 +292,9 @@ module.exports = function createMiscHandlers(api, C) {
   }
 
   function battleStageInfo(s) {
-    if (!s.battle || typeof s.battle !== "object") s.battle = { open: true, stage: 1001, pass: 0 };
-    const b = s.battle;
-    if (!Array.isArray(b.bossStory)) b.bossStory = [];
-    if (!Array.isArray(b.rewardedBossStageIds)) b.rewardedBossStageIds = [];
-    return {
-      CurBattleStageId: num(b.stage, 1001) || 1001,
-      BattleStageOfflineList: [],
-      PassBattleStageId: num(b.pass),
-      LastOfflineUpdate: C.now(),
-      BossStory: b.bossStory.map(num),
-      RewardedBossStageId: b.rewardedBossStageIds.map(num),
-      PassedIds: {},
-      ReceivedMaxChapterId: 0
-    };
+    // Delegate to the shared canonical serializer so pve_misc (boss story /
+    // boss stage reward) and handlers.js never diverge on BattleStageStruct.
+    return battleStage.buildInfo(s);
   }
 
   function techStageRows() {

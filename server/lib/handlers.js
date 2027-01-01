@@ -17,6 +17,8 @@ const store = require("./store");
 const accounts = require("./accounts");
 const DAILY_TASK_IDS = store.DAILY_TASK_IDS;
 const config = require("./config");
+const battleStage = require("./battle_stage");
+const OFFLINE_LIMIT_MS = battleStage.OFFLINE_LIMIT_MS;
 const chat = require("./chat");
 const world = require("./world_state");
 const buildQueue = require("./build_queue");
@@ -3379,16 +3381,19 @@ function taskListObj(s) {
 }
 
 function battleStageObj(s) {
-  const b = s.battle || { open: false, stage: 1, pass: 0 };
+  return battleStage.buildInfo(s);
+}
+
+function battleStageInfoFrame(s) {
+  const b = s && s.battle;
   return {
-    CurBattleStageId: b.stage || 1,
-    BattleStageOfflineList: [],
-    PassBattleStageId: b.pass || 0,
-    LastOfflineUpdate: Date.now(),
-    BossStory: [],
-    RewardedBossStageId: [],
-    PassedIds: {},
-    ReceivedMaxChapterId: 0
+    name: "SCBattleStageInfoResp",
+    obj: {
+      RoleId: s && s.player ? s.player.roleId : 0,
+      IsOpen: !!(b && b.open),
+      OfflineLimit: OFFLINE_LIMIT_MS,
+      BattleStageInfo: battleStageObj(s)
+    }
   };
 }
 
@@ -9167,7 +9172,8 @@ const explicit = {
         ...(cross && typeof cross.transferMainInfo === "function" ? [{ name: "SCSeasonServerTransferMainInfoResp", obj: cross.transferMainInfo(state) }] : []),
         ...collectModuleLoginPushes(state, ctx, [
           hospitalNotifyFrame(state),
-          soldierUpgradeNotifyObj(state)
+          soldierUpgradeNotifyObj(state),
+          battleStageInfoFrame(state)
         ]),
         { name: "SCLoginComplete", obj: {} }
       ];
@@ -9234,7 +9240,8 @@ const explicit = {
           rePushes = collectModuleLoginPushes(reState, ctx, [
             hospitalNotifyFrame(reState),
             soldierUpgradeNotifyObj(reState),
-            { name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(reState) }
+            { name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(reState) },
+            battleStageInfoFrame(reState)
           ]);
           store.save();
         }
@@ -12423,8 +12430,16 @@ const explicit = {
     if (battleType === 1 && win) {
       s.battle = s.battle || { open: true, stage: 1001, pass: 0 };
       if (stageId > (Number(s.battle.pass) || 0)) {
-        s.battle.pass = stageId;
-        s.battle.stage = Number(b.row.nextId) || (stageId + 1);
+        const passNow = Date.now();
+        const wasStarted = battleStage.isHookStarted(s);
+        const prevStageId = Number(s.battle.stage) || 1001;
+        battleStage.advanceOnPass(s, {
+          wasStarted: wasStarted,
+          prevStageId: prevStageId,
+          passedStageId: stageId,
+          nextStageId: Number(b.row.nextId) || (stageId + 1),
+          now: passNow
+        });
         config.pairsToItems(b.row.rewards).forEach(function (it) {
           addItem(s, it.ItemId, it.ItemNum);
           rewards.push(it);
@@ -12489,7 +12504,7 @@ const explicit = {
         name: "SCBattleStagePassResp",
         obj: {
           RoleId: p.roleId,
-          OfflineLimit: 0,
+          OfflineLimit: OFFLINE_LIMIT_MS,
           PassBattleStageId: stageId,
           BattleStageInfo: battleStageObj(s),
           RewardItems: rewards,
@@ -12508,13 +12523,14 @@ const explicit = {
   CSBattleStageInfoReq: function (ctx, body) {
     const s = store.get();
     const p = s.player;
+    const info = battleStageObj(s);
     return [{
       name: "SCBattleStageInfoResp",
       obj: {
         RoleId: p.roleId,
         IsOpen: !!(s.battle && s.battle.open),
-        OfflineLimit: 0,
-        BattleStageInfo: battleStageObj(s)
+        OfflineLimit: OFFLINE_LIMIT_MS,
+        BattleStageInfo: info
       }
     }];
   },
@@ -12522,7 +12538,7 @@ const explicit = {
   CSOpenBattleStageReq: function (ctx, body) {
     const s = store.get();
     const p = s.player;
-    s.battle = s.battle || { open: false, stage: 1, pass: 0 };
+    battleStage.ensureBattle(s);
     s.battle.open = true;
     const changed = evaluateTasks(s);
     store.save();
@@ -12530,7 +12546,7 @@ const explicit = {
       name: "SCOpenBattleStageResp",
       obj: {
         RoleId: p.roleId,
-        OfflineLimit: 0,
+        OfflineLimit: OFFLINE_LIMIT_MS,
         BattleStageInfo: battleStageObj(s)
       }
     }];
@@ -12543,34 +12559,42 @@ const explicit = {
     const s = store.get();
     const p = s.player;
     const now = Date.now();
-    const started = Number(p.lastOffline) || now;
-    const duration = Math.min(12 * 3600 * 1000, Math.max(0, now - started));
-    const minutes = Math.floor(duration / 60000);
-    const rewards = [];
-    if (minutes > 0) {
-      // 离线奖励按当前关卡的 barrier.offline_rewards 配置按小时折算。
-      const stageId = (s.battle && s.battle.stage) || 1;
-      const row = config.barrierRow(stageId);
-      const perHour = config.pairsToItems(row && row.offline_rewards);
-      const hours = Math.min(12, Math.floor(minutes / 60));
-      perHour.forEach(function (it) {
-        const n = Math.max(0, Math.floor((it.ItemNum * hours) / 1));
-        if (n > 0) rewards.push({ ItemId: it.ItemId, ItemNum: n });
+    const preview = battleStage.previewOfflineRewards(s, now);
+    const rewards = preview.rewards;
+    const totalMs = preview.totalMs;
+    const out = [];
+    if (rewards.length) {
+      rewards.forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
       });
-      rewards.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
+      battleStage.resetOfflineAfterClaim(s, now);
+      store.save();
+      out.push({
+        name: "SCGetBattleStageOfflineRewardsResp",
+        obj: {
+          RoleId: p.roleId,
+          OfflineLimit: OFFLINE_LIMIT_MS,
+          OfflineDuration: totalMs,
+          BattleStageInfo: battleStageObj(s),
+          OfflineRewards: rewards
+        }
+      });
+      out.push(itemListPush(s));
+    } else {
+      // Nothing due yet (< one offline_rate cycle or 1-1 not cleared): never
+      // reset timers/history or player.lastOffline so progress keeps accruing.
+      out.push({
+        name: "SCGetBattleStageOfflineRewardsResp",
+        obj: {
+          RoleId: p.roleId,
+          OfflineLimit: OFFLINE_LIMIT_MS,
+          OfflineDuration: totalMs,
+          BattleStageInfo: battleStageObj(s),
+          OfflineRewards: []
+        }
+      });
     }
-    p.lastOffline = now;
-    store.save();
-    return [{
-      name: "SCGetBattleStageOfflineRewardsResp",
-      obj: {
-        RoleId: p.roleId,
-        OfflineLimit: 12 * 3600,
-        OfflineDuration: Math.floor(duration / 1000),
-        BattleStageInfo: battleStageObj(s),
-        OfflineRewards: rewards
-      }
-    }];
+    return out;
   },
 
   CSBattleStagePassReq: function (ctx, body) {
@@ -12578,6 +12602,9 @@ const explicit = {
     const p = s.player;
     const passed = Number(body && body.PassBattleStageId) || 0;
     s.battle = s.battle || { open: true, stage: 1001, pass: 0 };
+    const prevPass = Number(s.battle.pass) || 0;
+    const prevStageId = Number(s.battle.stage) || 1001;
+    const wasStarted = battleStage.isHookStarted(s);
     const row = config.barrierRow(passed);
     const pending = s.battle.pending || null;
     let rewards = [];
@@ -12585,9 +12612,14 @@ const explicit = {
     // the client self-report an arbitrary/unlocked stage id for rewards.
     const nextStageRowOk = !!(row && pending && Number(pending.stageId) === passed &&
       passed === (Number(s.battle.stage) || 1001));
-    if (row && passed > 0 && passed > (Number(s.battle.pass) || 0) && nextStageRowOk) {
-      s.battle.pass = passed;
-      s.battle.stage = row && Number(row.nextId) ? Number(row.nextId) : passed + 1;
+    if (row && passed > 0 && passed > prevPass && nextStageRowOk) {
+      battleStage.advanceOnPass(s, {
+        wasStarted: wasStarted,
+        prevStageId: prevStageId,
+        passedStageId: passed,
+        nextStageId: row && Number(row.nextId) ? Number(row.nextId) : passed + 1,
+        now: Date.now()
+      });
       rewards = config.pairsToItems(row && row.rewards);
       rewards.forEach(function (it) { addItem(s, it.ItemId, it.ItemNum); });
       s.battle.pending = null;
@@ -12599,7 +12631,7 @@ const explicit = {
         name: "SCBattleStagePassResp",
         obj: {
           RoleId: p.roleId,
-          OfflineLimit: 0,
+          OfflineLimit: OFFLINE_LIMIT_MS,
           PassBattleStageId: passed,
           BattleStageInfo: battleStageObj(s),
           RewardItems: rewards,
@@ -21189,7 +21221,7 @@ const explicit = {
       },
       {
         name: "SCBattleStageInfoResp",
-        obj: { RoleId: p.roleId, IsOpen: true, OfflineLimit: 12 * 3600, BattleStageInfo: battleStageObj(s) }
+        obj: { RoleId: p.roleId, IsOpen: true, OfflineLimit: OFFLINE_LIMIT_MS, BattleStageInfo: battleStageObj(s) }
       }
     ];
   },
