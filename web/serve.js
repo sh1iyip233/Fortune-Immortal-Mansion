@@ -13,11 +13,100 @@ const os = require("os");
 const zlib = require("zlib");
 
 const ROOT = path.resolve(__dirname);
-let PORT = 8088;
+let PORT = Math.max(0, Number(process.env.ZH_WEB_PORT) || 0) || 8088;
 let HOST = "0.0.0.0";
 for (let i = 2; i < process.argv.length; i++) {
   if (process.argv[i] === "--port" && process.argv[i + 1]) PORT = Number(process.argv[++i]) || 8088;
   else if (process.argv[i] === "--host" && process.argv[i + 1]) HOST = process.argv[++i];
+}
+
+function serverPort() {
+  const n = Number(process.env.ZH_SERVER_PORT);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 5300;
+}
+
+function normalizeBaseUrl(value) {
+  let s = String(value || "").trim();
+  if (!s) return "";
+  if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+  return s.replace(/\/+$/, "");
+}
+
+function requestHostname(req) {
+  const hostHeader = String((req.headers && req.headers.host) || "").trim();
+  if (!hostHeader) return "127.0.0.1";
+  if (hostHeader.charAt(0) === "[") {
+    const end = hostHeader.indexOf("]");
+    if (end > 0) return hostHeader.slice(0, end + 1);
+  }
+  const firstColon = hostHeader.indexOf(":");
+  const lastColon = hostHeader.lastIndexOf(":");
+  if (lastColon > 0 && firstColon === lastColon) return hostHeader.slice(0, lastColon);
+  return hostHeader;
+}
+
+function runtimeConfigFor(req) {
+  const host = requestHostname(req);
+  const wsPort = serverPort();
+  const apiBase = normalizeBaseUrl(process.env.ZH_API_BASE) || ("http://" + host + ":" + wsPort);
+  const adminUrl = normalizeBaseUrl(process.env.ZH_ADMIN_URL) || ("http://" + host + ":" + wsPort + "/admin");
+  return { apiBase: apiBase, adminUrl: adminUrl, wsPort: wsPort };
+}
+
+function sendRuntimeConfig(req, res) {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    const errBody = Buffer.from(JSON.stringify({ ok: false, error: "Method Not Allowed" }), "utf8");
+    res.writeHead(405, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": errBody.length,
+      "Allow": "GET, HEAD",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*"
+    });
+    res.end(errBody);
+    return;
+  }
+  const body = Buffer.from(JSON.stringify(runtimeConfigFor(req)), "utf8");
+  res.writeHead(200, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    "Access-Control-Allow-Origin": "*"
+  });
+  res.end(req.method === "HEAD" ? undefined : body);
+}
+
+function parseRangeHeader(rangeHeader, total) {
+  const raw = String(rangeHeader || "").trim();
+  const unitMatch = /^bytes=(.+)$/i.exec(raw);
+  if (!unitMatch) return { invalid: true };
+  const spec = unitMatch[1].trim();
+  if (!spec || spec.indexOf(",") >= 0) return { invalid: true };
+  const pair = /^(\d*)-(\d*)$/.exec(spec);
+  if (!pair) return { invalid: true };
+  const startText = pair[1];
+  const endText = pair[2];
+  if (startText === "" && endText === "") return { invalid: true };
+  if (!(total > 0)) return { invalid: true };
+  let start;
+  let end;
+  if (startText === "") {
+    const suffix = Number(endText);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { invalid: true };
+    start = Math.max(0, total - suffix);
+    end = total - 1;
+  } else {
+    start = Number(startText);
+    if (!Number.isFinite(start) || start < 0 || start >= total) return { invalid: true };
+    if (endText === "") {
+      end = total - 1;
+    } else {
+      end = Number(endText);
+      if (!Number.isFinite(end) || end < 0 || end < start) return { invalid: true };
+      if (end >= total) end = total - 1;
+    }
+  }
+  return { start: start, end: end };
 }
 
 const MIME = {
@@ -81,12 +170,16 @@ function cacheControlFor(relPath, ext) {
 }
 
 function sendStatic(req, res) {
+  let urlPath = String(req.url || "/").split("?")[0];
+  if (urlPath === "/runtime-config.json") {
+    sendRuntimeConfig(req, res);
+    return;
+  }
   if (req.method !== "GET" && req.method !== "HEAD") {
     res.writeHead(405);
     res.end();
     return;
   }
-  let urlPath = String(req.url || "/").split("?")[0];
   try { urlPath = decodeURIComponent(urlPath); } catch (e) { res.writeHead(400); res.end(); return; }
   if (urlPath === "/") urlPath = "/index.html";
 
@@ -119,8 +212,40 @@ function sendStatic(req, res) {
     const mime = MIME[ext] || "application/octet-stream";
 
     if (req.headers["if-none-match"] === etag) {
-      res.writeHead(304, { "ETag": etag, "Cache-Control": cc });
+      res.writeHead(304, { "ETag": etag, "Cache-Control": cc, "Accept-Ranges": "bytes" });
       res.end();
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader !== undefined && rangeHeader !== null && String(rangeHeader).trim() !== "") {
+      const parsedRange = parseRangeHeader(rangeHeader, stat.size);
+      if (parsedRange.invalid) {
+        res.writeHead(416, {
+          "Content-Type": mime,
+          "Content-Range": "bytes */" + stat.size,
+          "Accept-Ranges": "bytes",
+          "ETag": etag,
+          "Cache-Control": cc,
+          "Content-Length": 0
+        });
+        res.end();
+        return;
+      }
+      const rangeLen = parsedRange.end - parsedRange.start + 1;
+      res.writeHead(206, {
+        "Content-Type": mime,
+        "Content-Range": "bytes " + parsedRange.start + "-" + parsedRange.end + "/" + stat.size,
+        "Content-Length": rangeLen,
+        "Accept-Ranges": "bytes",
+        "ETag": etag,
+        "Cache-Control": cc,
+        "Vary": "Accept-Encoding"
+      });
+      if (req.method === "HEAD") { res.end(); return; }
+      const stream = fs.createReadStream(fullPath, { start: parsedRange.start, end: parsedRange.end });
+      stream.on("error", function () { try { res.destroy(); } catch (e) {} });
+      stream.pipe(res);
       return;
     }
 
@@ -135,6 +260,7 @@ function sendStatic(req, res) {
       "ETag": etag,
       "Cache-Control": cc,
       "Vary": "Accept-Encoding",
+      "Accept-Ranges": "bytes"
     };
 
     if (!enc) {
@@ -191,6 +317,7 @@ server.listen(PORT, HOST, () => {
   console.log("==============================================");
   console.log(" 造化仙府 Web 静态服务（已开启 Brotli/Gzip 压缩）");
   console.log(" 本机访问: http://127.0.0.1:" + PORT + "/");
+  console.log(" 运行时配置: http://127.0.0.1:" + PORT + "/runtime-config.json");
   if (HOST === "0.0.0.0") {
     const ifaces = os.networkInterfaces();
     for (const name of Object.keys(ifaces)) {

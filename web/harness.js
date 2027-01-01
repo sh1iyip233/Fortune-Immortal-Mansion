@@ -1356,6 +1356,182 @@
     nativeHead.appendChild(el);
   }
 
+  // ---------- main-thread stall guard & GameNet heartbeat/reconnect hardening ----------
+  var gameNetGuard = {
+    prototypePatched: false,
+    GameNetClass: null,
+    lastStallAt: 0,
+    lastStallDurationMs: 0,
+    lastStallUntil: 0,
+    instances: [],
+    _pending: false
+  };
+  function rememberGameNetInstance(inst) {
+    if (!inst) return;
+    if (gameNetGuard.instances.indexOf(inst) < 0) gameNetGuard.instances.push(inst);
+    if (gameNetGuard.instances.length > 8) gameNetGuard.instances.splice(0, gameNetGuard.instances.length - 8);
+  }
+  function refreshGameNetHeartbeat(now) {
+    var t = now || Date.now();
+    try {
+      if (gameNetGuard.GameNetClass && gameNetGuard.GameNetClass.Instance) {
+        rememberGameNetInstance(gameNetGuard.GameNetClass.Instance);
+      }
+    } catch (e) {}
+    for (var i = 0; i < gameNetGuard.instances.length; i++) {
+      var inst = gameNetGuard.instances[i];
+      if (!inst) continue;
+      inst.mLastCmdTs = t;
+      inst.__zhLastPingAt = t;
+      inst.__zhStallGraceUntil = t + 15000;
+      inst.HeartTimeOutTs = Math.max(Number(inst.HeartTimeOutTs) || 10000, 25000);
+    }
+  }
+  function installGameNetPatches(GN) {
+    if (!GN || !GN.prototype || GN.prototype.__zhHeartbeatPatched) return false;
+    var proto = GN.prototype;
+    gameNetGuard.GameNetClass = GN;
+    gameNetGuard.prototypePatched = true;
+    var origOnOnline = proto.OnSocketOnline;
+    var origOnReceive = proto.OnReceiveMessageHandler;
+    var origPingClick = proto.PingClick;
+    var origReConnectAsync = proto.ReConnectAsync;
+    var origOnClose = proto.OnCloseHandler;
+    if (typeof origPingClick === "function") {
+      proto.PingClick = function () {
+        var now = Date.now();
+        rememberGameNetInstance(this);
+        var prevPing = Number(this.__zhLastPingAt) || 0;
+        var stallGap = prevPing > 0 ? (now - prevPing) : 0;
+        this.__zhLastPingAt = now;
+        var inStallGrace = now < (gameNetGuard.lastStallUntil || 0) || now < (this.__zhStallGraceUntil || 0);
+        // PingClick normally fires every HeartTimeTick (5s); a >8s gap indicates main-thread blocking.
+        if (stallGap > 8000 || inStallGrace) {
+          this.mLastCmdTs = now;
+          this.__zhStallGraceUntil = now + 15000;
+          try {
+            if (typeof this.checkConnectEnv === "function" && this.checkConnectEnv() &&
+                typeof this.SendPingMsg === "function") {
+              this.SendPingMsg();
+            }
+          } catch (e) {}
+          return;
+        }
+        var realTimeout = Number(this.HeartTimeOutTs) || 10000;
+        try {
+          this.HeartTimeOutTs = Math.max(realTimeout, 25000);
+          return origPingClick.apply(this, arguments);
+        } finally {
+          this.HeartTimeOutTs = realTimeout;
+        }
+      };
+    }
+    if (typeof origOnOnline === "function") {
+      proto.OnSocketOnline = function () {
+        rememberGameNetInstance(this);
+        var now = Date.now();
+        this.__zhLastPingAt = now;
+        this.mLastCmdTs = now;
+        this.HeartTimeOutTs = Math.max(Number(this.HeartTimeOutTs) || 10000, 25000);
+        return origOnOnline.apply(this, arguments);
+      };
+    }
+    if (typeof origOnReceive === "function") {
+      proto.OnReceiveMessageHandler = function () {
+        rememberGameNetInstance(this);
+        this.__zhLastRecvAt = Date.now();
+        return origOnReceive.apply(this, arguments);
+      };
+    }
+    if (typeof origReConnectAsync === "function") {
+      proto.ReConnectAsync = function (quiet) {
+        rememberGameNetInstance(this);
+        var now = Date.now();
+        var isQuiet = !!quiet || !!this.__zhQuietDisconnect;
+        var recentlyStalled = now < (gameNetGuard.lastStallUntil || 0) || now < (this.__zhStallGraceUntil || 0);
+        var connected = false;
+        try { connected = !!(this.CheckConnect && this.CheckConnect()); } catch (e) {}
+        if (isQuiet && connected && recentlyStalled) {
+          this.mLastCmdTs = now;
+          this.__zhLastPingAt = now;
+          this.__zhStallGraceUntil = now + 15000;
+          try { if (typeof this.SendPingMsg === "function") this.SendPingMsg(); } catch (e) {}
+          console.log("@@ suppressed heartbeat reconnect during stall grace window");
+          return;
+        }
+        if (Number(this.m_MaxReconnectTimes) < 5) this.m_MaxReconnectTimes = 5;
+        if (isQuiet && quiet === undefined) return origReConnectAsync.call(this, true);
+        return origReConnectAsync.apply(this, arguments);
+      };
+    }
+    if (typeof origOnClose === "function") {
+      proto.OnCloseHandler = function () {
+        rememberGameNetInstance(this);
+        this.__zhQuietDisconnect = true;
+        try {
+          return origOnClose.apply(this, arguments);
+        } finally {
+          this.__zhQuietDisconnect = false;
+        }
+      };
+    }
+    proto.__zhHeartbeatPatched = true;
+    console.log("@@ patched GameNet heartbeat grace window & silent reconnect");
+    return true;
+  }
+  function patchGameNetHeartbeat() {
+    try {
+      if (gameNetGuard.GameNetClass && gameNetGuard.GameNetClass.Instance) {
+        rememberGameNetInstance(gameNetGuard.GameNetClass.Instance);
+      }
+    } catch (e) {}
+    if (gameNetGuard.prototypePatched || !window.__zhMainGameReady) return;
+    if (typeof System === "undefined" || !System || typeof System.import !== "function") return;
+    if (gameNetGuard._pending) return;
+    gameNetGuard._pending = true;
+    try {
+      System.import("chunks:///_virtual/GameNet.ts").then(function (gm) {
+        gameNetGuard._pending = false;
+        var GN = gm && (gm.GameNet || gm.default);
+        if (GN) installGameNetPatches(GN);
+      }).catch(function () {
+        gameNetGuard._pending = false;
+      });
+    } catch (e) { gameNetGuard._pending = false; }
+  }
+  var stallWatchLast = Date.now();
+  function stallWatchTick() {
+    var now = Date.now();
+    var dt = now - stallWatchLast;
+    stallWatchLast = now;
+    if (!pageHidden && dt >= 4000) {
+      gameNetGuard.lastStallAt = now;
+      gameNetGuard.lastStallDurationMs = dt;
+      gameNetGuard.lastStallUntil = now + 15000;
+      window.__zhLastStallAt = now;
+      window.__zhLastStallUntil = gameNetGuard.lastStallUntil;
+      refreshGameNetHeartbeat(now);
+      console.log("@@ main-thread stall " + Math.round(dt) + "ms detected; extending heartbeat grace");
+    }
+    nativeSetTimeout(stallWatchTick, 500);
+  }
+  nativeSetTimeout(stallWatchTick, 500);
+  window.__zhNetGuard = {
+    state: gameNetGuard,
+    refresh: refreshGameNetHeartbeat,
+    install: installGameNetPatches,
+    simulateStall: function (ms) {
+      var now = Date.now();
+      gameNetGuard.lastStallAt = now;
+      gameNetGuard.lastStallDurationMs = Math.max(0, Number(ms) || 10000);
+      gameNetGuard.lastStallUntil = now + 15000;
+      window.__zhLastStallAt = now;
+      window.__zhLastStallUntil = gameNetGuard.lastStallUntil;
+      refreshGameNetHeartbeat(now);
+      return { lastStallAt: now, lastStallUntil: gameNetGuard.lastStallUntil, instances: gameNetGuard.instances.length };
+    }
+  };
+
   var sysRegHooked = false;
   var patchedCM = null;
   function hookSystemRegister() {
@@ -1381,13 +1557,16 @@
         var isTL = id === "chunks:///_virtual/GuideTimeLinePlay1.ts";
         var isLog2 = id === "chunks:///_virtual/Log2.ts";
         var isTowerRA = id === "chunks:///_virtual/TowerResourceAdapter.ts";
-        if (isCM || isZip || isMap || isAR || isGC || isGuide || isCUI || isFacePop || isTL || isLog2 || isTowerRA) {
+        var isGameNet = id === "chunks:///_virtual/GameNet.ts";
+        if (isCM || isZip || isMap || isAR || isGC || isGuide || isCUI || isFacePop || isTL || isLog2 || isTowerRA || isGameNet) {
           var origDeclare = declare;
           declare = function (exportsFn, ctx) {
             var wrappedExports = function (name, val) {
               var ret = exportsFn(name, val);
               try {
-                if (isCM && name === "ConfigManager" && val && val.prototype) {
+                if (isGameNet && (name === "GameNet" || name === "default") && val && val.prototype) {
+                  installGameNetPatches(val);
+                } else if (isCM && name === "ConfigManager" && val && val.prototype) {
                   patchedCM = val;
                   val.prototype.getArrayBufferMd5 = function (buf) {
                     return "len_" + (buf && buf.byteLength ? buf.byteLength : 0);
@@ -1786,6 +1965,170 @@
     };
   })();
 
+  // ---------- real browser capabilities for wx.* (audio unlock / clipboard / modal) ----------
+  var audioUnlockBound = false;
+  var audioUnlockedByGesture = false;
+  var pendingAutoPlayCtxs = new Set();
+  function bindAudioUnlockListeners() {
+    if (audioUnlockBound) return;
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    audioUnlockBound = true;
+    var handler = function () {
+      audioUnlockedByGesture = true;
+      try { window.removeEventListener("pointerdown", handler, true); } catch (e) {}
+      try { window.removeEventListener("touchstart", handler, true); } catch (e) {}
+      try { window.removeEventListener("keydown", handler, true); } catch (e) {}
+      flushPendingAutoPlays();
+    };
+    try { window.addEventListener("pointerdown", handler, { capture: true, passive: true }); }
+    catch (e) { try { window.addEventListener("pointerdown", handler, true); } catch (e2) {} }
+    try { window.addEventListener("touchstart", handler, { capture: true, passive: true }); }
+    catch (e) { try { window.addEventListener("touchstart", handler, true); } catch (e2) {} }
+    try { window.addEventListener("keydown", handler, { capture: true, passive: true }); }
+    catch (e) { try { window.addEventListener("keydown", handler, true); } catch (e2) {} }
+  }
+  function flushPendingAutoPlays() {
+    var list = [];
+    pendingAutoPlayCtxs.forEach(function (c) { list.push(c); });
+    pendingAutoPlayCtxs.clear();
+    for (var i = 0; i < list.length; i++) {
+      try { if (list[i] && typeof list[i]._zhRetryAutoPlay === "function") list[i]._zhRetryAutoPlay(); } catch (e) {}
+    }
+  }
+
+  var memoryClipboard = "";
+  function wxInvokeCallback(opt, type, payload) {
+    if (opt && typeof opt[type] === "function") {
+      try { opt[type](payload); } catch (e) { console.log("@@ wx." + type + " callback error: " + e); }
+    }
+  }
+  function wxCopyTextFallback(text) {
+    try {
+      if (typeof document === "undefined" || !document || !document.body || typeof document.createElement !== "function") return false;
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      var ok = false;
+      try {
+        ta.focus();
+        ta.select();
+        if (typeof document.execCommand === "function") ok = !!document.execCommand("copy");
+      } catch (e) { ok = false; }
+      try { if (ta.parentNode) ta.parentNode.removeChild(ta); } catch (e) {}
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  var wxModalSeq = 0;
+  function wxEnsureModalStyle() {
+    try {
+      if (typeof document === "undefined" || !document || !document.head) return;
+      if (document.getElementById && document.getElementById("zh-wx-modal-style")) return;
+      var st = document.createElement("style");
+      st.id = "zh-wx-modal-style";
+      st.textContent = [
+        ".zh-wx-modal{position:fixed;inset:0;z-index:100010;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.58);pointer-events:auto;font-family:system-ui,-apple-system,'PingFang SC','Microsoft YaHei',sans-serif}",
+        ".zh-wx-modal-box{width:min(86vw,360px);max-width:92vw;background:linear-gradient(180deg,#16303a,#0d1c24);border:1px solid rgba(111,224,207,.5);border-radius:14px;box-shadow:0 16px 44px rgba(0,0,0,.6);color:#effaf7;overflow:hidden}",
+        ".zh-wx-modal-title{padding:16px 18px 4px;font-size:17px;font-weight:700;text-align:center;color:#d9fff8}",
+        ".zh-wx-modal-content{padding:12px 18px 18px;font-size:14px;line-height:1.55;text-align:center;color:#d3e7e3;white-space:pre-wrap;word-break:break-word;max-height:52vh;overflow:auto}",
+        ".zh-wx-modal-btns{display:flex;border-top:1px solid rgba(111,224,207,.22)}",
+        ".zh-wx-modal-btn{flex:1;min-height:44px;border:0;background:transparent;color:#b8c4c2;font-size:15px;cursor:pointer;font-family:inherit;padding:10px 8px}",
+        ".zh-wx-modal-btn+.zh-wx-modal-btn{border-left:1px solid rgba(111,224,207,.22)}",
+        ".zh-wx-modal-btn:active{background:rgba(111,224,207,.12)}",
+        ".zh-wx-modal-ok{color:#6fe0cf;font-weight:700}"
+      ].join("\n");
+      document.head.appendChild(st);
+    } catch (e) {}
+  }
+  function wxShowModalDom(opt) {
+    try {
+      if (typeof document === "undefined" || !document || !document.body || typeof document.createElement !== "function") return false;
+      wxEnsureModalStyle();
+      var title = opt.title != null ? String(opt.title) : "";
+      var content = opt.content != null ? String(opt.content) : "";
+      var showCancel = opt.showCancel !== false;
+      var confirmText = opt.confirmText != null ? String(opt.confirmText) : "确定";
+      var cancelText = opt.cancelText != null ? String(opt.cancelText) : "取消";
+      var confirmColor = opt.confirmColor != null ? String(opt.confirmColor) : "#6fe0cf";
+      var cancelColor = opt.cancelColor != null ? String(opt.cancelColor) : "#b8c4c2";
+      var overlay = document.createElement("div");
+      overlay.className = "zh-wx-modal";
+      overlay.id = "zh-wx-modal-" + (++wxModalSeq);
+      overlay.setAttribute("role", "dialog");
+      overlay.setAttribute("aria-modal", "true");
+      var box = document.createElement("div");
+      box.className = "zh-wx-modal-box";
+      if (title) {
+        var titleEl = document.createElement("div");
+        titleEl.className = "zh-wx-modal-title";
+        titleEl.textContent = title;
+        box.appendChild(titleEl);
+      }
+      var contentEl = document.createElement("div");
+      contentEl.className = "zh-wx-modal-content";
+      contentEl.textContent = content;
+      box.appendChild(contentEl);
+      var btns = document.createElement("div");
+      btns.className = "zh-wx-modal-btns";
+      var closed = false;
+      function close(confirm) {
+        if (closed) return;
+        closed = true;
+        try { if (typeof window.removeEventListener === "function") window.removeEventListener("keydown", onKeydown, true); } catch (e) {}
+        try { if (overlay.parentNode) overlay.parentNode.removeChild(overlay); } catch (e) {}
+        var res = { confirm: !!confirm, cancel: showCancel ? !confirm : false, errMsg: "showModal:ok" };
+        wxInvokeCallback(opt, "success", res);
+        wxInvokeCallback(opt, "complete", res);
+      }
+      function onKeydown(e) {
+        var k = (e && (e.key || e.keyCode)) || "";
+        if (k === "Escape" || k === "Esc" || k === 27) {
+          try { e.preventDefault && e.preventDefault(); } catch (x) {}
+          close(false);
+        }
+      }
+      if (showCancel) {
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "zh-wx-modal-btn zh-wx-modal-cancel";
+        cancelBtn.textContent = cancelText;
+        if (cancelColor) cancelBtn.style.color = cancelColor;
+        cancelBtn.addEventListener("click", function (ev) {
+          try { ev && ev.stopPropagation && ev.stopPropagation(); } catch (x) {}
+          close(false);
+        });
+        btns.appendChild(cancelBtn);
+      }
+      var okBtn = document.createElement("button");
+      okBtn.type = "button";
+      okBtn.className = "zh-wx-modal-btn zh-wx-modal-ok";
+      okBtn.textContent = confirmText;
+      if (confirmColor) okBtn.style.color = confirmColor;
+      okBtn.addEventListener("click", function (ev) {
+        try { ev && ev.stopPropagation && ev.stopPropagation(); } catch (x) {}
+        close(true);
+      });
+      btns.appendChild(okBtn);
+      box.appendChild(btns);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      try { if (typeof window.addEventListener === "function") window.addEventListener("keydown", onKeydown, true); } catch (e) {}
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  function wxShowUnsupportedToast(label, apiName, opt) {
+    try { lpToast("网页运行版暂不支持" + label); } catch (e) {}
+    var res = { errMsg: apiName + ":fail unsupported in web browser build" };
+    nativeSetTimeout(function () {
+      wxInvokeCallback(opt, "fail", res);
+      wxInvokeCallback(opt, "complete", res);
+    }, 0);
+  }
+
   // ---------- wx API ----------
   var fontSeq = 0;
   var wx = {
@@ -1876,10 +2219,55 @@
       a.addEventListener("seeking", function () { emit("Seeking"); });
       a.addEventListener("seeked", function () { emit("Seeked"); });
       a.addEventListener("waiting", function () { emit("Waiting"); });
+      var destroyed = false;
+      var wantPlaying = false;
+      var pendingUnlock = false;
+      function clearPendingUnlock() {
+        pendingUnlock = false;
+        try { pendingAutoPlayCtxs.delete(ctx); } catch (e) {}
+      }
+      function handlePlayBlocked(e, retryAttempt) {
+        var msg = String((e && e.message) || e || "audio play blocked");
+        if (!audioUnlockedByGesture && !retryAttempt) {
+          // Browser autoplay policy blocked playback before the first user
+          // gesture; keep the instance pending and retry after pointer/touch/key.
+          pendingUnlock = true;
+          try { pendingAutoPlayCtxs.add(ctx); } catch (x) {}
+          bindAudioUnlockListeners();
+          return;
+        }
+        clearPendingUnlock();
+        emit("Error", { errMsg: msg, errCode: -1 });
+      }
+      function attemptPlay(retryAttempt) {
+        if (destroyed || !wantPlaying) return;
+        if (pageHidden) return;
+        applyInnerMute();
+        var p = null;
+        try {
+          p = a.play();
+        } catch (e) {
+          handlePlayBlocked(e, !!retryAttempt);
+          return;
+        }
+        if (p && typeof p.then === "function") {
+          p.then(function () {
+            clearPendingUnlock();
+          }, function (e) {
+            handlePlayBlocked(e, !!retryAttempt);
+          });
+        } else {
+          clearPendingUnlock();
+        }
+      }
       var ctx = {
         _desiredVolume: 1,
         _desiredMuted: false,
         _zhApplyMute: applyInnerMute,
+        _zhRetryAutoPlay: function () {
+          if (destroyed || !wantPlaying || !pendingUnlock) return;
+          attemptPlay(true);
+        },
         get src() { return a.src; },
         set src(v) { try { a.src = v ? fsUrl(v) : ""; } catch (e) {} },
         get loop() { return a.loop; },
@@ -1904,20 +2292,25 @@
         autoplay: false,
         obeyMuteSwitch: false,
         play: function () {
-          if (pageHidden) return;
-          applyInnerMute();
-          try {
-            var p = a.play();
-            if (p && p.catch) p.catch(function (e) { emit("Error", { errMsg: String((e && e.message) || e), errCode: -1 }); });
-          } catch (e) { emit("Error", { errMsg: String((e && e.message) || e), errCode: -1 }); }
+          wantPlaying = true;
+          attemptPlay(false);
         },
-        pause: function () { try { a.pause(); } catch (e) {} },
+        pause: function () {
+          wantPlaying = false;
+          clearPendingUnlock();
+          try { a.pause(); } catch (e) {}
+        },
         stop: function () {
+          wantPlaying = false;
+          clearPendingUnlock();
           try { a.pause(); a.currentTime = 0; } catch (e) {}
           emit("Stop");
         },
         seek: function (t) { try { a.currentTime = Math.max(0, Number(t) || 0); } catch (e) {} },
         destroy: function () {
+          destroyed = true;
+          wantPlaying = false;
+          clearPendingUnlock();
           wxInnerAudioInstances.delete(ctx);
           activeAudios.delete(a);
           handlers = Object.create(null);
@@ -2419,15 +2812,71 @@
     getUserInfo: function (o) { if (o && o.success) o.success({ userInfo: { nickName: "本地", avatarUrl: "" } }); },
     authorize: function (o) { if (o && o.success) o.success({}); },
     showLoading: function () {}, hideLoading: function () {},
-    showModal: function (o) { if (o && o.success) o.success({ confirm: true, cancel: false }); },
+    showModal: function (o) {
+      var opt = o || {};
+      if (wxShowModalDom(opt)) return;
+      // DOM not ready: degrade safely without silently auto-confirming.
+      var fallback = { confirm: false, cancel: true, errMsg: "showModal:fail dom not ready" };
+      nativeSetTimeout(function () {
+        wxInvokeCallback(opt, "fail", fallback);
+        wxInvokeCallback(opt, "complete", fallback);
+      }, 0);
+    },
     showShareMenu: function () {}, onShareAppMessage: function () {}, onAddToFavorites: function () {},
-    navigateToMiniProgram: function () {}, exitMiniProgram: function () {},
+    navigateToMiniProgram: function (o) {
+      wxShowUnsupportedToast("跳转外部小程序", "navigateToMiniProgram", o);
+    },
+    exitMiniProgram: function () {},
     restartMiniProgram: function () {
       try { if (typeof window.__zhFlushStorage === "function") window.__zhFlushStorage(); } catch (e) {}
       try { location.reload(); } catch (e) {}
     },
-    setClipboardData: function (o) { if (o && o.success) o.success({}); },
-    getClipboardData: function (o) { if (o && o.success) o.success({ data: "" }); },
+    setClipboardData: function (o) {
+      var opt = o || {};
+      var text = opt.data == null ? "" : String(opt.data);
+      memoryClipboard = text;
+      var finished = false;
+      function finish(ok) {
+        if (finished) return;
+        finished = true;
+        var res = { errMsg: ok ? "setClipboardData:ok" : "setClipboardData:fail" };
+        if (ok) wxInvokeCallback(opt, "success", res);
+        else wxInvokeCallback(opt, "fail", res);
+        wxInvokeCallback(opt, "complete", res);
+      }
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          var p = navigator.clipboard.writeText(text);
+          if (p && typeof p.then === "function") {
+            p.then(function () { finish(true); }, function () { finish(wxCopyTextFallback(text)); });
+            return;
+          }
+        }
+      } catch (e) {}
+      finish(wxCopyTextFallback(text));
+    },
+    getClipboardData: function (o) {
+      var opt = o || {};
+      var finished = false;
+      function finish(val) {
+        if (finished) return;
+        finished = true;
+        memoryClipboard = val == null ? "" : String(val);
+        var res = { data: memoryClipboard, errMsg: "getClipboardData:ok" };
+        wxInvokeCallback(opt, "success", res);
+        wxInvokeCallback(opt, "complete", res);
+      }
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+          var p = navigator.clipboard.readText();
+          if (p && typeof p.then === "function") {
+            p.then(function (text) { finish(text == null ? memoryClipboard : text); }, function () { finish(memoryClipboard); });
+            return;
+          }
+        }
+      } catch (e) {}
+      finish(memoryClipboard);
+    },
     vibrateShort: function () {}, vibrateLong: function () {}, triggerGC: function () {},
     setKeepScreenOn: function () {}, reportScene: function () {},
     createWorker: function () {
@@ -2492,7 +2941,10 @@
     requestMerchantTransfer: function (o) { if (o && o.fail) o.fail({ errCode: -1 }); },
     requestSubscribeMessage: function (o) { if (o && o.fail) o.fail({ errCode: -1 }); },
     openSetting: function (o) { if (o && o.success) o.success({ authSetting: {} }); },
-    openCustomerServiceConversation: function () {}, previewImage: function () {},
+    openCustomerServiceConversation: function (o) {
+      wxShowUnsupportedToast("打开客服会话", "openCustomerServiceConversation", o);
+    },
+    previewImage: function () {},
     saveFile: function (o) { if (o && o.fail) o.fail({}); }
   };
   window.wx = wx;
@@ -2793,7 +3245,15 @@
     lpEls.body.appendChild(sec2);
     var ob = nativeCreateElement("div");
     ob.className = "lp-obtns";
-    [["仙门", lpOpenRealGuild], ["竞技场", lpOpenRealArena], ["塔防", lpOpenRealTower]].forEach(function (d) {
+    [["仙门", lpOpenRealGuild], ["竞技场", lpOpenRealArena], ["塔防", lpOpenRealTower], ["一键全收资源", function () {
+      var res = null;
+      try { res = window.__zhCollectAllResources && window.__zhCollectAllResources(); } catch (e) { lpToast("一键全收异常：" + ((e && e.message) || e)); return; }
+      if (res && typeof res.then === "function") {
+        res.then(function (r) { if (r && r.ok === false) lpToast("一键全收失败：" + (r.error || "未知错误")); });
+      } else if (res && res.ok === false) {
+        lpToast("一键全收失败：" + (res.error || "未知错误"));
+      }
+    }]].forEach(function (d) {
       var b = nativeCreateElement("button");
       b.type = "button";
       b.className = "lp-obtn";
@@ -2863,6 +3323,69 @@
   window.__lpOpenRealArena = lpOpenRealArena;
   window.__lpToast = lpToast;
   window.__lpClose = function () { try { lpClose(); } catch (e) {} };
+
+  // ---------- runtime tools (exposed for console / debug panel) ----------
+  function findGameNetInstance() {
+    try {
+      if (gameNetGuard.GameNetClass && gameNetGuard.GameNetClass.Instance) {
+        rememberGameNetInstance(gameNetGuard.GameNetClass.Instance);
+        return gameNetGuard.GameNetClass.Instance;
+      }
+    } catch (e) {}
+    for (var i = gameNetGuard.instances.length - 1; i >= 0; i--) {
+      if (gameNetGuard.instances[i]) return gameNetGuard.instances[i];
+    }
+    try { if (window.GameNet && window.GameNet.Instance) return window.GameNet.Instance; } catch (e) {}
+    return null;
+  }
+  function collectAllResources() {
+    var inst = findGameNetInstance();
+    var pb = window.pb;
+    var msg = null;
+    if (pb && pb.CSBuildingCollectV2) {
+      try {
+        if (typeof pb.CSBuildingCollectV2.create === "function") msg = pb.CSBuildingCollectV2.create({ Id: 0 });
+        else { msg = new pb.CSBuildingCollectV2(); msg.Id = 0; }
+      } catch (e) { msg = null; }
+    }
+    if (!inst && typeof System !== "undefined" && System && typeof System.import === "function" && window.__zhMainGameReady) {
+      return System.import("chunks:///_virtual/GameNet.ts").then(function (gm) {
+        var GN = gm && (gm.GameNet || gm.default);
+        if (GN) {
+          installGameNetPatches(GN);
+          gameNetGuard.GameNetClass = GN;
+          try { rememberGameNetInstance(GN.Instance); } catch (e) {}
+        }
+        return collectAllResources();
+      }).catch(function (e) {
+        return { ok: false, error: (e && e.message) || String(e) };
+      });
+    }
+    if (!inst) return { ok: false, error: "GameNet 尚未就绪" };
+    if (!msg) return { ok: false, error: "CSBuildingCollectV2 协议未加载" };
+    try {
+      var connected = false;
+      try { connected = !!(inst.CheckConnect && inst.CheckConnect()); } catch (e) {}
+      if (!connected) {
+        try { lpToast("未连接服务器，无法一键全收"); } catch (e) {}
+        return { ok: false, error: "socket not connected" };
+      }
+      if (typeof inst.Send === "function") inst.Send(msg, false);
+      else if (typeof inst.SendAsync === "function") inst.SendAsync(msg);
+      else return { ok: false, error: "GameNet.Send unavailable" };
+      try { lpToast("已发送一键全收全部资源建筑"); } catch (e) {}
+      console.log("@@ collect all resources requested (CSBuildingCollectV2 Id=0)");
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  }
+  window.__zhCollectAllResources = collectAllResources;
+  window.__zhRuntimeTools = {
+    collectAllResources: collectAllResources,
+    showToast: lpToast,
+    netGuard: window.__zhNetGuard
+  };
 
   // ---------- verification helpers (no gameplay side effects) ----------
   // Resolve any UI node path to real CSS pixels. Camera/map offsets change per
@@ -4110,6 +4633,8 @@
           System.import("chunks:///_virtual/GameNet.ts").then(function (gm) {
             var GN = gm && (gm.GameNet || gm.default);
             var inst = GN && (GN.Instance || GN.instance || (GN.ins && GN.ins()));
+            try { if (GN && GN.prototype) installGameNetPatches(GN); } catch (e) {}
+            try { rememberGameNetInstance(inst); } catch (e) {}
             var pb = window.pb;
             if (inst && typeof inst.Send === "function" && pb && pb.CSGMRecharge) {
               inst.Send(pb.CSGMRecharge.create({
@@ -4595,6 +5120,7 @@
           patchCommonRewardPop();
           patchLoginPanelServerLabel();
           patchLocalPay();
+          patchGameNetHeartbeat();
           dismissStaleDisconnect();
           cleanupLingeringAlertScreen();
 

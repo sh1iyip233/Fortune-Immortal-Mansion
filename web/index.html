@@ -19,13 +19,30 @@
     top: 50% !important;
     transform: translate(-50%, -50%) !important;
   }
-  #err { position: fixed; left: 0; right: 0; bottom: 0; max-height: 42%; overflow: auto;
-         background: rgba(120, 0, 0, .88); color: #fff; font: 12px/1.45 monospace;
-         padding: 8px; white-space: pre-wrap; display: none; z-index: 9999; pointer-events: none; }
+  #err { position: fixed; left: 0; right: 0; bottom: 0; max-height: 42%; display: none; flex-direction: column;
+         background: rgba(70, 8, 8, .92); color: #fff; font: 12px/1.45 monospace;
+         z-index: 9999; pointer-events: none; }
+  #errBar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; flex: 0 0 auto;
+            background: rgba(120, 12, 12, .96); border-bottom: 1px solid rgba(255, 255, 255, .18);
+            pointer-events: auto; }
+  #errBar .err-title { flex: 1 1 auto; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #errBar button { pointer-events: auto; cursor: pointer; border: 1px solid rgba(255, 255, 255, .38);
+                   border-radius: 6px; background: rgba(0, 0, 0, .28); color: #fff;
+                   font: 12px/1.2 monospace; padding: 5px 8px; }
+  #errBar button:active { background: rgba(255, 255, 255, .2); }
+  #errLog { overflow: auto; padding: 8px; white-space: pre-wrap; flex: 1 1 auto; pointer-events: none; }
 </style>
 </head>
 <body>
-<div id="err"></div>
+<div id="err">
+  <div id="errBar">
+    <span class="err-title">运行报错日志</span>
+    <button type="button" id="errCopy" title="复制全部报错日志">复制报错日志</button>
+    <button type="button" id="errHide" title="隐藏报错条">隐藏</button>
+    <button type="button" id="errReload" title="重新加载页面">重新加载</button>
+  </div>
+  <div id="errLog"></div>
+</div>
 <script>
   window.__logs = [];
   (function () {
@@ -61,10 +78,78 @@
     });
   })();
   var errEl = document.getElementById("err");
+  var errLogEl = document.getElementById("errLog");
+  var errCopyBtn = document.getElementById("errCopy");
+  var errHideBtn = document.getElementById("errHide");
+  var errReloadBtn = document.getElementById("errReload");
+  var errCopyTimer = 0;
   function showErr(s) {
     if (!errEl) return;
-    errEl.style.display = "block";
-    errEl.textContent += s + "\n";
+    errEl.style.display = "flex";
+    if (errLogEl) {
+      errLogEl.textContent += s + "\n";
+      try { errLogEl.scrollTop = errLogEl.scrollHeight; } catch (x) {}
+    } else {
+      errEl.textContent += s + "\n";
+    }
+  }
+  function copyErrText(text, cb) {
+    function fallback() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        var ok = false;
+        try { ok = !!(document.execCommand && document.execCommand("copy")); } catch (e) { ok = false; }
+        try { if (ta.parentNode) ta.parentNode.removeChild(ta); } catch (e) {}
+        if (cb) cb(ok);
+      } catch (e) {
+        if (cb) cb(false);
+      }
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(function () { if (cb) cb(true); }, fallback);
+        return;
+      }
+    } catch (e) {}
+    fallback();
+  }
+  if (errCopyBtn) {
+    errCopyBtn.addEventListener("click", function (ev) {
+      try { ev && ev.stopPropagation && ev.stopPropagation(); } catch (x) {}
+      var logText = errLogEl ? String(errLogEl.textContent || "") : (errEl ? String(errEl.textContent || "") : "");
+      var extra = "";
+      try {
+        if (Array.isArray(window.__logs) && window.__logs.length) {
+          extra = "\n--- __logs (" + window.__logs.length + ") ---\n" + window.__logs.slice(-60).join("\n");
+        }
+      } catch (x) {}
+      copyErrText((logText + extra).trim(), function (ok) {
+        if (errCopyBtn) {
+          errCopyBtn.textContent = ok ? "已复制" : "复制失败";
+          if (errCopyTimer) clearTimeout(errCopyTimer);
+          errCopyTimer = setTimeout(function () { errCopyBtn.textContent = "复制报错日志"; errCopyTimer = 0; }, 1600);
+        }
+      });
+    });
+  }
+  if (errHideBtn) {
+    errHideBtn.addEventListener("click", function (ev) {
+      try { ev && ev.stopPropagation && ev.stopPropagation(); } catch (x) {}
+      if (errEl) errEl.style.display = "none";
+    });
+  }
+  if (errReloadBtn) {
+    errReloadBtn.addEventListener("click", function (ev) {
+      try { ev && ev.stopPropagation && ev.stopPropagation(); } catch (x) {}
+      try { if (typeof window.__zhFlushStorage === "function") window.__zhFlushStorage(); } catch (x) {}
+      try { location.reload(); } catch (x) {}
+    });
   }
   window.addEventListener("error", function (e) {
     showErr("[error] " + (e.message || e.type) + " " + (e.filename || "") + ":" + (e.lineno || ""));

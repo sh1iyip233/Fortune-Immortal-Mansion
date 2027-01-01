@@ -18,10 +18,113 @@
   var nativeQuerySelector = nativeDoc.querySelector.bind(nativeDoc);
   var nativeGetComputedStyle = window.getComputedStyle.bind(window);
   var TOKEN_KEY = "__zh_auth_token__";
-  var API_BASE = "http://" + (location.hostname || "127.0.0.1") + ":5300";
+  var API_STORAGE_KEY = "zh_api_base";
+  var RUNTIME_CONFIG_TIMEOUT_MS = 1500;
   var nativeSetTimeout = window.setTimeout.bind(window);
   var nativeClearTimeout = window.clearTimeout.bind(window);
   var nativeWinAdd = window.addEventListener.bind(window);
+
+  function normalizeApiBase(value) {
+    var s = String(value || "").trim();
+    if (!s) return "";
+    if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+    return s.replace(/\/+$/, "");
+  }
+
+  function locationHostname() {
+    return (typeof location !== "undefined" && location.hostname) || "127.0.0.1";
+  }
+
+  function urlParamApi(search) {
+    var q = search !== undefined ? search : (typeof location !== "undefined" ? (location.search || "") : "");
+    if (!q) return "";
+    try { return new URLSearchParams(q).get("api") || ""; } catch (e) { return ""; }
+  }
+
+  function storedApiBase() {
+    try { return nativeLS.getItem(API_STORAGE_KEY) || ""; } catch (e) { return ""; }
+  }
+
+  // Resolution priority: URL ?api=... -> localStorage zh_api_base ->
+  // /runtime-config.json apiBase -> default http://<hostname>:5300
+  function resolveApiBase(opts) {
+    opts = opts || {};
+    var search = opts.search !== undefined ? opts.search : (typeof location !== "undefined" ? (location.search || "") : "");
+    var urlApi = opts.urlApi !== undefined ? opts.urlApi : urlParamApi(search);
+    var stored = opts.stored !== undefined ? opts.stored : storedApiBase();
+    var runtime = opts.runtimeApiBase;
+    var host = opts.hostname !== undefined ? opts.hostname : locationHostname();
+    var def = opts.defaultApiBase || ("http://" + host + ":5300");
+    return normalizeApiBase(urlApi) || normalizeApiBase(stored) || normalizeApiBase(runtime) || normalizeApiBase(def);
+  }
+
+  var API_BASE = resolveApiBase({});
+  var runtimeConfig = { apiBase: "", adminUrl: "", wsPort: 0 };
+  var runtimeConfigLoaded = false;
+  var API_BASE_LOCKED = !!(normalizeApiBase(urlParamApi()) || normalizeApiBase(storedApiBase()));
+
+  function getApiBase() { return API_BASE; }
+
+  function getDefaultWsPort() {
+    var p = Number(runtimeConfig.wsPort);
+    if (Number.isFinite(p) && p > 0) return p;
+    try {
+      if (/^https?:\/\//i.test(API_BASE)) {
+        var u = new URL(API_BASE);
+        if (u.port) return Number(u.port);
+        if (u.protocol === "https:") return 443;
+      }
+    } catch (e) {}
+    return 5300;
+  }
+
+  function getAdminUrl() {
+    var fromRuntime = normalizeApiBase(runtimeConfig.adminUrl);
+    if (fromRuntime) return fromRuntime;
+    if (/^https?:\/\//i.test(API_BASE)) return API_BASE.replace(/\/+$/, "") + "/admin";
+    return "http://" + locationHostname() + ":5300/admin";
+  }
+
+  // Exposed for diagnostics and automated runtime regression tests.
+  window.__zhAuthResolveApiBase = resolveApiBase;
+  window.__zhAuthGetApiBase = function () { return API_BASE; };
+  window.__zhAuthGetAdminUrl = function () { return getAdminUrl(); };
+  window.__zhAuthGetRuntimeConfig = function () {
+    return { apiBase: API_BASE, adminUrl: getAdminUrl(), wsPort: getDefaultWsPort() };
+  };
+
+  function fetchRuntimeConfig() {
+    if (typeof fetch !== "function") return Promise.resolve(null);
+    var ctrl = null;
+    var timer = null;
+    var init = { method: "GET", cache: "no-store", headers: { "Accept": "application/json" } };
+    if (typeof AbortController === "function") {
+      ctrl = new AbortController();
+      init.signal = ctrl.signal;
+    }
+    return new Promise(function (resolve) {
+      var done = false;
+      function finish(value) {
+        if (done) return;
+        done = true;
+        if (timer) nativeClearTimeout(timer);
+        resolve(value);
+      }
+      timer = nativeSetTimeout(function () {
+        try { if (ctrl) ctrl.abort(); } catch (e) {}
+        finish(null);
+      }, RUNTIME_CONFIG_TIMEOUT_MS);
+      try {
+        fetch("/runtime-config.json", init).then(function (resp) {
+          if (!resp || !resp.ok) return finish(null);
+          if (typeof resp.json === "function") return resp.json().then(function (data) { finish(data); }, function () { finish(null); });
+          return resp.text().then(function (txt) { finish(txt ? JSON.parse(txt) : null); }, function () { finish(null); });
+        }).catch(function () { finish(null); });
+      } catch (e) {
+        finish(null);
+      }
+    });
+  }
 
   var readyResolve = null;
   var readyResolved = false;
@@ -51,7 +154,7 @@
       init.signal = ctrl.signal;
       timer = nativeSetTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 15000);
     }
-    return fetch(API_BASE + path, init).then(function (resp) {
+    return fetch(getApiBase() + path, init).then(function (resp) {
       if (timer) nativeClearTimeout(timer);
       return resp.text().then(function (txt) {
         var data = {};
@@ -67,6 +170,12 @@
   }
 
   function wsHost() {
+    try {
+      if (/^https?:\/\//i.test(API_BASE)) {
+        var u = new URL(API_BASE);
+        if (u.hostname) return u.hostname;
+      }
+    } catch (e) {}
     return (typeof location !== "undefined" && location.hostname) || "127.0.0.1";
   }
 
@@ -80,7 +189,7 @@
       }
       return null;
     }
-    var port = Number(a.wsPort) > 0 ? Number(a.wsPort) : 5300;
+    var port = Number(a.wsPort) > 0 ? Number(a.wsPort) : getDefaultWsPort();
     var uname = a.nickname || a.username || ("user" + a.userId);
     return {
       userId: Number(a.userId),
@@ -124,13 +233,17 @@
       ".zh-auth-submit:active{transform:translateY(1px)}",
       ".zh-auth-submit:disabled{opacity:.58;cursor:default}",
       ".zh-auth-foot{margin-top:13px;text-align:center;font-size:11px;color:#7db9ae;line-height:1.5;opacity:.85}",
+      ".zh-auth-utils{display:flex;justify-content:center;gap:8px;margin-top:10px;flex-wrap:wrap}",
+      ".zh-auth-util-btn{appearance:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(111,224,207,.30);background:rgba(111,224,207,.08);color:#c9f5ed;border-radius:999px;padding:5px 11px;font-size:11px;line-height:1.3;cursor:pointer;text-decoration:none;font-family:inherit;transition:background .18s ease,border-color .18s ease}",
+      ".zh-auth-util-btn:hover{background:rgba(111,224,207,.18);border-color:rgba(111,224,207,.55);color:#f2fffc}",
+      ".zh-auth-api-hint{margin-top:7px;text-align:center;font-size:10px;color:#6fa79d;opacity:.85;word-break:break-all}",
       ".zh-auth-hide{display:none!important}",
       "#zh-account-pill{position:fixed;top:max(7px,env(safe-area-inset-top));left:8px;z-index:99990;display:none;align-items:center;gap:5px;max-width:220px;padding:4px 5px 4px 10px;border-radius:999px;border:1px solid rgba(111,224,207,.36);background:rgba(7,24,21,.72);color:#eafffb;box-shadow:0 4px 16px rgba(0,0,0,.38);backdrop-filter:blur(8px);font:12px/1.2 system-ui,-apple-system,'Microsoft YaHei',sans-serif;opacity:.86;transition:opacity .18s}",
       "#zh-account-pill.zh-show{display:flex}",
       "#zh-account-pill:hover{opacity:1}",
       "#zh-account-pill.zh-compact{left:auto;right:6px;padding:3px;gap:4px;max-width:none;opacity:.76}",
       "#zh-account-pill.zh-compact.zh-expanded{padding:4px 5px 4px 8px;opacity:.98}",
-      "#zh-account-pill.zh-compact:not(.zh-expanded) #zh-account-name,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-account-switch,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-mute-toggle{display:none}",
+      "#zh-account-pill.zh-compact:not(.zh-expanded) #zh-account-name,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-account-switch,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-mute-toggle,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-pill-settings,#zh-account-pill.zh-compact:not(.zh-expanded) #zh-pill-admin{display:none}",
       "#zh-account-toggle{display:none;min-width:26px;height:26px;padding:0 5px;font-size:13px;line-height:24px;text-align:center;border-color:rgba(111,224,207,.42);background:rgba(111,224,207,.14)}",
       "#zh-account-pill.zh-compact #zh-account-toggle{display:inline-flex;align-items:center;justify-content:center}",
       "#zh-account-name{max-width:112px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#fff4d8;font-weight:600;letter-spacing:.5px}",
@@ -148,7 +261,21 @@
       ".zh-logout-btn{appearance:none;border-radius:10px;padding:9px 14px;font-size:13px;font-family:inherit;cursor:pointer}",
       "#zh-logout-cancel{border:1px solid rgba(111,224,207,.35);background:rgba(111,224,207,.08);color:#d9fff8}",
       "#zh-logout-confirm{border:1px solid rgba(214,178,106,.6);background:linear-gradient(165deg,#efd395,#c69a50);color:#17251d;font-weight:700}",
-      "@media (max-width:420px){#zh-auth-card{padding:20px 16px 18px}#zh-auth-title,.zh-auth-title{font-size:24px}#zh-account-pill{max-width:190px}#zh-account-name{max-width:88px}}"
+      "#zh-settings-modal{position:fixed;inset:0;z-index:1000020;display:none;align-items:center;justify-content:center;padding:18px;background:rgba(0,0,0,.64)}",
+      "#zh-settings-modal.zh-show{display:flex}",
+      "#zh-settings-card{width:min(380px,100%);box-sizing:border-box;border-radius:16px;border:1px solid rgba(214,178,106,.55);background:linear-gradient(165deg,#184039,#0a211e);color:#eafffb;padding:20px 18px 16px;box-shadow:0 18px 46px rgba(0,0,0,.55);font-family:system-ui,-apple-system,'Microsoft YaHei',sans-serif}",
+      "#zh-settings-title{font-size:17px;font-weight:700;color:#fff3d2;margin:0 0 6px;letter-spacing:1px}",
+      ".zh-settings-tip{font-size:12px;line-height:1.5;color:#9fd7cd;margin:0 0 10px}",
+      "#zh-settings-api-input{width:100%;box-sizing:border-box;padding:9px 11px;border-radius:10px;border:1px solid rgba(111,224,207,.28);background:rgba(4,18,16,.62);color:#f2fffc;font-size:13px;outline:none;-webkit-user-select:text;user-select:text}",
+      "#zh-settings-api-input:focus{border-color:#6fe0cf;box-shadow:0 0 0 3px rgba(111,224,207,.16)}",
+      ".zh-settings-status{min-height:18px;margin:8px 0 4px;font-size:12px;line-height:1.4;color:#9fe8d9;word-break:break-word}",
+      ".zh-settings-status.zh-error{color:#ffb3b3}",
+      ".zh-settings-actions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:8px}",
+      "#zh-settings-save{border:1px solid rgba(214,178,106,.6);background:linear-gradient(165deg,#efd395,#c69a50);color:#17251d;font-weight:700}",
+      "#zh-settings-reset,#zh-settings-close{border:1px solid rgba(111,224,207,.35);background:rgba(111,224,207,.08);color:#d9fff8}",
+      ".zh-settings-links{margin-top:10px;text-align:center;font-size:12px}",
+      ".zh-settings-links a{color:#ffdf9e;text-decoration:underline;cursor:pointer}",
+      "@media (max-width:420px){#zh-auth-card{padding:20px 16px 18px}#zh-auth-title,.zh-auth-title{font-size:24px}#zh-account-pill{max-width:270px}#zh-account-name{max-width:88px}}"
     ].join("\n");
     nativeHead.appendChild(st);
   }
@@ -191,6 +318,11 @@
       '    <button id="zh-auth-submit" class="zh-auth-submit" type="submit">登录</button>',
       '  </form>',
       '  <div class="zh-auth-foot">账号仅用于区分本地仙途存档 · 登录后请选择服务器进入游戏</div>',
+      '  <div class="zh-auth-utils">',
+      '    <button type="button" id="zh-auth-server-settings" class="zh-auth-util-btn" title="修改后端服务器地址">服务器设置</button>',
+      '    <a id="zh-auth-admin-link" class="zh-auth-util-btn js-zh-admin-link" target="_blank" rel="noopener" title="打开本地管理后台">管理后台</a>',
+      '  </div>',
+      '  <div id="zh-auth-api-hint" class="zh-auth-api-hint"></div>',
       '</div>'
     ].join("");
     nativeBody.appendChild(wrap);
@@ -211,6 +343,9 @@
     wrap.querySelector("#zh-auth-password").addEventListener("input", clearError);
     wrap.querySelector("#zh-auth-confirm").addEventListener("input", clearError);
     wrap.querySelector("#zh-auth-nickname").addEventListener("input", clearError);
+    var settingsBtn = $("zh-auth-server-settings");
+    if (settingsBtn) settingsBtn.addEventListener("click", function (e) { if (e && e.preventDefault) e.preventDefault(); openSettingsModal(); });
+    syncApiDisplays();
     return wrap;
   }
   var overlayEl = null;
@@ -370,7 +505,7 @@
       username: String(data.username || ""),
       nickname: String(data.nickname || ""),
       token: token,
-      wsPort: Number(data.wsPort) > 0 ? Number(data.wsPort) : 5300
+      wsPort: Number(data.wsPort) > 0 ? Number(data.wsPort) : getDefaultWsPort()
     };
     try { if (token) nativeLS.setItem(TOKEN_KEY, token); } catch (e) {}
     window.__zhAuthSession = session;
@@ -442,6 +577,8 @@
     pill.innerHTML = [
       '<span id="zh-account-name" title="当前账号"></span>',
       '<button type="button" id="zh-account-switch" class="zh-pill-btn" title="切换账号">切换</button>',
+      '<button type="button" id="zh-pill-settings" class="zh-pill-btn" title="服务器设置">设置</button>',
+      '<a id="zh-pill-admin" class="zh-pill-btn js-zh-admin-link" target="_blank" rel="noopener" title="打开管理后台">管理</a>',
       '<button type="button" id="zh-mute-toggle" class="zh-pill-btn" title="静音/取消静音">🔊</button>',
       '<button type="button" id="zh-account-toggle" class="zh-pill-btn" title="展开/收起账号栏" aria-expanded="false">☰</button>'
     ].join("");
@@ -482,6 +619,8 @@
       }
     });
     pill.querySelector("#zh-account-switch").addEventListener("click", showLogoutModal);
+    var pillSettings = pill.querySelector("#zh-pill-settings");
+    if (pillSettings) pillSettings.addEventListener("click", function (e) { if (e && e.stopPropagation) e.stopPropagation(); openSettingsModal(); });
     pill.querySelector("#zh-mute-toggle").addEventListener("click", function () {
       if (typeof window.__zhSetMuted !== "function") return;
       var next = !(typeof window.__zhIsMuted === "function" && window.__zhIsMuted());
@@ -614,12 +753,152 @@
     }
   }
 
+  // ---------- server settings / runtime config UI ----------
+  var settingsModalEl = null;
+
+  function syncApiDisplays() {
+    var hint = $("zh-auth-api-hint");
+    if (hint) hint.textContent = "当前后端: " + getApiBase();
+    var admin = getAdminUrl();
+    var ids = ["zh-auth-admin-link", "zh-pill-admin", "zh-settings-admin-link"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = $(ids[i]);
+      if (!el) continue;
+      try {
+        el.href = admin;
+        el.setAttribute("href", admin);
+        el.title = "打开管理后台: " + admin;
+      } catch (e) {}
+    }
+  }
+
+  function ensureSettingsModal() {
+    if (settingsModalEl) return settingsModalEl;
+    injectStyles();
+    var modal = nativeCreateElement("div");
+    modal.id = "zh-settings-modal";
+    modal.innerHTML = [
+      '<div id="zh-settings-card" role="dialog" aria-modal="true" aria-labelledby="zh-settings-title">',
+      '  <h3 id="zh-settings-title">服务器设置</h3>',
+      '  <p class="zh-settings-tip">后端认证 / WebSocket 地址（例如 http://127.0.0.1:5300），留空或重置将回到默认地址。</p>',
+      '  <input id="zh-settings-api-input" type="text" placeholder="http://127.0.0.1:5300" autocomplete="off" spellcheck="false">',
+      '  <div id="zh-settings-status" class="zh-settings-status"></div>',
+      '  <div class="zh-settings-actions">',
+      '    <button type="button" id="zh-settings-reset" class="zh-logout-btn">重置默认</button>',
+      '    <button type="button" id="zh-settings-close" class="zh-logout-btn">关闭</button>',
+      '    <button type="button" id="zh-settings-save" class="zh-logout-btn">保存</button>',
+      '  </div>',
+      '  <div class="zh-settings-links"><a id="zh-settings-admin-link" target="_blank" rel="noopener">打开管理后台 ↗</a></div>',
+      '</div>'
+    ].join("");
+    nativeBody.appendChild(modal);
+    settingsModalEl = modal;
+    modal.addEventListener("click", function (e) { if (e.target === modal) hideSettingsModal(); });
+    var closeBtn = modal.querySelector("#zh-settings-close");
+    if (closeBtn) closeBtn.addEventListener("click", hideSettingsModal);
+    var saveBtn = modal.querySelector("#zh-settings-save");
+    if (saveBtn) saveBtn.addEventListener("click", saveSettingsFromModal);
+    var resetBtn = modal.querySelector("#zh-settings-reset");
+    if (resetBtn) resetBtn.addEventListener("click", resetSettingsFromModal);
+    nativeAddDocListener("keydown", function (e) {
+      if (e && e.key === "Escape" && settingsModalEl && settingsModalEl.classList.contains("zh-show")) {
+        hideSettingsModal();
+      }
+    });
+    syncApiDisplays();
+    return modal;
+  }
+
+  function showSettingsStatus(msg, isError) {
+    var modal = ensureSettingsModal();
+    var status = modal.querySelector("#zh-settings-status");
+    if (!status) return;
+    status.textContent = String(msg || "");
+    if (status.classList) status.classList.toggle("zh-error", !!isError);
+  }
+
+  function isValidApiBase(val) {
+    try {
+      var u = new URL(val);
+      return (u.protocol === "http:" || u.protocol === "https:") && !!u.hostname;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function openSettingsModal() {
+    var modal = ensureSettingsModal();
+    var input = modal.querySelector("#zh-settings-api-input");
+    if (input) input.value = getApiBase();
+    showSettingsStatus("", false);
+    syncApiDisplays();
+    modal.classList.add("zh-show");
+  }
+
+  function hideSettingsModal() {
+    var modal = settingsModalEl || $("zh-settings-modal");
+    if (modal) modal.classList.remove("zh-show");
+  }
+
+  function saveSettingsFromModal() {
+    var modal = ensureSettingsModal();
+    var input = modal.querySelector("#zh-settings-api-input");
+    var val = normalizeApiBase(input ? input.value : "");
+    if (!val || !isValidApiBase(val)) {
+      showSettingsStatus("请输入合法的服务器地址，例如 http://127.0.0.1:5300", true);
+      return;
+    }
+    try { nativeLS.setItem(API_STORAGE_KEY, val); } catch (e) {}
+    API_BASE = val;
+    API_BASE_LOCKED = true;
+    if (input) input.value = val;
+    syncApiDisplays();
+    showSettingsStatus("已保存：" + val + "（刷新页面后生效）", false);
+  }
+
+  function resetSettingsFromModal() {
+    try { nativeLS.removeItem(API_STORAGE_KEY); } catch (e) {}
+    API_BASE_LOCKED = false;
+    API_BASE = normalizeApiBase(runtimeConfig.apiBase) || resolveApiBase({ urlApi: "", stored: "" });
+    var modal = ensureSettingsModal();
+    var input = modal.querySelector("#zh-settings-api-input");
+    if (input) input.value = API_BASE;
+    syncApiDisplays();
+    showSettingsStatus("已重置为默认地址：" + API_BASE + "（刷新页面后生效）", false);
+  }
+
   // ---------- init ----------
   function init() {
     injectStyles();
     ensureOverlay();
-    // Start auth check immediately; __zhAuthReady resolves once authenticated.
-    tryAutoResume();
+    syncApiDisplays();
+    var override = normalizeApiBase(urlParamApi()) || normalizeApiBase(storedApiBase());
+    if (override) {
+      API_BASE = override;
+      API_BASE_LOCKED = true;
+      syncApiDisplays();
+      // URL / localStorage overrides take effect immediately; still read runtime-config
+      // in the background for adminUrl and wsPort metadata.
+      tryAutoResume();
+      fetchRuntimeConfig().then(function (cfg) {
+        if (cfg && typeof cfg === "object") {
+          runtimeConfig = cfg;
+          runtimeConfigLoaded = true;
+          syncApiDisplays();
+        }
+      });
+      return;
+    }
+    fetchRuntimeConfig().then(function (cfg) {
+      if (cfg && typeof cfg === "object") {
+        runtimeConfig = cfg;
+        runtimeConfigLoaded = true;
+        var rt = normalizeApiBase(cfg.apiBase);
+        if (rt && !API_BASE_LOCKED) API_BASE = rt;
+      }
+      syncApiDisplays();
+      tryAutoResume();
+    });
   }
 
   if (nativeDoc.readyState === "loading") {

@@ -25,14 +25,14 @@
 - **大厅入口联调**：已截图验证 首充（跳过缺失视频后显示仙品孙悟空奖励）、玩法活动（冲关福利）、仙友（聚仙阁建成后显示仙友列表）、仙门（原版创建/加入界面）；玩法气泡显示客卿/登天塔(开服第3天)/凿灵脉。竞技场原版面板可打开但内容待 SLG 赛区协议，入口暂用本地数据面板；塔防已可原版进入。
 - **成长任务 / 宗门悬赏**：成长任务页签现在显示官方主线/支线任务并可领取；宗门悬赏个人页签显示 3 个官方悬赏任务与奖励（由服务端返回真实 `DelegationInfoStruct`）。
 - **七日签到（七日登录）**：服务端按官方 `seven_reward_tbsevenreward` 组 108 下发活动状态（`SevenDaySignInfo.RewardedDayNums`）并处理 `CSActivitySevenDaySignTakeReward`（按角色创建日解锁、真实发奖、持久化）。由于原「超值活动」第二个页签依赖缺失的 BattlePass 分包、内容一直空白，web 端把该页签路由到官方 `SevenRewardPop`，现在能看到 7 天奖励、可领标记并真实领取。
-- **聊天传输**：服务端未下发 `ChatBaseUrl` 时，客户端不再反复尝试连接并刷屏控制台（聊天仍不可用，属已知限制）。
+- **聊天传输**：服务端已提供本机 IM 聊天通道（客户端通过 WebSocket `/chat` 与会话鉴权接入，支持频道/私聊消息收发与历史记录）；服务端未下发 `ChatBaseUrl` 时，客户端不再反复尝试连接并刷屏控制台。
 - **缺失分包已补全**：49 个 `*Script` 脚本分包全部就位（其中 34 个来自官方 4.6.3.0 web 构建 `officialtaptap/web-mobile/assets/<Name>/index.<ver>.js`）；28 个远程资源包从 `app-config.subPackages` 移除，改由官方 `volcdn` 按 `remote/<Bundle>` 加载。
 - **引导遮罩兜底**：客户端在某些引导步骤缺少展示资源时会留下全屏输入遮罩；`harness.js` 的看门狗在 3 秒无可见引导步骤后自动释放，主城保持可点击。
 
-仍未打通：
+当前范围与已知限制：
 
-- 世界地图的行军/采集/战斗结算尚未做服务端权威实现（节点浏览、选中、搜索、移动已可用）。
-- 跨服 GVG、王座、赛季等 MMO 系统没有复刻，相关面板会得到空结构。
+- 世界地图：节点浏览、选中、搜索、移动，以及行军/采集/战斗结算均已由服务端权威实现并落盘（Web 端可直接操作）。
+- 仙门与跨服玩法：Batch A/B 已补齐仙门灵池、庆典宝箱、仙门活动（周 Boss/讨价还价/仙门宝库/付费仙舟）、仙门管理，以及跨服 GVG、邀请赛/王座、赛季、转服等协议的服务端校验、真实奖励与状态推送；原版面板在缺少对应配置或未解锁时仍可能展示空结构。
 - `PetBundle`/`TowerHostBundle` 在官方 web 构建中也不存在，属于可选资产预加载；harness 对其返回成功并打印一次性说明，不再出现 404。`PetBundleScript` 正常。
 
 ## C1/C2 修复记录（2026-12-13）
@@ -41,7 +41,7 @@
 - **远程资源包**：`app-config.subPackages` 移除 28 个本地不存在的远程资源包 + `GuildBundle`/`SLGArenaBundle`，由引擎从 `https://172-zhxf-volcdn.bjxuejing.cn/172-zhxf/Release/Resources/remote/<Bundle>/` 加载；本地已有且可用的 7 个资源包保留。
 - **CDN 固定**：`172-zhxf-hwcdn` 统一改写为 `volcdn`，消除浏览器 PNA/`ERR_FAILED`。
 - **控制台清理**：按 host 屏蔽离线埋点（`cbi.tuyoo.com`/`datanexus`/`umeng`/`bugly`）；补 favicon；`serve.js` 对 `/usr/...` 返回 204；清理旧 `cocos/cache*` 键；`PetBundle`/`TowerHostBundle` 按可选资产处理。
-- **假面板移除**：删除 `LP_FALLBACK`、`GET :5301/panels`、假仙门/竞技场/塔防渲染与失败回退；默认不再注入任何本地 Dock。仅 `?debug=1` 显示右下角单个 ⚙ 按钮（画质 + 官方入口），不遮挡游戏 UI。
+- **假面板移除**：删除 `LP_FALLBACK`、旧假面板脚本调用（历史记录中的 `GET :5301/panels` 假面板端点；当前真实管理后台在服务端主端口 `/admin`，见下文 Batch C）以及假仙门/竞技场/塔防渲染与失败回退；默认不再注入任何本地 Dock。仅 `?debug=1` 显示右下角单个 ⚙ 按钮（画质 + 官方入口），不遮挡游戏 UI。
 - **官方入口预加载**：大厅就绪后自动预加载 `GuildBundleScript`/`SLGArenaBundleScript`，修复“底部仙门按钮点了没反应 / 直调 Guild 导致 Group-Panel 清空”的模块实例化时序问题。
 - **`wx.request` 语义修正**：默认按微信行为解析 JSON（`dataType:"json"`），引擎 XHR 显式传 `dataType:"other"` 时保留纯文本，修复 ChatCocos `JSON.parse("[object Object]")`。
 - **调试参数**：`?debug=1` 打开调试面板；`?nosocket=1` 用于离线加载冒烟（不连接 5300，避免多客户端互踢）。
@@ -53,15 +53,17 @@
    cd ../server
    node index.js
    ```
-2. 启动静态服务器（端口 8088，推荐用内置 Node 压缩服务，比 `python -m http.server` 节省 ~77% 启动流量且支持手机局域网访问）：
+2. 启动静态服务器（默认端口 8088，推荐用内置 Node 压缩与 Range 静态服务，比 `python -m http.server` 节省 ~77% 启动流量且支持手机局域网访问；可用 `ZH_WEB_PORT=8090` 或 `--port 8090` 修改端口）：
    ```bash
    cd web
    npm start            # 等价于 node serve.js（零依赖，无需 npm install）
    ```
-   （也兼容 `python -m http.server 8088 --bind 127.0.0.1 --directory web`）
+   （也兼容 `python -m http.server 8088 --bind 127.0.0.1 --directory web`，但 Python 简易服务器不提供 `/runtime-config.json` 与 Range 优化）
 3. 浏览器打开：[http://127.0.0.1:8088/](http://127.0.0.1:8088/)（手机同一 Wi-Fi 下直接打开 `serve.js` 打印的局域网地址即可，WebSocket 会自动连向局域网主机）
 
-> 服务端默认读取 `server/config.json`（端口/主机/协议/数据/日志目录），可在 `server/config.local.json` 或环境变量（`ZH_PORT`、`ZH_HOST`、`ZH_DATA_DIR` 等）中覆盖，详见 [../server/README.md](../server/README.md)。网页端登录面板默认按当前页面主机拼服务端地址，改了 `ZH_PORT` 时在页面地址或登录配置中对应调整即可。
+> 服务端默认读取 `server/config.json`（端口/主机/协议/数据/日志目录），可在 `server/config.local.json` 或环境变量（`ZH_PORT`、`ZH_HOST`、`ZH_DATA_DIR` 等）中覆盖，详见 [../server/README.md](../server/README.md)。管理后台由服务端主端口直接提供：`http://127.0.0.1:5300/admin`（API 位于 `/api/admin/*`）；旧 `5301/panels` 仅为历史兼容的只读面板数据端点，不是管理后台。
+>
+> 网页端后端地址支持动态配置：`serve.js` 读取 `ZH_SERVER_PORT`（默认 5300）、`ZH_API_BASE`、`ZH_ADMIN_URL` 并通过 `GET /runtime-config.json` 下发 `{ apiBase, adminUrl, wsPort }`；`auth.js` 按 **URL `?api=...` → `localStorage['zh_api_base']` → `/runtime-config.json` → `http://<当前主机名>:5300`** 的优先级解析后端地址。登录面板和游戏内右上角账号胶囊都提供「服务器设置」（可保存/重置后端地址）与「管理后台」快捷入口。也可在页面地址加 `?api=http://127.0.0.1:5300` 临时指定。
 
 可选 URL 参数（性能/调试）：
 
@@ -261,3 +263,16 @@
      - 其他 `view` 等待型引导可能是在等玩家打开界面，不自动关闭（真实输入阻塞仍由 `dismissStuckGuide` 兜底）。
 - **未发现 `TaskData.IsTaskShow()` / `GetEntranceTaskId()` 相关缺陷**：`IsTaskShow() = !(GetEntranceTaskId()==0 && !GetCurLimitTaskInfo())`；新号在 32101/32102 可领、32103 未完成以及成长任务 20501–20505 存在时入口必显示，不会隐藏。
 - **build tag**：`4.6.3.0-opt17`（`index.html` 的 `harness.js?v=` 同步更新）。
+
+## Batch A/B/C 运行时能力与动态配置（2026-01）
+
+- **HTTP Range 静态服务（`serve.js`）**：`GET`/`HEAD` 静态文件返回 `Accept-Ranges: bytes`；支持 `Range: bytes=start-end`、`bytes=start-`、`bytes=-suffix`，命中返回 `206 Partial Content` + `Content-Range` + `Content-Length`（Range 请求绕过 Brotli/Gzip 压缩，直接按原字节流式返回）；非法/越界/多段范围返回 `416` 且带 `Content-Range: bytes */<total>`；`304 Not Modified` 同样保留 `Accept-Ranges`。
+- **动态运行时配置（`GET /runtime-config.json`）**：`serve.js` 下发 `{ apiBase, adminUrl, wsPort }`：
+  - `wsPort` 取 `ZH_SERVER_PORT`（默认 `5300`）；
+  - `apiBase` 取 `ZH_API_BASE`，否则 `http://<当前访问主机名>:<wsPort>`；
+  - `adminUrl` 取 `ZH_ADMIN_URL`，否则 `http://<当前访问主机名>:<wsPort>/admin`（真实管理后台由服务端主端口 `/admin` 提供，API 位于 `/api/admin/*`）；
+  - 静态服务端口支持 `ZH_WEB_PORT`（默认 `8088`）及 `--port` 覆盖；非 GET/HEAD 请求访问 `/runtime-config.json` 返回 `405`。
+- **后端地址动态解析与设置界面（`auth.js`）**：移除硬编码 `5300`，按优先级解析后端地址：**URL `?api=...` → `localStorage['zh_api_base']` → 启动时 `fetch('/runtime-config.json').apiBase` → 默认 `http://<当前主机名>:5300`**。登录面板与游戏内账号胶囊均新增「服务器设置」（弹窗查看/修改/保存/重置后端地址并写入 `localStorage`）和「管理后台」快捷入口（新窗口打开 `adminUrl`）；WebSocket 端口同步跟随运行时配置/后端地址，自动恢复会话（`__zhAuthReady`）不会因异步读取配置而中断。
+- **仙门与跨服运行时（Batch A/B）**：服务端已补齐仙门灵池/庆典宝箱/仙门活动（周 Boss/讨价还价/宝库/仙舟）/仙门管理及跨服 GVG/王座/赛季/转服等协议的真实状态、扣费、门槛与越权校验，并持久化落盘；世界地图节点浏览、搜索、行军、采集与战斗结算均为服务端权威实现。
+- **本地 IM 聊天**：服务端提供 `/chat` WebSocket 聊天通道及频道/私聊历史协议处理，可本机多账号聊天。
+- **自动化验证**：运行 `node ../server/test_web_runtime.js` 可自动起随机空闲端口的 `web/serve.js`，覆盖静态 200/HEAD、Range 206（前缀/中间/开放/后缀）、416、`/runtime-config.json` 环境变量覆盖，以及 `auth.js` 的 URL/localStorage/runtime/默认地址解析优先级与 `node -c` 语法检查。
