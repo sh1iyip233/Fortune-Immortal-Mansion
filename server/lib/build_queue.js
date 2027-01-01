@@ -229,9 +229,11 @@ function activatePrivilegeCard(s, cardId, opts, config, now) {
   if (days <= 0) {
     targetMs = c.permanentExpiryMs;
     if (rec.permanent !== true) { rec.permanent = true; changed = true; }
+    rec.queueExpiryNotified = true;
   } else {
     targetMs = ts + days * 86400 * 1000;
     if (rec.permanent === true) return { changed: changed, cardId: cid, row: row };
+    rec.queueExpiryNotified = false;
   }
   if (expiryMs(rec) < targetMs) {
     rec.privilegeExpiredTime = targetMs;
@@ -291,6 +293,58 @@ function selfHealQueuePrivileges(s, config, now) {
   });
 
   return changed;
+}
+
+// 队列相关状态的轻量快照：count 为生效队列上限，sig 区分每张队列特权卡当前是
+// 付费永久(P)还是免费试用(T)。用于在赠礼/道具流程中识别“数值没变但状态从试用
+// 变为已购买”或 addItem 已提前激活特权卡导致 activate*().changed 被吞掉的情况。
+function queueStateSnapshot(s, config, now) {
+  const ts = now || Date.now();
+  const c = ensureCache(config);
+  const cards = (s && s.privilege && s.privilege.cards && typeof s.privilege.cards === "object") ? s.privilege.cards : {};
+  const parts = [];
+  c.queueValueByCard.forEach(function (val, cid) {
+    let rec = null;
+    Object.keys(cards).forEach(function (k) {
+      const r = cards[k];
+      if (!r || typeof r !== "object" || rec) return;
+      const id = num(r.privilegeId !== undefined && r.privilegeId !== null ? r.privilegeId : k);
+      if (id === cid) rec = r;
+    });
+    const paid = isPaidActive(rec, ts);
+    const trial = !paid && isAnyActive(rec, ts);
+    if (paid || trial) parts.push(cid + ":" + (paid ? "P" : "T"));
+  });
+  parts.sort();
+  return {
+    count: buildingQueueCount(s, config, ts),
+    sig: parts.join(",")
+  };
+}
+
+// 在线期间免费试用/限时队列特权卡到期：每个到期周期仅标记一次，供 tick 推送
+// SCPropUpdate 把 building_queue 从 2/3 降回真实值，避免客户端停留在试用期数值。
+function markQueueExpiries(s, config, now) {
+  const ts = now || Date.now();
+  const c = ensureCache(config);
+  const cards = (s && s.privilege && s.privilege.cards && typeof s.privilege.cards === "object") ? s.privilege.cards : null;
+  if (!cards) return { changed: false, expired: [] };
+  let changed = false;
+  const expired = [];
+  Object.keys(cards).forEach(function (k) {
+    const rec = cards[k];
+    if (!rec || typeof rec !== "object") return;
+    const cid = num(rec.privilegeId !== undefined && rec.privilegeId !== null ? rec.privilegeId : k);
+    if (!(c.queueValueByCard.get(cid) > 0)) return;
+    if (isAnyActive(rec, ts)) return;
+    if (!(freeTryMs(rec) > 0 || expiryMs(rec) > 0)) return;
+    if (rec.queueExpiryNotified !== true) {
+      rec.queueExpiryNotified = true;
+      changed = true;
+      expired.push(cid);
+    }
+  });
+  return { changed: changed, expired: expired };
 }
 
 // 生效的队列上限：基础 1 + 各已激活队列特权卡加成，封顶 constant.max_rank[1002]。
@@ -357,6 +411,8 @@ module.exports = {
   activateFromItem: activateFromItem,
   selfHealQueuePrivileges: selfHealQueuePrivileges,
   buildingQueueCount: buildingQueueCount,
+  queueStateSnapshot: queueStateSnapshot,
+  markQueueExpiries: markQueueExpiries,
   queueCards: queueCards,
   isQueuePrivilegeCard: isQueuePrivilegeCard,
   resetCache: resetCache

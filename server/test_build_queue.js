@@ -216,5 +216,131 @@ function login(uid) {
   });
 })();
 
+// ---------- 6. 免费试用后再购买（代金券路径）：数值 2->2 也必须推送更新 ----------
+(function freeTryThenVoucherBuy() {
+  const uid = 885000010;
+  const key = "u_" + uid + "_s_1";
+  store.runWithSave(key, function () {
+    const s = store.loadSave(key, { userId: uid, serverId: 1, roleId: uid, name: "试用购买甲" });
+    s.items["1"] = 100;
+    let r = call(ctx, "CSPrivilegeCardFreeTry", { ProdId: "100904" });
+    assert(find(r, "SCPrivilegeCardInfoNotify").obj.State === 2, "free try notify State=2");
+    let pu = find(r, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 2, "free try pushes building_queue=2 immediately");
+    assert(s.privilege.cards["101"] && s.privilege.cards["101"].freeTryUsed === true, "trial recorded in save");
+    assert(!s.privilege.cards["101"].permanent, "trial card not permanent yet");
+
+    // 试用期已让服务端 beforeQueue=2，购买后 afterQueue 仍为 2；礼包奖励道具 27
+    // 在 addItem 时已提前激活特权卡，这里验证仍会推送 SCPrivilegeCardInfoNotify(State=3)
+    // 与 SCPropUpdate(1002=2)，客户端无需刷新页面即可看到永久解锁。
+    r = call(ctx, "CSBuyGiftRewardReq", { GiftId: 100904 });
+    assert(find(r, "SCBuyGiftRewardResp"), "voucher purchase during trial ok");
+    const pn = find(r, "SCPrivilegeCardInfoNotify");
+    assert(pn && Number(pn.obj.State) === 3, "purchase during trial pushes privilege State=3");
+    const c101 = pn.obj.Cards.find(function (c) { return Number(c.PrivilegeId) === 101; });
+    assert(c101 && Number(c101.State) === 3, "purchase during trial card 101 Unlock");
+    pu = find(r, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 2, "purchase during trial pushes building_queue=2");
+    assert(s.privilege.cards["101"].permanent === true, "trial promoted to permanent");
+    assert(Number(s.recharge.history["100904"]) === 1, "history 100904=1");
+    assert(Number(s.items["27"]) === 1, "item 27 granted");
+    ok("free trial -> voucher purchase pushes privilege(State=3) + SCPropUpdate 1002=2 without refresh");
+
+    r = call(ctx, "CSBuyGiftRewardReq", { GiftId: 100904 });
+    assert(!find(r, "SCPrivilegeCardInfoNotify"), "duplicate purchase no privilege push");
+    assert(!find(r, "SCPropUpdate"), "duplicate purchase no prop push");
+  });
+})();
+
+// ---------- 7. 免费试用后再购买（直购 CSGMRecharge 路径） ----------
+(function freeTryThenGMRecharge() {
+  const uid = 885000011;
+  const key = "u_" + uid + "_s_1";
+  store.runWithSave(key, function () {
+    const s = store.loadSave(key, { userId: uid, serverId: 1, roleId: uid, name: "试用购买乙" });
+    let r = call(ctx, "CSPrivilegeCardFreeTry", { ProdId: "100904" });
+    assert(find(r, "SCPropUpdate") && Number(find(r, "SCPropUpdate").obj.Props[1002]) === 2, "trial active 1002=2");
+    r = call(ctx, "CSGMRecharge", { CommodityId: 100904, GoodsID: "SZTY206060012" });
+    assert(find(r, "SCGMRecharge").obj.ErrCode === 0, "100904 recharge during trial ok");
+    const pn = find(r, "SCPrivilegeCardInfoNotify");
+    const c101 = pn && pn.obj.Cards.find(function (c) { return Number(c.PrivilegeId) === 101; });
+    assert(c101 && Number(c101.State) === 3, "recharge during trial pushes privilege State=3");
+    const pu = find(r, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 2, "recharge during trial pushes building_queue=2");
+    assert(s.privilege.cards["101"].permanent === true, "recharge during trial promoted to permanent");
+    ok("free trial -> CSGMRecharge pushes privilege(State=3) + SCPropUpdate 1002=2");
+  });
+})();
+
+// ---------- 8. 试用后直接使用道具 27：试用 T -> 永久 P 推送 ----------
+(function freeTryThenUseItem() {
+  const uid = 885000012;
+  const key = "u_" + uid + "_s_1";
+  store.runWithSave(key, function () {
+    const s = store.loadSave(key, { userId: uid, serverId: 1, roleId: uid, name: "试用使用道具" });
+    let r = call(ctx, "CSPrivilegeCardFreeTry", { ProdId: "100904" });
+    assert(find(r, "SCPropUpdate") && Number(find(r, "SCPropUpdate").obj.Props[1002]) === 2, "trial active 1002=2");
+    s.items["27"] = 1;
+    r = call(ctx, "CSUseItemReq", { ItemId: 27, Count: 1 });
+    assert(find(r, "SCUseItemResp").obj.Count === 1, "use item 27 during trial ok");
+    const pn = find(r, "SCPrivilegeCardInfoNotify");
+    const c101 = pn && pn.obj.Cards.find(function (c) { return Number(c.PrivilegeId) === 101; });
+    assert(c101 && Number(c101.State) === 3, "use item during trial pushes privilege State=3");
+    const pu = find(r, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 2, "use item during trial pushes building_queue=2");
+    assert(s.privilege.cards["101"].permanent === true, "item 27 promoted trial to permanent");
+    ok("free trial -> CSUseItemReq item 27 pushes privilege(State=3) + SCPropUpdate 1002=2");
+  });
+})();
+
+// ---------- 9. 免费试用到期：tick 主动回收队列属性（只推一次） ----------
+(function freeTryExpires() {
+  const uid = 885000013;
+  const key = "u_" + uid + "_s_1";
+  store.runWithSave(key, function () {
+    const s = store.loadSave(key, { userId: uid, serverId: 1, roleId: uid, name: "试用到期" });
+    let r = call(ctx, "CSPrivilegeCardFreeTry", { ProdId: "100904" });
+    assert(find(r, "SCPropUpdate") && Number(find(r, "SCPropUpdate").obj.Props[1002]) === 2, "trial starts 1002=2");
+    s.privilege.cards["101"].freeTryExpiredTime = Date.now() - 1000;
+    store.save();
+    const frames1 = handlers.tick();
+    assert(Array.isArray(frames1) && frames1.length > 0, "tick returns expiry frames");
+    const pu = find(frames1, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 1, "expiry tick pushes building_queue=1");
+    const pn = find(frames1, "SCPrivilegeCardInfoNotify");
+    assert(pn && Number(pn.obj.State) === 0, "expiry tick pushes privilege State=0");
+    assert(s.privilege.cards["101"].queueExpiryNotified === true, "expiry marker persisted");
+    frames1.forEach(function (f) {
+      const buf = proto.encodeMessage(f.name, f.obj || {});
+      proto.decodeMessage(f.name, buf);
+    });
+    const frames2 = handlers.tick();
+    assert(!find(frames2, "SCPropUpdate"), "expiry push only once");
+    ok("free trial expiry tick pushes SCPropUpdate 1002=1 once");
+  });
+})();
+
+// ---------- 10. 已购第二队列后，第三队列免费试用/购买（2 -> 3） ----------
+(function thirdQueueTrialAndBuy() {
+  const uid = 885000014;
+  const key = "u_" + uid + "_s_1";
+  store.runWithSave(key, function () {
+    const s = store.loadSave(key, { userId: uid, serverId: 1, roleId: uid, name: "第三队列" });
+    s.items["1"] = 200;
+    let r = call(ctx, "CSBuyGiftRewardReq", { GiftId: 100904 });
+    assert(find(r, "SCPropUpdate") && Number(find(r, "SCPropUpdate").obj.Props[1002]) === 2, "second queue 1002=2");
+    r = call(ctx, "CSPrivilegeCardFreeTry", { ProdId: "100905" });
+    assert(find(r, "SCPropUpdate") && Number(find(r, "SCPropUpdate").obj.Props[1002]) === 3, "third queue trial pushes 1002=3");
+    r = call(ctx, "CSBuyGiftRewardReq", { GiftId: 100905 });
+    const pn = find(r, "SCPrivilegeCardInfoNotify");
+    const c104 = pn && pn.obj.Cards.find(function (c) { return Number(c.PrivilegeId) === 104; });
+    assert(c104 && Number(c104.State) === 3, "third queue purchase pushes card 104 Unlock");
+    const pu = find(r, "SCPropUpdate");
+    assert(pu && Number(pu.obj.Props[1002]) === 3, "third queue purchase pushes 1002=3");
+    assert(s.privilege.cards["104"].permanent === true, "card 104 permanent");
+    ok("second queue purchased -> third queue trial/buy pushes 1002=3 and privilege State=3");
+  });
+})();
+
 console.log("ALL BUILD QUEUE CHECKS PASSED");
 try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}

@@ -17,6 +17,15 @@ module.exports = function createCardHandlers(api, C) {
     return rows[0] || {};
   }
 
+  function propUpdateFrame(s, fallbackQueue) {
+    let props = null;
+    if (api && typeof api.rolePropsObj === "function") {
+      try { props = api.rolePropsObj(s); } catch (e) { props = null; }
+    }
+    if (!props) props = { 1002: fallbackQueue };
+    return C.build("SCPropUpdate", { Props: props });
+  }
+
   function pushRows() {
     return C.table("business_tbpush");
   }
@@ -247,6 +256,7 @@ module.exports = function createCardHandlers(api, C) {
         const key = String(row.id);
         let rec = st.cards[key];
         const now = Date.now();
+        const beforeSnap = buildQueue.queueStateSnapshot(s, C.config, now);
         if (!rec || typeof rec !== "object") {
           rec = {
             privilegeId: num(row.id),
@@ -262,10 +272,16 @@ module.exports = function createCardHandlers(api, C) {
         if (!active && !rec.freeTryUsed) {
           rec.freeTryUsed = true;
           rec.freeTryExpiredTime = now + 24 * 3600 * 1000;
+          rec.queueExpiryNotified = false;
         }
         if (!rec.prodId) rec.prodId = prodId || String(row.common_gift_id || row.id);
         C.save(s);
-        return [C.build("SCPrivilegeCardInfoNotify", privilegeNotifyObj(s, rec.prodId))];
+        const out = [C.build("SCPrivilegeCardInfoNotify", privilegeNotifyObj(s, rec.prodId))];
+        const afterSnap = buildQueue.queueStateSnapshot(s, C.config, now);
+        if (afterSnap.count !== beforeSnap.count || afterSnap.sig !== beforeSnap.sig) {
+          out.push(propUpdateFrame(s, afterSnap.count));
+        }
+        return out;
       },
 
       CSReceivePrivilegeCardRewardReq: function (ctx, body) {
