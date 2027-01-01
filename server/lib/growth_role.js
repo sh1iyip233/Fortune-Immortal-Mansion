@@ -481,32 +481,94 @@ module.exports = function createRoleHandlers(api, C) {
           ];
         }
         if (!Array.isArray(s.buildingApprentices)) s.buildingApprentices = [];
-        const pool = C.table("disciple_tbdisciple").filter(function (r) { return num(r.id) > 0 && !r.only; });
+        const pool = C.table("disciple_tbdisciple").filter(function (r) {
+          const hasAttrCfg = num(r.attr_num) > 0 ||
+            (Array.isArray(r.special_attr) && r.special_attr.length > 0) ||
+            (Array.isArray(r.normal_attr) && r.normal_attr.length > 0) ||
+            (Array.isArray(r.attr_pool) && r.attr_pool.length > 0);
+          return num(r.id) > 0 && !r.only && num(r.jingjie_initial) > 0 && hasAttrCfg;
+        });
         const usedIds = new Set();
         (s.apprentices || []).forEach(function (a) { usedIds.add(num(a.id)); });
         s.buildingApprentices.forEach(function (a) { usedIds.add(num(a.id)); });
+        const usedCfgIds = new Set();
+        const usedNames = new Set();
+        const usedSigs = new Set();
+        const avoidNameIds = new Set();
+        const avoidOutwards = new Set();
+        (s.apprentices || []).concat(s.buildingApprentices).forEach(function (a) {
+          if (!a) return;
+          if (num(a.nameId) > 0) avoidNameIds.add(num(a.nameId));
+          if (num(a.outward) > 0) avoidOutwards.add(num(a.outward));
+        });
+        s.buildingApprentices.forEach(function (a) {
+          if (!a) return;
+          const row = typeof api.discipleConfigById === "function" ? api.discipleConfigById(a.configId) : null;
+          usedCfgIds.add(num(a.configId));
+          if (typeof api.recruitCandidateNameKey === "function") usedNames.add(api.recruitCandidateNameKey(a, row));
+          if (typeof api.recruitCandidateAttrSignature === "function") usedSigs.add(api.recruitCandidateAttrSignature(a));
+        });
         let seq = Math.max(50000, num(s.counters && s.counters.candidateSeq, 50000));
         usedIds.forEach(function (id) { if (id > seq) seq = id; });
-        const picked = [];
+        const evaluateRows = function (rows, ts, slotIdx) {
+          const order = rows.slice();
+          for (let k = order.length - 1; k > 0; k--) {
+            const j = Math.floor(Math.random() * (k + 1));
+            const tmp = order[k]; order[k] = order[j]; order[j] = tmp;
+          }
+          let fallback = null;
+          for (let k = 0; k < order.length; k++) {
+            const row = order[k];
+            const cfgId = num(row.id);
+            if (!(cfgId > 0) || usedCfgIds.has(cfgId)) continue;
+            const trial = api.buildDiscipleFromConfig
+              ? api.buildDiscipleFromConfig(s, cfgId, ts, {
+                id: seq,
+                avoidNameIds: avoidNameIds,
+                avoidOutwards: avoidOutwards
+              })
+              : null;
+            if (!trial || !Array.isArray(trial.attrs) || !trial.attrs.length || !(num(trial.lingGen) > 0)) continue;
+            const nk = typeof api.recruitCandidateNameKey === "function"
+              ? api.recruitCandidateNameKey(trial, row)
+              : ("name:" + (trial.nameId || trial.name || cfgId));
+            const sk = typeof api.recruitCandidateAttrSignature === "function"
+              ? api.recruitCandidateAttrSignature(trial)
+              : JSON.stringify((trial.attrs || []).map(Number).sort(function (a, b) { return a - b; }));
+            const entry = { row: row, cand: trial, cfgId: cfgId, nameKey: nk, sigKey: sk };
+            if (!fallback) fallback = entry;
+            if (!usedNames.has(nk) && !usedSigs.has(sk)) return entry;
+          }
+          return fallback;
+        };
         for (let i = 0; i < cnt; i++) {
           if (!pool.length) break;
           const quality = pickDisciplePoolQuality(s);
-          let candidates = pool.filter(function (r) { return num(r.color) === quality && picked.indexOf(num(r.id)) < 0; });
-          if (!candidates.length) candidates = pool.filter(function (r) { return picked.indexOf(num(r.id)) < 0; });
-          if (!candidates.length) candidates = pool;
-          const row = candidates[Math.floor(Math.random() * candidates.length)];
-          const d = api.buildDiscipleFromConfig ? api.buildDiscipleFromConfig(s, num(row.id), Date.now() + i) : null;
-          if (!d) continue;
-          do { seq += 1; } while (usedIds.has(seq));
-          usedIds.add(seq);
+          const remaining = pool.filter(function (r) { return !usedCfgIds.has(num(r.id)); });
+          const qRows = remaining.filter(function (r) { return num(r.color) === quality; });
+          const oRows = remaining.filter(function (r) { return num(r.color) !== quality; });
+          const ts = Date.now() + i;
+          while (usedIds.has(seq)) seq += 1;
+          const picked = evaluateRows(qRows, ts, i) || evaluateRows(oRows, ts, i);
+          if (!picked) break;
+          const d = picked.cand;
           d.id = seq;
           d.buildingId = 0;
           d.createTime = Date.now();
-          picked.push(num(row.id));
+          usedIds.add(seq);
+          usedCfgIds.add(picked.cfgId);
+          usedNames.add(picked.nameKey);
+          usedSigs.add(picked.sigKey);
+          if (num(d.nameId) > 0) avoidNameIds.add(num(d.nameId));
+          if (num(d.outward) > 0) avoidOutwards.add(num(d.outward));
           items.push(d);
+          seq += 1;
         }
         items.forEach(function (d) { s.buildingApprentices.push(d); });
-        if (s.counters) s.counters.candidateSeq = Math.max(num(s.counters.candidateSeq, 50000), seq);
+        if (s.counters) s.counters.candidateSeq = Math.max(num(s.counters.candidateSeq, 50000), seq - 1);
+        if (items.length && typeof api.normalizeRecruitSchedule === "function") {
+          api.normalizeRecruitSchedule(s, Date.now());
+        }
         if (items.length) store.save();
         return [
           { name: "SCApprenticeLotteryResp", obj: { Items: items.map(api.apprenticeObj) } },
@@ -517,6 +579,9 @@ module.exports = function createRoleHandlers(api, C) {
 
       CSApprenticeDismissSpecialReq: function (ctx, body) {
         const s = store.get();
+        const scheduleChanged = typeof api.normalizeRecruitSchedule === "function"
+          ? api.normalizeRecruitSchedule(s, Date.now())
+          : false;
         const cfgIds = Array.isArray(body && body.ConfigID) ? body.ConfigID.map(num) : [];
         const removed = [];
         s.apprentices = (s.apprentices || []).filter(function (a) {
@@ -533,19 +598,22 @@ module.exports = function createRoleHandlers(api, C) {
             });
             while (b.apprentices.length > 0 && num(b.apprentices[b.apprentices.length - 1]) === 0) b.apprentices.pop();
           });
-          store.save();
         }
+        if (removed.length || scheduleChanged) store.save();
         const out = [
           { name: "SCApprenticeDismissSpecialResp", obj: { ApprenticeId: removed } },
           { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) }
         ];
         if (removed.length) {
+          const deadline = typeof api.recruitDeadlineForOutput === "function"
+            ? api.recruitDeadlineForOutput(s)
+            : num(s.buildingLastCreateTime);
           out.push({
             name: "SCApprenticeUpdate",
             obj: {
               Apprentices: [],
               Removed: removed.slice(),
-              BuildingLastCreateTime: num(s.buildingLastCreateTime),
+              BuildingLastCreateTime: deadline,
               BuildingApprentices: [],
               RemovedBuildingApprentice: [],
               RebirthApprentices: [],

@@ -385,7 +385,7 @@ function pushBuildingCompletionSideEffects(s, out, id, oldLevel, newLevel) {
           Removed: [],
           RemovedBuildingApprentice: [],
           BuildingApprentices: recruit.added.map(apprenticeObj),
-          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+          BuildingLastCreateTime: recruitDeadlineForOutput(s)
         }
       });
     }
@@ -645,7 +645,7 @@ function autoApprenticeUpdateFrame(s, added) {
     obj: {
       Apprentices: list.map(function (a) { return apprenticeObj(a); }),
       Removed: [],
-      BuildingLastCreateTime: Number(s && s.buildingLastCreateTime) || 0,
+      BuildingLastCreateTime: recruitDeadlineForOutput(s),
       BuildingApprentices: [],
       RemovedBuildingApprentice: [],
       RebirthApprentices: [],
@@ -1905,6 +1905,8 @@ function firstNumeric(list, fallback) {
 let discipleImageRowsCache = null;
 let discipleImageMapCache = null;
 let discipleNameFullIdsCache = null;
+let discipleNameFullMapCache = null;
+let discipleAttrFirstIdByAttrIdCache = null;
 function discipleImageRows() {
   if (!discipleImageRowsCache) {
     discipleImageRowsCache = (config.rawTable("disciple_tbdiscipleimage") || []).filter(function (r) {
@@ -1924,12 +1926,30 @@ function discipleProfileSeed(a) {
   const cfgId = Number(a && a.configId) || 0;
   return Math.abs(id * 131 + cfgId * 17 + 7);
 }
+function recruitPickWeightedIndex(weights, rng) {
+  const arr = Array.isArray(weights) ? weights : [];
+  let total = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const w = Number(arr[i]);
+    if (Number.isFinite(w) && w > 0) total += w;
+  }
+  const rand = typeof rng === "function" ? rng : Math.random;
+  if (!(total > 0)) return arr.length ? Math.floor(rand() * arr.length) : -1;
+  let roll = rand() * total;
+  for (let i = 0; i < arr.length; i++) {
+    const w = Number(arr[i]);
+    if (!Number.isFinite(w) || w <= 0) continue;
+    roll -= w;
+    if (roll <= 0) return i;
+  }
+  return arr.length - 1;
+}
 // 客户端 DiscipleInfoData.GetHeadPathByApprentice：
 // - Outward 非 0 时读 TbDiscipleImage[Outward].headshot（场景 spine 与界面头像共用）；
 // - Outward 为 0 时回退读 TbDisciple[ConfigID].page。
 // type=2 的通用模板弟子（灵根试炼/道具自动收徒/招募抽卡）page 为空，必须分配
 // 与其性别匹配的合法 TbDiscipleImage id，否则场景与界面都加载不到模型。
-function pickDiscipleOutward(row, seed) {
+function pickDiscipleOutward(row, seed, avoidSet) {
   const page = row && row.page ? String(row.page).trim() : "";
   if (page) return 0;
   const rows = discipleImageRows();
@@ -1941,7 +1961,12 @@ function pickDiscipleOutward(row, seed) {
   });
   if (!list.length) list = rows.filter(function (r) { return Number(r.gender) === gender; });
   if (!list.length) list = rows;
-  const idx = Math.abs(Math.floor(Number(seed) || 0)) % list.length;
+  const len = list.length;
+  const idx = Math.abs(Math.floor(Number(seed) || 0)) % len;
+  for (let k = 0; k < len; k++) {
+    const id = Number(list[(idx + k) % len].id) || 0;
+    if (id > 0 && (!avoidSet || !avoidSet.has(id))) return id;
+  }
   return Number(list[idx].id) || 0;
 }
 function discipleNameFullIds() {
@@ -1953,17 +1978,44 @@ function discipleNameFullIds() {
   }
   return discipleNameFullIdsCache;
 }
+function discipleNameFullMap() {
+  if (!discipleNameFullMapCache) {
+    discipleNameFullMapCache = new Map();
+    (config.rawTable("name_tbnamedisciplefull") || []).forEach(function (r) {
+      const id = Number(r && r.id) || 0;
+      if (id > 0) discipleNameFullMapCache.set(id, String(r.name || ""));
+    });
+  }
+  return discipleNameFullMapCache;
+}
+function discipleAttrFirstIdByAttrId(attrId) {
+  if (!discipleAttrFirstIdByAttrIdCache) {
+    discipleAttrFirstIdByAttrIdCache = new Map();
+    (config.table("disciple_tbdiscipleattr") || []).forEach(function (row) {
+      const key = Number(row && row.attr_id);
+      if (key > 0 && !discipleAttrFirstIdByAttrIdCache.has(key)) {
+        discipleAttrFirstIdByAttrIdCache.set(key, Number(row.id) || 0);
+      }
+    });
+  }
+  return discipleAttrFirstIdByAttrIdCache.get(Number(attrId)) || 0;
+}
 function isValidDiscipleNameId(nameId) {
   const n = Number(nameId) || 0;
   return n > 0 && discipleNameFullIds().indexOf(n) >= 0;
 }
 // 客户端 GetNameByApprentice 对 type=2 的普通弟子只认 NameID（查 TbNameDiscipleFull，
 // 1..1000），忽略服务端下发的 Name 字符串；NameID=0 会导致界面名字为空。
-function pickDiscipleNameId(row, seed) {
+function pickDiscipleNameId(row, seed, avoidSet) {
   if (!row || Number(row.type) === 1) return 0;
   const ids = discipleNameFullIds();
   if (!ids.length) return 0;
-  const idx = Math.abs(Math.floor(Number(seed) || 0)) % ids.length;
+  const len = ids.length;
+  const idx = Math.abs(Math.floor(Number(seed) || 0)) % len;
+  for (let k = 0; k < len; k++) {
+    const id = ids[(idx + k) % len];
+    if (!avoidSet || !avoidSet.has(id)) return id;
+  }
   return ids[idx];
 }
 function effectiveDiscipleOutward(a, row) {
@@ -1985,9 +2037,17 @@ function effectiveDiscipleNameId(a, row) {
 
 // Build a full official Disciple instance from disciple_tbdisciple so the
 // client's job-matching (Attrs + Realm effect) and death checks work.
-function buildDiscipleFromConfig(s, cfgId, now) {
+// opts: { id?, avoidNameIds?, avoidOutwards?, rng? }
+// - lingGen stores the selected attr_pool_id (client GetLingGenCfg looks up
+//   TbDiscipleAttrPool[LingGen] then TbDiscipleLinggen[pool.linggen]).
+// - attr_pool entries are weighted ([pool_id, weight]); one pool is chosen and
+//   attr_num attributes are drawn from its attr_group by attr_weight without
+//   replacement so candidates from the same template can still roll differently.
+function buildDiscipleFromConfig(s, cfgId, now, opts) {
   const row = discipleConfigById(cfgId);
   if (!row) return null;
+  const o = opts && typeof opts === "object" ? opts : {};
+  const rng = typeof o.rng === "function" ? o.rng : Math.random;
   const attrs = [];
   const seen = new Set();
   function addAttr(id) {
@@ -1997,35 +2057,66 @@ function buildDiscipleFromConfig(s, cfgId, now) {
   (row.special_attr || []).forEach(function (v) {
     addAttr(Array.isArray(v) ? v[0] : v);
   });
-  let lingGen = 0;
-  (row.attr_pool || []).forEach(function (pair) {
-    const poolId = Array.isArray(pair) ? pair[0] : pair;
-    const pool = discipleAttrPoolById(poolId);
-    if (pool) {
-      if (!lingGen && Number(pool.linggen)) lingGen = Number(pool.linggen);
-      if (Array.isArray(pool.attr_group) && pool.attr_group.length) addAttr(pool.attr_group[0]);
-    }
+  const poolPairs = (Array.isArray(row.attr_pool) ? row.attr_pool : []).map(function (pair) {
+    return {
+      poolId: Number(Array.isArray(pair) ? pair[0] : pair) || 0,
+      weight: Number(Array.isArray(pair) ? pair[1] : 1)
+    };
+  }).filter(function (p) {
+    return p.poolId > 0 && !!discipleAttrPoolById(p.poolId);
   });
+  let lingGen = 0;
+  if (poolPairs.length) {
+    const pickIdx = recruitPickWeightedIndex(poolPairs.map(function (p) { return p.weight; }), rng);
+    const chosen = pickIdx >= 0 ? poolPairs[Math.min(pickIdx, poolPairs.length - 1)] : poolPairs[0];
+    const pool = chosen ? discipleAttrPoolById(chosen.poolId) : null;
+    if (chosen && pool) {
+      lingGen = chosen.poolId;
+      const groupIds = [];
+      const groupWeights = [];
+      (Array.isArray(pool.attr_group) ? pool.attr_group : []).forEach(function (raw, idx) {
+        const id = Number(Array.isArray(raw) ? raw[0] : raw);
+        if (id > 0 && discipleAttrById(id) && !seen.has(id)) {
+          groupIds.push(id);
+          const w = Array.isArray(pool.attr_weight) ? Number(pool.attr_weight[idx]) : 1;
+          groupWeights.push(Number.isFinite(w) && w > 0 ? w : 1);
+        }
+      });
+      const wantPoolAttrs = Math.max(0, Math.floor(Number(row.attr_num) || 0));
+      for (let k = 0; k < wantPoolAttrs && groupIds.length > 0; k++) {
+        const idx = recruitPickWeightedIndex(groupWeights, rng);
+        if (idx < 0 || idx >= groupIds.length) break;
+        addAttr(groupIds[idx]);
+        groupIds.splice(idx, 1);
+        groupWeights.splice(idx, 1);
+      }
+    }
+  }
   (row.normal_attr || []).forEach(function (pair) {
     const wantAttrId = Number(Array.isArray(pair) ? pair[0] : pair);
     if (!wantAttrId) return;
-    const match = (config.table("disciple_tbdiscipleattr") || []).find(function (a) { return Number(a.attr_id) === wantAttrId; });
-    if (match) addAttr(match.id);
+    const id = discipleAttrFirstIdByAttrId(wantAttrId);
+    if (id > 0) addAttr(id);
   });
   const tconst = config.table("constant_tbconstant");
   const constRow = Array.isArray(tconst) ? tconst[0] : tconst;
   const timeRatio = Number(constRow && constRow.disciple_time_ratio) || 60;
   const age = firstNumeric(row.age, 18);
   const lifetime = firstNumeric(row.lifetime, 100);
-  const maxId = (s.apprentices || []).reduce(function (m, a) { return Math.max(m, Number(a.id) || 0); }, 1000);
-  const id = maxId + 1;
+  const owned = Array.isArray(s && s.apprentices) ? s.apprentices : [];
+  const waiting = Array.isArray(s && s.buildingApprentices) ? s.buildingApprentices : [];
+  const maxId = owned.concat(waiting).reduce(function (m, a) { return Math.max(m, Number(a && a.id) || 0); }, 1000);
+  const explicitId = Math.floor(Number(o.id) || 0);
+  const id = explicitId > 0 ? explicitId : maxId + 1;
   const remainYears = Math.max(1, lifetime - age);
   const profileSeed = Math.abs(id * 131 + Number(row.id) * 17 + 7);
+  const avoidNameIds = o.avoidNameIds instanceof Set ? o.avoidNameIds : null;
+  const avoidOutwards = o.avoidOutwards instanceof Set ? o.avoidOutwards : null;
   return {
     id: id,
     configId: Number(row.id),
-    nameId: pickDiscipleNameId(row, profileSeed),
-    outward: pickDiscipleOutward(row, profileSeed),
+    nameId: pickDiscipleNameId(row, profileSeed, avoidNameIds),
+    outward: pickDiscipleOutward(row, profileSeed, avoidOutwards),
     name: discipleLocalizedName(row.name, "弟子·" + id),
     realm: Number(row.jingjie_initial) || 1001,
     exp: 0,
@@ -2608,6 +2699,8 @@ function repairApprentices(s) {
         const rebuilt = buildDiscipleFromConfig(s, row.id, a.createTime || Date.now());
         if (rebuilt) { a.attrs = rebuilt.attrs; a.lingGen = rebuilt.lingGen; changed = true; }
       }
+      const fixedLingGen = repairLegacyLingGenPoolId(a, row);
+      if (Number(a.lingGen) !== fixedLingGen) { a.lingGen = fixedLingGen; changed = true; }
       if (!(Number(a.deathTime) > 0)) {
         const tconst = config.table("constant_tbconstant");
         const constRow = Array.isArray(tconst) ? tconst[0] : tconst;
@@ -2623,6 +2716,7 @@ function repairApprentices(s) {
       if (Number(a.nameId) !== nameId) { a.nameId = nameId; changed = true; }
     });
   });
+  if (sanitizeRecruitPoolDuplicates(s)) changed = true;
   return changed;
 }
 
@@ -6244,8 +6338,8 @@ function apprenticeObj(a, work) {
     Species: a.species || 1,
     LingGen: a.lingGen || 0,
     IsImmortal: !!a.isImmortal,
-    XisuiResult: a.xisuiResult || {},
-    PendingAttrs: Array.isArray(a.pendingAttrs) ? a.pendingAttrs : []
+    XisuiResult: a.xisuiResult && typeof a.xisuiResult === "object" ? Object.assign({}, a.xisuiResult) : {},
+    PendingAttrs: Array.isArray(a.pendingAttrs) ? a.pendingAttrs.map(Number) : []
   };
 }
 
@@ -6336,37 +6430,233 @@ function hasRecruitStele(s) {
   }));
 }
 
+// The client expects BuildingLastCreateTime to be an absolute millisecond Unix
+// timestamp of when the NEXT batch arrives (GameUtils.ServerTime is also ms).
+// When the spirit-root stele (8001) is not built yet, -1 is the client's
+// sentinel for "no countdown / do not auto-poll". 0/past/seconds values would
+// cause DiscipleMountainGatePureComp to immediately query forever.
+function recruitDeadlineForOutput(s) {
+  if (!hasRecruitStele(s)) return -1;
+  const raw = Number(s && s.buildingLastCreateTime);
+  if (!Number.isFinite(raw) || raw <= 0 || raw < 1e11) return 0;
+  return raw;
+}
+
+// Migrate legacy saves whose lingGen stored the 1..7 TbDiscipleLinggen enum
+// (pool.linggen) instead of the attr_pool_id expected by client
+// DiscipleInfoData.GetLingGenCfg (TbDiscipleAttrPool.get(t.LingGen)).
+function repairLegacyLingGenPoolId(a, row) {
+  const cur = Number(a && a.lingGen) || 0;
+  if (cur > 0 && discipleAttrPoolById(cur)) return cur;
+  if (cur >= 1 && cur <= 7) {
+    const pairs = row && Array.isArray(row.attr_pool) ? row.attr_pool : [];
+    for (let i = 0; i < pairs.length; i++) {
+      const pid = Number(Array.isArray(pairs[i]) ? pairs[i][0] : pairs[i]) || 0;
+      const pool = pid > 0 ? discipleAttrPoolById(pid) : null;
+      if (pool && Number(pool.linggen) === cur) return pid;
+    }
+    const pools = config.table("disciple_tbdiscipleattrpool") || [];
+    let fallback = 0;
+    for (let i = 0; i < pools.length; i++) {
+      const p = pools[i];
+      if (!p || Number(p.linggen) !== cur) continue;
+      const pid = Number(p.attr_pool_id) || 0;
+      if (pid > 0 && !fallback) fallback = pid;
+      if (pid > 0 && Array.isArray(p.attr_group) && p.attr_group.length) return pid;
+    }
+    return fallback;
+  }
+  if (cur <= 0 && row && Array.isArray(row.attr_pool)) {
+    for (let i = 0; i < row.attr_pool.length; i++) {
+      const pair = row.attr_pool[i];
+      const pid = Number(Array.isArray(pair) ? pair[0] : pair) || 0;
+      if (pid > 0 && discipleAttrPoolById(pid)) return pid;
+    }
+  }
+  return cur;
+}
+
+function recruitCandidateNameKey(cand, row) {
+  const cfg = row || discipleConfigById(cand && cand.configId);
+  if (cfg && Number(cfg.type) === 2) {
+    const nid = Number(cand && cand.nameId) || 0;
+    if (nid > 0) {
+      const fullName = discipleNameFullMap().get(nid);
+      if (fullName) return "name:" + fullName;
+      return "nid:" + nid;
+    }
+  }
+  const locName = cfg ? discipleLocalizedName(cfg.name, String(cfg.name || "")) : "";
+  return "name:" + (locName || ("cfg:" + Number(cand && cand.configId) + ":" + Number(cand && cand.nameId) || 0));
+}
+
+function recruitCandidateAttrSignature(cand) {
+  const attrs = (Array.isArray(cand && cand.attrs) ? cand.attrs : [])
+    .map(Number)
+    .filter(function (n) { return n > 0; })
+    .sort(function (a, b) { return a - b; });
+  return (Number(cand && cand.lingGen) || 0) + "|" + (Number(cand && cand.realm) || 0) + "|" + attrs.join(",");
+}
+
 // Keeps the daily refresh counter (client: total_disciple_refresh +
 // disciple_refresh_times) and migrates legacy saves whose
-// buildingLastCreateTime used to be a past "last generated" stamp. A legacy
-// waiting pool gets a real future deadline so clients do not immediately
-// re-query and refill.
+// buildingLastCreateTime used to be a past "last generated" stamp or seconds.
 function normalizeRecruitSchedule(s, now) {
   if (!s || typeof s !== "object") return false;
   const ts = now || Date.now();
   let changed = false;
   if (!Array.isArray(s.buildingApprentices)) { s.buildingApprentices = []; changed = true; }
   if (!s.counters || typeof s.counters !== "object") { s.counters = {}; changed = true; }
-  if (!Number.isFinite(Number(s.buildingLastCreateTime))) { s.buildingLastCreateTime = 0; changed = true; }
+  let rawDeadline = Number(s.buildingLastCreateTime);
+  if (!Number.isFinite(rawDeadline)) { rawDeadline = 0; s.buildingLastCreateTime = 0; changed = true; }
   if (typeof s.discipleRefreshDay !== "string") { s.discipleRefreshDay = ""; changed = true; }
-  if (!Number.isFinite(Number(s.discipleRefreshCount))) { s.discipleRefreshCount = 0; changed = true; }
+  if (!Number.isFinite(Number(s.discipleRefreshCount)) || Number(s.discipleRefreshCount) < 0) {
+    s.discipleRefreshCount = 0;
+    changed = true;
+  }
   const today = recruitRefreshDayKey(ts);
-  if (!s.discipleRefreshDay) {
+  const legacyDay = !s.discipleRefreshDay;
+  const legacySecondsStamp = rawDeadline > 0 && rawDeadline < 1e11;
+  const stele = hasRecruitStele(s);
+  if (legacyDay) {
     s.discipleRefreshDay = today;
     s.discipleRefreshCount = 0;
-    if (s.buildingApprentices.length > 0 && !(Number(s.buildingLastCreateTime) > ts)) {
-      s.buildingLastCreateTime = ts + recruitRefreshCycleSec(0) * 1000;
+    if (stele) {
+      if (s.buildingApprentices.length > 0) {
+        s.buildingLastCreateTime = ts + recruitRefreshCycleSec(0) * 1000;
+      } else if (rawDeadline > ts && rawDeadline >= 1e11) {
+        // Already a valid future ms deadline: keep it instead of bypassing it.
+        s.buildingLastCreateTime = rawDeadline;
+      } else {
+        // Let syncRecruitCandidates grant the initial batch (isRefresh=false).
+        s.buildingLastCreateTime = 0;
+      }
+    } else if (rawDeadline < 0 || legacySecondsStamp) {
+      s.buildingLastCreateTime = 0;
     }
     changed = true;
-  } else if (s.discipleRefreshDay !== today) {
-    s.discipleRefreshDay = today;
-    s.discipleRefreshCount = 0;
-    changed = true;
+  } else {
+    if (s.discipleRefreshDay !== today) {
+      s.discipleRefreshDay = today;
+      s.discipleRefreshCount = 0;
+      changed = true;
+    }
+    if (stele) {
+      if (legacySecondsStamp) {
+        s.discipleRefreshCount = 0;
+        s.buildingLastCreateTime = s.buildingApprentices.length > 0
+          ? ts + recruitRefreshCycleSec(0) * 1000
+          : 0;
+        changed = true;
+      } else if (s.buildingApprentices.length > 0 && !(rawDeadline > ts)) {
+        // Pool still has candidates: guarantee a future absolute ms deadline so
+        // clients never see 0/past timestamps while waiting.
+        s.buildingLastCreateTime = ts + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
+        changed = true;
+      } else if (rawDeadline < 0) {
+        s.buildingLastCreateTime = 0;
+        changed = true;
+      }
+    } else if (rawDeadline < 0 || legacySecondsStamp) {
+      s.buildingLastCreateTime = 0;
+      changed = true;
+    }
   }
   return changed;
 }
 
-function addRecruitCandidates(s, count, now) {
+// Called after any path removes candidates from the waiting pool. Whenever the
+// pool becomes empty and the stele exists, a FULL fresh cooldown starting at
+// `now` is written unconditionally (never leave a stale positive past stamp or
+// 0 that makes the client immediately query and spawn a new batch).
+function resetRecruitDeadlineOnPoolEmpty(s, now) {
+  if (!s || !hasRecruitStele(s)) return false;
+  if (!Array.isArray(s.buildingApprentices)) s.buildingApprentices = [];
+  if (s.buildingApprentices.length > 0) return false;
+  const ts = now || Date.now();
+  const next = ts + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
+  if (Number(s.buildingLastCreateTime) !== next) {
+    s.buildingLastCreateTime = next;
+    return true;
+  }
+  return false;
+}
+
+function nextRecruitCandidateSeq(s, usedIds) {
+  let seq = Number(s && s.counters && s.counters.candidateSeq) || 0;
+  if (!Number.isFinite(seq) || seq < 50000) seq = 50000;
+  if (usedIds) {
+    usedIds.forEach(function (id) { if (Number.isFinite(id) && id > seq) seq = id; });
+  }
+  do { seq++; } while (usedIds && usedIds.has(seq));
+  return seq;
+}
+
+// Pick one config and build a candidate respecting intra-batch uniqueness:
+//   tier 0: configId, visible name and attr signature all unused
+//   tier 1: configId and visible name unused
+//   tier 2: configId unused
+//   tier 3: fallback (only if pool too small)
+function buildUniqueRecruitCandidate(s, cfgs, now, state) {
+  if (!Array.isArray(cfgs) || !cfgs.length) return null;
+  const ts = now || Date.now();
+  const st = state && typeof state === "object" ? state : {};
+  const usedIds = st.usedIds instanceof Set ? st.usedIds : new Set();
+  const usedCfgIds = st.usedCfgIds instanceof Set ? st.usedCfgIds : new Set();
+  const usedNames = st.usedNames instanceof Set ? st.usedNames : new Set();
+  const usedSigs = st.usedSigs instanceof Set ? st.usedSigs : new Set();
+  const avoidNameIds = st.avoidNameIds instanceof Set ? st.avoidNameIds : new Set();
+  const avoidOutwards = st.avoidOutwards instanceof Set ? st.avoidOutwards : new Set();
+  const rng = typeof st.rng === "function" ? st.rng : Math.random;
+  let seq = Number(st.nextSeq) > 0 ? Math.floor(Number(st.nextSeq)) : nextRecruitCandidateSeq(s, usedIds);
+  while (usedIds.has(seq)) seq++;
+  const order = cfgs.slice();
+  for (let i = order.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = order[i]; order[i] = order[j]; order[j] = tmp;
+  }
+  let best = null;
+  let bestTier = 99;
+  for (let i = 0; i < order.length; i++) {
+    const cfgId = Number(order[i]) || 0;
+    const row = cfgId > 0 ? discipleConfigById(cfgId) : null;
+    if (!row) continue;
+    const trial = buildDiscipleFromConfig(s, cfgId, ts, {
+      id: seq,
+      avoidNameIds: avoidNameIds,
+      avoidOutwards: avoidOutwards,
+      rng: rng
+    });
+    if (!trial) continue;
+    const nameKey = recruitCandidateNameKey(trial, row);
+    const sigKey = recruitCandidateAttrSignature(trial);
+    const cfgDup = usedCfgIds.has(cfgId);
+    const nameDup = usedNames.has(nameKey);
+    const sigDup = usedSigs.has(sigKey);
+    let tier = 3;
+    if (!cfgDup && !nameDup && !sigDup) tier = 0;
+    else if (!cfgDup && !nameDup) tier = 1;
+    else if (!cfgDup) tier = 2;
+    if (tier < bestTier) {
+      bestTier = tier;
+      best = { cand: trial, cfgId: cfgId, nameKey: nameKey, sigKey: sigKey, tier: tier };
+      if (tier === 0) break;
+    }
+  }
+  if (!best) return null;
+  const cand = best.cand;
+  cand.id = seq;
+  usedIds.add(seq);
+  usedCfgIds.add(best.cfgId);
+  usedNames.add(best.nameKey);
+  usedSigs.add(best.sigKey);
+  if (Number(cand.nameId) > 0) avoidNameIds.add(Number(cand.nameId));
+  if (Number(cand.outward) > 0) avoidOutwards.add(Number(cand.outward));
+  st.nextSeq = seq + 1;
+  return best;
+}
+
+function addRecruitCandidates(s, count, now, opts) {
   if (!s) return [];
   if (!Array.isArray(s.buildingApprentices)) s.buildingApprentices = [];
   if (!s.counters || typeof s.counters !== "object") s.counters = {};
@@ -6379,26 +6669,137 @@ function addRecruitCandidates(s, count, now) {
   const usedIds = new Set();
   (s.apprentices || []).forEach(function (a) { usedIds.add(Number(a.id)); });
   s.buildingApprentices.forEach(function (a) { usedIds.add(Number(a.id)); });
-  let seq = Number(s.counters.candidateSeq) || 0;
-  if (!Number.isFinite(seq) || seq < 50000) seq = 50000;
-  usedIds.forEach(function (id) {
-    if (Number.isFinite(id) && id > seq) seq = id;
+  const usedCfgIds = new Set();
+  const usedNames = new Set();
+  const usedSigs = new Set();
+  const avoidNameIds = new Set();
+  const avoidOutwards = new Set();
+  (s.apprentices || []).concat(s.buildingApprentices).forEach(function (a) {
+    if (!a) return;
+    if (Number(a.nameId) > 0) avoidNameIds.add(Number(a.nameId));
+    if (Number(a.outward) > 0) avoidOutwards.add(Number(a.outward));
   });
+  s.buildingApprentices.forEach(function (a) {
+    if (!a) return;
+    const row = discipleConfigById(a.configId);
+    usedCfgIds.add(Number(a.configId) || 0);
+    usedNames.add(recruitCandidateNameKey(a, row));
+    usedSigs.add(recruitCandidateAttrSignature(a));
+  });
+  const state = {
+    usedIds: usedIds,
+    usedCfgIds: usedCfgIds,
+    usedNames: usedNames,
+    usedSigs: usedSigs,
+    avoidNameIds: avoidNameIds,
+    avoidOutwards: avoidOutwards,
+    nextSeq: nextRecruitCandidateSeq(s, usedIds),
+    rng: opts && typeof opts.rng === "function" ? opts.rng : Math.random
+  };
   const added = [];
+  const ts = now || Date.now();
   for (let i = 0; i < want; i++) {
-    const cfgId = cfgs[Math.floor(Math.random() * cfgs.length)];
-    const a = buildDiscipleFromConfig(s, cfgId, now || Date.now());
-    if (!a) break;
-    do { seq++; } while (usedIds.has(seq));
-    usedIds.add(seq);
-    a.id = seq;
+    const picked = buildUniqueRecruitCandidate(s, cfgs, ts, state);
+    if (!picked) break;
+    const a = picked.cand;
     a.buildingId = 0;
-    a.createTime = now || Date.now();
+    a.createTime = ts;
     s.buildingApprentices.push(a);
     added.push(a);
   }
-  if (added.length) s.counters.candidateSeq = seq;
+  if (added.length) {
+    s.counters.candidateSeq = Math.max(Number(s.counters.candidateSeq) || 0, state.nextSeq - 1);
+  }
   return added;
+}
+
+// Repair already-persisted candidate pool corruption:
+// 1) duplicate content (same configId, visible name or attribute signature,
+//    e.g. 10008 + 10015 both 百灵) -> rebuild a distinct candidate;
+// 2) duplicate / invalid candidate Id, or Id colliding with an owned disciple
+//    (legacy saves had multiple candidates sharing id 2003, or colliding with
+//    owned id) -> assign a NEW monotonic candidate ID while preserving its data.
+// The client keys waiting candidates by Id (mBuildingDiscipleInfoMap /
+// mBuildingWaitingArr) and tracks tested candidates by `$discipleId:<Id>$`.
+function sanitizeRecruitPoolDuplicates(s) {
+  if (!s || !Array.isArray(s.buildingApprentices) || !s.buildingApprentices.length) return false;
+  const pool = s.buildingApprentices;
+  const cfgs = recruitCandidateConfigIds();
+  const ownedIds = new Set();
+  (s.apprentices || []).forEach(function (a) { if (a) ownedIds.add(Number(a.id)); });
+  const allReservedIds = new Set(ownedIds);
+  pool.forEach(function (a) { if (a) allReservedIds.add(Number(a.id)); });
+  const usedIds = new Set(ownedIds);
+  const seenPoolIds = new Set();
+  const avoidNameIds = new Set();
+  const avoidOutwards = new Set();
+  (s.apprentices || []).concat(pool).forEach(function (a) {
+    if (!a) return;
+    if (Number(a.nameId) > 0) avoidNameIds.add(Number(a.nameId));
+    if (Number(a.outward) > 0) avoidOutwards.add(Number(a.outward));
+  });
+  const usedCfgIds = new Set();
+  const usedNames = new Set();
+  const usedSigs = new Set();
+  const state = {
+    usedIds: usedIds,
+    usedCfgIds: usedCfgIds,
+    usedNames: usedNames,
+    usedSigs: usedSigs,
+    avoidNameIds: avoidNameIds,
+    avoidOutwards: avoidOutwards,
+    nextSeq: nextRecruitCandidateSeq(s, allReservedIds),
+    rng: Math.random
+  };
+  let changed = false;
+  for (let i = 0; i < pool.length; i++) {
+    const cand = pool[i];
+    if (!cand) continue;
+    const rawId = Number(cand.id);
+    const validId = Number.isInteger(rawId) && rawId > 0;
+    const idConflict = !validId || ownedIds.has(rawId) || seenPoolIds.has(rawId);
+    const row = discipleConfigById(cand.configId);
+    const cfgId = Number(cand.configId) || 0;
+    const nameKey = recruitCandidateNameKey(cand, row);
+    const sigKey = recruitCandidateAttrSignature(cand);
+    const contentDup = usedCfgIds.has(cfgId) || usedNames.has(nameKey) || usedSigs.has(sigKey);
+    if (contentDup) {
+      if (!cfgs.length) continue;
+      while (allReservedIds.has(state.nextSeq) || usedIds.has(state.nextSeq)) state.nextSeq++;
+      const picked = buildUniqueRecruitCandidate(s, cfgs, cand.createTime || Date.now(), state);
+      if (!picked) break;
+      const fresh = picked.cand;
+      fresh.buildingId = 0;
+      fresh.createTime = cand.createTime || fresh.createTime;
+      pool[i] = fresh;
+      seenPoolIds.add(Number(fresh.id));
+      allReservedIds.add(Number(fresh.id));
+      usedIds.add(Number(fresh.id));
+      changed = true;
+      continue;
+    }
+    if (idConflict) {
+      while (allReservedIds.has(state.nextSeq) || usedIds.has(state.nextSeq)) state.nextSeq++;
+      const newId = state.nextSeq;
+      state.nextSeq = newId + 1;
+      cand.id = newId;
+      if (row) cand.name = discipleLocalizedName(row.name, "弟子·" + newId);
+      seenPoolIds.add(newId);
+      allReservedIds.add(newId);
+      usedIds.add(newId);
+      changed = true;
+    } else {
+      seenPoolIds.add(rawId);
+      usedIds.add(rawId);
+    }
+    usedCfgIds.add(cfgId);
+    usedNames.add(nameKey);
+    usedSigs.add(sigKey);
+  }
+  if (changed && s.counters && typeof s.counters === "object") {
+    s.counters.candidateSeq = Math.max(Number(s.counters.candidateSeq) || 0, Number(state.nextSeq) - 1);
+  }
+  return changed;
 }
 
 // Generates candidates only when the stele exists, the waiting pool is empty
@@ -6408,7 +6809,9 @@ function addRecruitCandidates(s, count, now) {
 function syncRecruitCandidates(s, now) {
   if (!s || typeof s !== "object") return { added: [], changed: false, legacy: false };
   const ts = now || Date.now();
-  const legacy = !(typeof s.discipleRefreshDay === "string" && s.discipleRefreshDay);
+  const rawDeadlineBefore = Number(s.buildingLastCreateTime);
+  const legacy = !(typeof s.discipleRefreshDay === "string" && s.discipleRefreshDay) ||
+    (rawDeadlineBefore > 0 && rawDeadlineBefore < 1e11);
   const normalized = normalizeRecruitSchedule(s, ts);
   const result = { added: [], changed: normalized, legacy: legacy };
   if (!hasRecruitStele(s)) return result;
@@ -6467,7 +6870,7 @@ function apprenticeInfoObj(s) {
     Apprentices: list.map(function (a) {
       return apprenticeObj(a, workMap.get(Number(a.id)));
     }),
-    BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0,
+    BuildingLastCreateTime: recruitDeadlineForOutput(s),
     BuildingApprentices: apprenticeObjCandidates(s),
     CheckedApprenticeIds: [],
     RumoApprentices: []
@@ -9801,8 +10204,8 @@ const explicit = {
       }
       if (repairApprentices(state)) store.save();
       syncAllBuildingModules(state);
-      syncRecruitCandidates(state, Date.now());
       const completedOnLogin = settleExpiredBuildings(state, Date.now());
+      syncRecruitCandidates(state, Date.now());
       ensurePrestige(state);
       ensurePrestigeTasks(state);
       store.save();
@@ -9946,6 +10349,7 @@ const explicit = {
           repairApprentices(s);
           buildQueue.selfHealQueuePrivileges(s, config, s.lastLogin);
           reCompletedBuildings = settleExpiredBuildings(s, s.lastLogin);
+          syncRecruitCandidates(s, s.lastLogin);
           reState = s;
           // loginPushes 内部可能读取 store.get()（仙门/跨服/社交模块），必须在
           // 当前存档上下文内收集，避免重连时出现 null 状态与静默丢帧。
@@ -13763,7 +14167,8 @@ const explicit = {
     const s = store.get();
     const wantId = Number(body && body.ApprenticeId) || 0;
     const nowRecruit = Date.now();
-    if (normalizeRecruitSchedule(s, nowRecruit)) store.save();
+    const scheduleChanged = normalizeRecruitSchedule(s, nowRecruit);
+    if (scheduleChanged) store.save();
     // Recruiting from the spirit-root stele waiting pool (BuildingApprentices).
     if (Array.isArray(s.buildingApprentices)) {
       const ci = s.buildingApprentices.findIndex(function (x) { return Number(x.id) === wantId; });
@@ -13784,9 +14189,9 @@ const explicit = {
         bumpCounter(s, "recruitOrReject", 1);
         // Never immediately refill the waiting pool: the next batch only
         // arrives through the cooldown-gated CSQueryBuildingApprenticeReq path.
-        if (!s.buildingApprentices.length && !(Number(s.buildingLastCreateTime) > 0)) {
-          s.buildingLastCreateTime = nowRecruit + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
-        }
+        // Whenever the pool becomes empty, always start a FULL fresh cooldown
+        // from now (never leave a stale positive past deadline).
+        resetRecruitDeadlineOnPoolEmpty(s, nowRecruit);
         const changedCand = evaluateTasks(s);
         store.save();
         const outCand = [
@@ -13797,7 +14202,7 @@ const explicit = {
               Apprentices: [apprenticeObj(cand)],
               RemovedBuildingApprentice: [Number(cand.id)],
               BuildingApprentices: [],
-              BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+              BuildingLastCreateTime: recruitDeadlineForOutput(s)
             }
           }
         ];
@@ -13861,12 +14266,9 @@ const explicit = {
         removedOwned = true;
       }
     }
-    if (removedCand && Array.isArray(s.buildingApprentices) && !s.buildingApprentices.length
-        && !(Number(s.buildingLastCreateTime) > 0)) {
-      s.buildingLastCreateTime = now + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
-    }
+    const cooldownChanged = removedCand ? resetRecruitDeadlineOnPoolEmpty(s, now) : false;
     const changed = evaluateTasks(s);
-    if (removedCand || removedOwned || scheduleChanged) store.save(); else if (changed.length) store.save();
+    if (removedCand || removedOwned || scheduleChanged || cooldownChanged) store.save(); else if (changed.length) store.save();
     const out = [
       { name: "SCApprenticeDismissResp", obj: { ApprenticeId: id, BuildingId: bid, RewardItems: [] } },
       {
@@ -13875,7 +14277,7 @@ const explicit = {
           Removed: removedOwned ? [id] : [],
           RemovedBuildingApprentice: removedCand ? [id] : [],
           BuildingApprentices: [],
-          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+          BuildingLastCreateTime: recruitDeadlineForOutput(s)
         }
       }
     ];
@@ -13915,12 +14317,9 @@ const explicit = {
         }
       }
     });
-    if (removedCandIds.length && Array.isArray(s.buildingApprentices) && !s.buildingApprentices.length
-        && !(Number(s.buildingLastCreateTime) > 0)) {
-      s.buildingLastCreateTime = now + recruitRefreshCycleSec(s.discipleRefreshCount) * 1000;
-    }
+    const cooldownChanged = removedCandIds.length ? resetRecruitDeadlineOnPoolEmpty(s, now) : false;
     const changed = evaluateTasks(s);
-    if (removedCandIds.length || removedOwnedIds.length || scheduleChanged) store.save(); else if (changed.length) store.save();
+    if (removedCandIds.length || removedOwnedIds.length || scheduleChanged || cooldownChanged) store.save(); else if (changed.length) store.save();
     const out = [
       { name: "SCApprenticeBatchDismissResp", obj: { RewardItems: [] } },
       {
@@ -13929,7 +14328,7 @@ const explicit = {
           Removed: removedOwnedIds,
           RemovedBuildingApprentice: removedCandIds,
           BuildingApprentices: [],
-          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+          BuildingLastCreateTime: recruitDeadlineForOutput(s)
         }
       }
     ];
@@ -14128,23 +14527,24 @@ const explicit = {
     // SCMBuildingInfoV2.Buildings[].Apprentice 下发。刷新出的新候选先通过
     // SCApprenticeUpdate 增量下发（客户端 append + 刷新地图/面板），再以
     // SCApprenticeInfo 全量对齐，避免重复 add。
+    // 无条件下发 SCApprenticeUpdate：客户端靠 APPRENTICE.UPDATE 重排冷却定时器；
+    // 若因客户端 ServerTime 略超前服务器而在冷却边界查到 added=[] 却不回
+    // SCApprenticeUpdate，客户端的倒计时定时器会被清空且不再自动查询。
     const out = [
       { name: "SCQueryBuildingApprenticeResp", obj: {} },
-      { name: "SCBuildingInfoV2", obj: buildingInfoObj(s) }
-    ];
-    if (recruit.added.length > 0 || recruit.changed) {
-      out.push({
+      { name: "SCBuildingInfoV2", obj: buildingInfoObj(s) },
+      {
         name: "SCApprenticeUpdate",
         obj: {
           Apprentices: [],
           Removed: [],
           RemovedBuildingApprentice: [],
           BuildingApprentices: recruit.added.map(apprenticeObj),
-          BuildingLastCreateTime: Number(s.buildingLastCreateTime) || 0
+          BuildingLastCreateTime: recruitDeadlineForOutput(s)
         }
-      });
-    }
-    out.push({ name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) });
+      },
+      { name: "SCApprenticeInfo", obj: apprenticeInfoObj(s) }
+    ];
     return out;
   },
 
@@ -22318,6 +22718,10 @@ const growth = createGrowthHandlers({
   repairApprentices: repairApprentices,
   buildDiscipleFromConfig: buildDiscipleFromConfig,
   discipleConfigById: discipleConfigById,
+  recruitDeadlineForOutput: recruitDeadlineForOutput,
+  recruitCandidateNameKey: recruitCandidateNameKey,
+  recruitCandidateAttrSignature: recruitCandidateAttrSignature,
+  normalizeRecruitSchedule: normalizeRecruitSchedule,
   fairyListObj: fairyListObj,
   fairyCfgById: fairyCfgById,
   gearObj: gearObj,
@@ -22631,6 +23035,12 @@ module.exports = {
   buildDiscipleFromConfig,
   discipleConfigById,
   apprenticeObj,
+  recruitDeadlineForOutput,
+  recruitCandidateNameKey,
+  recruitCandidateAttrSignature,
+  normalizeRecruitSchedule,
+  syncRecruitCandidates: syncRecruitCandidates,
+  sanitizeRecruitPoolDuplicates: sanitizeRecruitPoolDuplicates,
   SLG_TUNING,
   isSwitchOpen,
   unlockConditionDesc,

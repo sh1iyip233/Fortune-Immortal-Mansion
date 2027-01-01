@@ -24,6 +24,7 @@
     "test:tutorial_74001": "node test_tutorial_74001.js",
     "test:accounts": "node test_accounts.js",
     "test:web_runtime": "node test_web_runtime.js",
+    "test:recruit": "node test_recruit_cooldown.js",
     "test:all": "node run_all_tests.js"
   },
   "keywords": [],

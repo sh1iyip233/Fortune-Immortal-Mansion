@@ -39,7 +39,8 @@ const OFFLINE_TESTS = [
   "test_issue2.js",
   "test_accounts.js",
   "test_tutorial_74001.js",
-  "test_web_runtime.js"
+  "test_web_runtime.js",
+  "test_recruit_cooldown.js"
 ];
 const OPTIONAL_TESTS = { "test_web_runtime.js": true };
 const INTEGRATION_TESTS = [

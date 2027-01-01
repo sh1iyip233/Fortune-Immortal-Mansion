@@ -369,8 +369,12 @@ store.runWithSave(saveKey, function () {
   assert(openMap[80007] === 1 && openMap[2102] === 1 && openMap[1000229] === 3, "bomb treasure 1001007 reward mismatch: " + JSON.stringify(openResp.RewardItems));
   // treasure_group 权重随机：命中宝藏时按 [1001007,10,1001008,1] 权重选取。
   s.items["1001006"] = 100;
+  const bombBoardNow = (s.activities["1092301"] && s.activities["1092301"].data && s.activities["1092301"].data.bomb && s.activities["1092301"].data.bomb.board) || [];
+  const revealedNow = new Set(bombBoardNow.map(function (b) { return Number(b && b.Pos); }));
+  let bombTestPos = 1;
+  while (bombTestPos <= 36 && revealedNow.has(bombTestPos)) bombTestPos++;
   r = withRandom([0, 0.95], function () {
-    return call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: 3, Quick: false });
+    return call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: bombTestPos, Quick: false });
   });
   resp = first(r);
   const grpGrid = resp.RoundResult && resp.RoundResult[0] && resp.RoundResult[0].Grids && resp.RoundResult[0].Grids[0];
