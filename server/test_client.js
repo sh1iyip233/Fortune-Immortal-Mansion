@@ -18,8 +18,8 @@ const config = require("./lib/config");
 
 const HOST = process.env.ZH_HOST || "127.0.0.1";
 const PORT = Number(process.env.ZH_PORT || 5300);
-const URL = "ws://" + HOST + ":" + PORT + "/ws";
-const API_BASE = "http://" + HOST + ":" + PORT;
+const URL = process.env.ZH_WS_URL || ("ws://" + HOST + ":" + PORT + "/ws");
+const API_BASE = process.env.ZH_API_BASE || ("http://" + HOST + ":" + PORT);
 
 function secretHash(e, t) {
   var i = 8e6,
@@ -398,7 +398,10 @@ async function main() {
 
   // 12) Mail NX query + one-key take attachments (with notify push).
   const mail = await call("CSMailNxQueryChannel", { MailChannel: 1 }, "SCMailNxResp");
-  assert(mail.obj && (mail.obj.MailIds || []).length >= 0, "mail nx resp malformed");
+  assert(mail.obj && Number(mail.obj.MailChannel) === 1 && Array.isArray(mail.obj.MailIds) &&
+    mail.obj.MailIds.length === Object.keys(mail.obj.Mails || {}).length &&
+    mail.obj.MailIds.every(function (id) { return !!mail.obj.Mails[String(id)]; }),
+    "mail nx resp channel/MailIds/Mails malformed: " + JSON.stringify(mail.obj).slice(0, 200));
   const take = await call("CSMail2TakeAttachReq", { IsOneKey: true, Mail2Type: 0 }, "SCMail2OperateResp");
   assert(take.obj && Array.isArray(take.obj.OpRespMailIds), "mail take malformed");
   await pushed(take.cid, "SCMailNxNotify");
@@ -556,6 +559,90 @@ async function main() {
   assert(mtWindow[mtNotifyIdx].obj && Array.isArray(mtWindow[mtNotifyIdx].obj.Infos) && mtWindow[mtNotifyIdx].obj.Infos.length > 0, "MoneyTree notify missing activity infos");
   assert(mtWindow.slice(mtRespIdx + 1).every(function (f) { return f.cSerialId === 0; }), "MoneyTree trailing pushes must use cserial=0");
   log("money tree cserial order ok (notify cserial=0 before resp cid=" + mtCid + ")");
+
+  // 10) Batch B/D: 一键全收、士兵医院、CSUseItemReq 新道具类型、CSPing/CSReLogin 在线回归。
+  function latestFrameObj(name) {
+    for (let i = received.length - 1; i >= 0; i--) {
+      if (received[i].name === name && received[i].obj) return received[i].obj;
+    }
+    return null;
+  }
+
+  // 10a) CSBuildingCollectV2(Id=0) 一键全收（<5 分钟周期时为空结果，仍须返回完整协议帧与建筑推送），Id>0 返回对应建筑行。
+  const collectAll = await call("CSBuildingCollectV2", { Id: 0 }, "SCBuildingCollectV2");
+  assert(collectAll.obj && Array.isArray(collectAll.obj.BuildingResults) && collectAll.obj.IsAutoCollect === false, "collect all (Id=0) response malformed: " + JSON.stringify(collectAll.obj).slice(0, 200));
+  assert(collectAll.obj.BuildingResults.every(function (row) { return Number(row.BuildingId) > 0 && Array.isArray(row.Items); }), "collect all results must carry real building ids and item arrays");
+  await pushed(collectAll.cid, "SCBuildingInfoV2");
+  const collectOne = await call("CSBuildingCollectV2", { Id: 1001 }, "SCBuildingCollectV2");
+  const collectOneRow = (collectOne.obj.BuildingResults || []).find(function (row) { return Number(row.BuildingId) === 1001; });
+  assert(!!collectOneRow && Array.isArray(collectOneRow.Items), "collect single building 1001 must return its result row: " + JSON.stringify(collectOne.obj).slice(0, 200));
+  log("building collect all/single ok (allRows=" + collectAll.obj.BuildingResults.length + ", Id=1001 row present)");
+
+  // 10b) 士兵医院：CSRefreshHospitalInfoReq 返回并推送医院状态；CSUpgradeSolidersReqV3 无训练士兵时拒绝开局且不产生升级队列。
+  const hosp = await call("CSRefreshHospitalInfoReq", { Reson: 1, BattleFieldType: 0 }, "SCRefreshHospitalInfoResp");
+  assert(Number(hosp.obj.Reson) === 1 && Number(hosp.obj.BattleFieldType) === 0, "refresh hospital response mismatch: " + JSON.stringify(hosp.obj));
+  const hospPush = await pushed(hosp.cid, "SCNotifyPlayerHospitalInfo");
+  assert(hospPush && hospPush.obj && hospPush.obj.HospitalInfo && typeof hospPush.obj.HospitalInfo === "object", "refresh hospital must push SCNotifyPlayerHospitalInfo");
+  const upgV3 = await call("CSUpgradeSolidersReqV3", { BuildingId: 1001, ItemID: 20001, ItemCount: 1 }, "SCUpgradeSolidersRespV3");
+  assert(Number(upgV3.obj.BuildingId) === 1001, "upgrade soldiers v3 response buildingId mismatch: " + JSON.stringify(upgV3.obj));
+  const upgPush = await pushed(upgV3.cid, "SCNotifyUpgradeSolidersInfo");
+  assert(upgPush && upgPush.obj && upgPush.obj.UpgradeSoliderInfo && Number(upgPush.obj.UpgradeSoliderInfo.ItemID) === 0 && Number(upgPush.obj.UpgradeSoliderInfo.ItemCount) === 0, "upgrade soldiers v3 without trained soldiers must not start queue: " + JSON.stringify(upgPush && upgPush.obj));
+  log("soldier hospital ok (refresh push + upgrade v3 rejects without trained soldiers)");
+
+  // 10c) CSUseItemReq 新道具类型：等级礼包(701 -> item_tblevelgift 按主城等级)、加速道具(13)、修为丹(1402)。
+  const bInfo = latestFrameObj("SCBuildingInfoV2");
+  const hallRow = ((bInfo && bInfo.Buildings) || []).find(function (b) { return Number(b.Id) === 1001; });
+  const hallLv = Number(hallRow && hallRow.Level) || 2;
+  const lvGiftRows = (config.rawTable("item_tblevelgift") || []).filter(function (r) {
+    return Number(r.item_id) === 701 && Number(r.condition_type || 1) === 1 && Number(r.parameter) <= hallLv;
+  }).sort(function (a, b) { return Number(b.parameter) - Number(a.parameter); });
+  const lvRow = lvGiftRows[0];
+  assert(!!lvRow, "item_tblevelgift missing 701 row for hall level " + hallLv);
+  const lvReward = config.pairsToItems(lvRow.reward || [])[0];
+  const useLvGift = await call("CSUseItemReq", { ItemId: 701, Count: 1 }, "SCUseItemResp");
+  assert(Number(useLvGift.obj.ItemId) === 701 && Number(useLvGift.obj.Count) === 1, "use level-gift item 701 consumes one: " + JSON.stringify(useLvGift.obj));
+  assert((useLvGift.obj.RewardItems || []).length === 1 && Number(useLvGift.obj.RewardItems[0].ItemId) === Number(lvReward.ItemId) && Number(useLvGift.obj.RewardItems[0].ItemNum) === Number(lvReward.ItemNum), "use level-gift item 701 reward mismatch: " + JSON.stringify(useLvGift.obj.RewardItems));
+  await pushed(useLvGift.cid, "SCItemListResp");
+  const buy13 = await call("CSShopBuyItemReq", { ShopItemId: 2012, BuyCount: 1 }, "SCShopBuyItemResp");
+  assert(Number(buy13.obj.BuyCount) === 1 && (buy13.obj.Items || []).some(function (it) { return Number(it.ItemId) === 13; }), "shop buy ware 2012 yields speedup item 13: " + JSON.stringify(buy13.obj).slice(0, 180));
+  const buy13Items = await pushed(buy13.cid, "SCItemListResp");
+  const before13 = itemCountInList(buy13Items.obj.ItemList, 13);
+  assert(before13 >= 1, "speedup item 13 missing after purchase");
+  const use13 = await call("CSUseItemReq", { ItemId: 13, Count: 1 }, "SCUseItemResp");
+  assert(Number(use13.obj.ItemId) === 13 && Number(use13.obj.Count) === 1, "use speedup item 13 consumes one: " + JSON.stringify(use13.obj));
+  const use13Items = await pushed(use13.cid, "SCItemListResp");
+  assert(itemCountInList(use13Items.obj.ItemList, 13) === before13 - 1, "use speedup item 13 deducts inventory by one: " + before13 + " -> " + itemCountInList(use13Items.obj.ItemList, 13));
+  const buy1402 = await call("CSShopBuyItemReq", { ShopItemId: 2022, BuyCount: 1 }, "SCShopBuyItemResp");
+  assert(Number(buy1402.obj.BuyCount) === 1 && (buy1402.obj.Items || []).some(function (it) { return Number(it.ItemId) === 1402; }), "shop buy ware 2022 yields pill 1402: " + JSON.stringify(buy1402.obj).slice(0, 180));
+  const buy1402Items = await pushed(buy1402.cid, "SCItemListResp");
+  const before1402 = itemCountInList(buy1402Items.obj.ItemList, 1402);
+  const use1402 = await call("CSUseItemReq", { ItemId: 1402, Count: 1 }, "SCUseItemResp");
+  assert(Number(use1402.obj.ItemId) === 1402 && Number(use1402.obj.Count) === 1, "use pill item 1402 consumes one: " + JSON.stringify(use1402.obj));
+  const use1402Items = await pushed(use1402.cid, "SCItemListResp");
+  assert(itemCountInList(use1402Items.obj.ItemList, 1402) === before1402 - 1, "use pill item 1402 deducts inventory by one");
+  log("use item new types ok (level gift 701 -> " + lvReward.ItemId + "x" + lvReward.ItemNum + ", speedup 13, pill 1402)");
+
+  // 10d) CSPing 心跳与 CSReLogin 重连：token 轮换 + 业务登录帧回推 + 重连后会话仍可用。
+  const pong = await call("CSPing", { ClientTS: Date.now() }, "SCPong");
+  assert(pong.obj && Number(pong.obj.ServerTS) > 0, "ping pong server timestamp missing");
+  const oldReToken = String(loginResp.obj.ReLoginToken || "");
+  assert(oldReToken.length > 0, "login must issue ReLoginToken");
+  const reloginMark = received.length;
+  const relogin = await call("CSReLogin", { RoleId: roleId, ReLoginToken: oldReToken, ServerSerial: 1, ClientTS: Date.now(), Nonce: "" }, "SCReLoginResp", 8000);
+  assert(relogin.obj && Number(relogin.obj.RoleId) === roleId && Number(relogin.obj.ServerId) === 1, "relogin response role/server mismatch: " + JSON.stringify(relogin.obj));
+  assert(typeof relogin.obj.ReLoginToken === "string" && relogin.obj.ReLoginToken.length > 0 && relogin.obj.ReLoginToken !== oldReToken, "relogin must rotate ReLoginToken");
+  assert(relogin.cSerialId === relogin.cid, "relogin main response must carry request cserial: " + relogin.cSerialId + " vs " + relogin.cid);
+  await pushed(relogin.cid, "SCPrestigeQueryInfoResp", 8000);
+  await pushed(relogin.cid, "SCNotifyPlayerHospitalInfo", 8000);
+  // 等到模块登录帧（成长模块 SCFairyQuery）到达后再核对同一重连窗口内的所有推送。
+  await pushed(relogin.cid, "SCFairyQuery", 8000);
+  const reloginWindow = received.slice(reloginMark);
+  assert(reloginWindow.some(function (f) { return f.cSerialId === 0 && f.name === "SCPrestigeQueryInfoResp"; }) &&
+    reloginWindow.some(function (f) { return f.cSerialId === 0 && f.name === "SCFairyQuery"; }) &&
+    reloginWindow.some(function (f) { return f.cSerialId === 0 && f.name === "SCNotifyPlayerHospitalInfo"; }), "relogin must push module login frames (SCFairyQuery) and extra frames");
+  const pongAfter = await call("CSPing", { ClientTS: Date.now() }, "SCPong");
+  assert(pongAfter.obj && Number(pongAfter.obj.ServerTS) > 0, "session must remain usable after relogin");
+  log("ping/relogin ok (ReLoginToken rotated, login frames pushed, session usable)");
 
   console.log("\nALL PROTOCOL REGRESSION CHECKS PASSED (fresh account " + username + ")");
   try { socket.close(); } catch (e) {}

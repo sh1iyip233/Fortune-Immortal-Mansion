@@ -1102,36 +1102,6 @@ function createGuildDuelDelegation(api, C) {
       }];
     },
 
-    CSGetGuildRepairRankListReq: function (ctx, body) {
-      const s = store.get();
-      const all = typeof api.allGuilds === "function" ? api.allGuilds() : [];
-      const rows = all.slice().sort(function (a, b) { return (Number(b.repairExp) || 0) - (Number(a.repairExp) || 0); }).map(function (g) {
-        const members = Array.isArray(g.members) ? g.members : [];
-        const pres = members.find(function (m) { return Number(m.position) === 1; }) || members[0] || {};
-        return {
-          GuildID: Number(g.id) || 0,
-          ServerID: Number(s.player && s.player.serverId) || 1,
-          GuildName: g.name || "",
-          GuildFlag: Number(g.flag) || 1,
-          CombatScore: Number(g.combat) || 0,
-          MemberCount: members.length,
-          PresidentRoleId: Number(pres.roleId) || 0,
-          PresidentName: pres.name || "",
-          Exp: Number(g.exp) || 0,
-          Level: Number(g.level) || 1,
-          GuildFlagColor: Number(g.flagColor) || 0,
-          RepairExp: Number(g.repairExp) || 0,
-          RepairTime: Number(g.repairTime) || 0,
-          SpiritPoolExp: Number(g.spiritPoolExp) || 0,
-          GuildSimpleName: g.simpleName || String(g.name || "").slice(0, 2),
-          GuildSect: Number(g.sectId || g.sect) || 0,
-          GuildBannerColor: Number(g.bannerColor) || 0,
-          WeChatInfo: g.wechatInfo || ""
-        };
-      });
-      return [{ name: "SCGetGuildRepaireRankListResp", obj: { Infos: rows.slice(0, 50) } }];
-    },
-
     CSGuildRepairAddExpReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
@@ -1322,7 +1292,6 @@ function createGuildDuelDelegation(api, C) {
     CSSellGvgTreasure: "SCSellGvgTreasure",
     CSLockGvgTreasure: "SCLockGvgTreasure",
     CSGetGuildRepairRankInfoReq: "SCGetGuildRepairRankInfoResp",
-    CSGetGuildRepairRankListReq: "SCGetGuildRepaireRankListResp",
     CSGuildRepairAddExpReq: "SCGuildRepairAddExpResp",
     CSGuildDonateReq: "SCGuildDonateResp",
     CSUpdateGuildShieldLv: "SCUpdateGuildShieldLv",

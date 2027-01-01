@@ -8,6 +8,27 @@
  * Usage: node test_guild.js
  */
 
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+// Standalone runs must never write into server/data: create a throwaway data dir
+// unless the caller (e.g. run_all_tests.js) already provided ZH_DATA_DIR.
+let autoTempDataDir = null;
+if (!process.env.ZH_DATA_DIR) {
+  autoTempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zh-guild-test-"));
+  process.env.ZH_DATA_DIR = autoTempDataDir;
+}
+function cleanupAutoTempDataDir() {
+  if (!autoTempDataDir) return;
+  const dir = autoTempDataDir;
+  autoTempDataDir = null;
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch (e) {}
+}
+process.on("exit", cleanupAutoTempDataDir);
+process.on("SIGINT", function () { cleanupAutoTempDataDir(); process.exit(130); });
+process.on("SIGTERM", function () { cleanupAutoTempDataDir(); process.exit(143); });
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
@@ -56,10 +77,14 @@ store.runWithSave(saveKey, function () {
     assert(handlers.isExplicit(name), name + " not explicitly dispatched");
     responses.forEach(function (r) {
       assert(!!r.name, name + " response without name");
+      assert(proto.idByName(r.name) !== null, name + " -> " + r.name + " is not a registered SC frame");
       const buf = proto.encodeMessage(r.name, r.obj || {});
       const back = proto.decodeMessage(r.name, buf);
       assert(back && typeof back === "object", name + " -> " + r.name + " decode failed");
     });
+    if (responses.length === 0) {
+      assert(name === "CSGuildRemKickedNoticeReq", name + " unexpectedly returned no frames");
+    }
     return responses;
   }
 
@@ -68,7 +93,9 @@ store.runWithSave(saveKey, function () {
   let r = call("CSCreateGuildReq", { GuildName: guildName });
   assert(first(r).Result === 0 && Number(first(r).NewGuildId) > 0, "create guild");
   const g = s.guild;
-  assert(g && g.celebration !== undefined || true, "guild bound");
+  assert(g && Number(g.id) > 0 && g.name === guildName && Number(g.presidentRoleId) === userId, "guild bound to creator as president");
+  assert(Array.isArray(g.members) && g.members.length === 1 && Number(g.members[0].roleId) === userId && Number(g.members[0].position) === 1, "guild member list contains creator");
+  assert(Number(s.items["2"]) === 1000000 - 1000, "create guild consumed 1000 lingyu");
 
   // ================= 仙门庆典 =================
   r = call("CSGuildCelebrationInfoReq", { GuildId: g.id });

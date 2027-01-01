@@ -404,6 +404,141 @@ function seedMissingInitialBuildings(s, now) {
   return added;
 }
 
+// ---- 配置表辅助（constant_tbconstant / hcswitch_tbhcswitch / unlock_tbcondition） ----
+function rawTableSafe(name) {
+  try {
+    const rows = config.rawTable(String(name || ""));
+    return Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+let constantTableRowCache = null;
+function constantTableRow() {
+  if (constantTableRowCache) return constantTableRowCache;
+  let raw = null;
+  try { raw = config.rawTable("constant_tbconstant"); } catch (e) { raw = null; }
+  if (Array.isArray(raw)) constantTableRowCache = (raw[0] && typeof raw[0] === "object") ? raw[0] : {};
+  else if (raw && typeof raw === "object") constantTableRowCache = raw;
+  else constantTableRowCache = {};
+  return constantTableRowCache;
+}
+
+function constantValue(key, fallback) {
+  const row = constantTableRow();
+  if (!row || !Object.prototype.hasOwnProperty.call(row, key)) return fallback;
+  const v = row[key];
+  if (v === undefined || v === null || v === "") return fallback;
+  return v;
+}
+
+function constantNumber(key, fallback) {
+  const v = constantValue(key, null);
+  if (v === null) return fallback;
+  const n = Array.isArray(v) ? Number(v[0]) : Number(v);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+function constantPairs(key, fallback) {
+  const v = constantValue(key, null);
+  if (!Array.isArray(v) || !v.length) return fallback;
+  return v;
+}
+
+// slg_free_energy: [[hour, amount], ...]，解析为按时间排序的发奖时段。
+function constantFreeEnergySchedule(key, fallback) {
+  const raw = constantValue(key || "slg_free_energy", null);
+  const out = [];
+  if (Array.isArray(raw)) {
+    raw.forEach(function (entry) {
+      if (!Array.isArray(entry) || entry.length < 2) return;
+      const hour = Number(entry[0]);
+      const amount = Number(entry[1]);
+      if (Number.isFinite(hour) && hour >= 0 && hour <= 23 && Number.isFinite(amount) && amount > 0) {
+        out.push({ hour: Math.floor(hour), amount: Math.floor(amount) });
+      }
+    });
+  }
+  out.sort(function (a, b) { return a.hour - b.hour; });
+  return out.length ? out : (fallback || []);
+}
+
+function stateServerIdOf(s) {
+  const sid = Number(s && s.player && s.player.serverId);
+  return Number.isFinite(sid) && sid > 0 ? sid : 1;
+}
+
+let hcSwitchTableCache = null;
+function hcSwitchRow(switchId) {
+  const id = Number(switchId);
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (!hcSwitchTableCache) {
+    hcSwitchTableCache = {};
+    rawTableSafe("hcswitch_tbhcswitch").forEach(function (r) {
+      const rid = Number(r && r.id);
+      if (rid > 0) hcSwitchTableCache[String(rid)] = r;
+    });
+  }
+  return hcSwitchTableCache[String(id)] || null;
+}
+
+function switchListMatches(expr, serverId) {
+  const raw = String(expr == null ? "" : expr).trim().toLowerCase();
+  if (!raw) return false;
+  if (raw === "all" || raw === "*") return true;
+  const tokens = raw.split(/[,;|\s]+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === "all" || t === "*") return true;
+    const m = /^(\d+)\s*-\s*(\d+)$/.exec(t);
+    if (m) {
+      const a = Number(m[1]);
+      const b = Number(m[2]);
+      if (serverId >= Math.min(a, b) && serverId <= Math.max(a, b)) return true;
+      continue;
+    }
+    if (/^\d+$/.test(t) && Number(t) === serverId) return true;
+  }
+  return false;
+}
+
+// hcswitch_tbhcswitch 功能开关。本地单服（serverId===1）未显式关闭时，
+// 对本地可玩系统（1023 仙门庆典 / 1029 聚灵峰等）返回开放，避免被官服分区表误关。
+function isSwitchOpen(switchId, serverId) {
+  const id = Number(switchId);
+  if (!Number.isFinite(id) || id <= 0) return true;
+  const sid = Number(serverId);
+  const useSid = Number.isFinite(sid) && sid > 0 ? Math.floor(sid) : 1;
+  const row = hcSwitchRow(id);
+  if (!row) return true; // 无开关配置时与客户端 CheckSwitch 一致：默认开放
+  const prod = String(row.prod_switch == null ? "" : row.prod_switch).trim().toLowerCase();
+  const ori = row.ori_server_list;
+  const explicitlyOff = prod === "off" || prod === "close" || prod === "closed" || prod === "0" || prod === "false";
+  if (explicitlyOff) return false;
+  if (useSid === 1 && (id === 1023 || id === 1029)) return true;
+  if (prod === "all" || prod === "*" || prod === "on" || prod === "open" || prod === "1" || prod === "true") return true;
+  if (prod && switchListMatches(prod, useSid)) return true;
+  if (!prod && ori && switchListMatches(ori, useSid)) return true;
+  if (ori && switchListMatches(ori, useSid)) return true;
+  if (useSid === 1 && !prod && !String(ori == null ? "" : ori).trim()) return true;
+  return false;
+}
+
+let unlockConditionTableCache = null;
+function unlockConditionDesc(conditionId) {
+  const id = Number(conditionId);
+  if (!Number.isFinite(id) || id <= 0) return "";
+  if (!unlockConditionTableCache) {
+    unlockConditionTableCache = {};
+    rawTableSafe("unlock_tbcondition").forEach(function (r) {
+      const rid = Number(r && r.id);
+      if (rid > 0) unlockConditionTableCache[String(rid)] = String(r.short_desc || "");
+    });
+  }
+  return unlockConditionTableCache[String(id)] || "";
+}
+
 // ---- 聚灵峰 / 五峰建筑（8500-8504）解锁与初始化 ----
 function prestigeLevelOfState(s) {
   const p = ensurePrestige(s);
@@ -428,8 +563,8 @@ function peakUnlockConditionCheck(s, reqId, param) {
   }
   if (req === 9) return buildingLevel(s, 1001) >= val;
   if (req === 89) return prestigeLevelOfState(s) >= val;
-  // 90 = TbHcSwitch 功能开关；本地无热更开关表时默认开启，避免阻断聚灵峰入口。
-  if (req === 90) return true;
+  // 90 = TbHcSwitch 功能开关（如 1029 聚灵峰）；按 hcswitch_tbhcswitch 判断。
+  if (req === 90) return isSwitchOpen(val, stateServerIdOf(s));
   return true;
 }
 
@@ -3680,9 +3815,50 @@ function pyramidInfoObj(s, activityId, ast) {
 
 // ---- Eggs (act_type 91) ----
 function eggsRow(activityId) {
-  return (config.rawTable("act_eggs_tbacteggs") || []).find(function (r) {
+  return rawTableSafe("act_eggs_tbacteggs").find(function (r) {
     return Number(r.activity_id) === Number(activityId);
   }) || null;
+}
+function eggsRewardRowsFor(activityId) {
+  return rawTableSafe("act_eggs_tbeggsreward").filter(function (r) {
+    return Number(r.activity_id) === Number(activityId);
+  }).sort(function (a, b) { return Number(a.level) - Number(b.level); });
+}
+function eggsNestRowsFor(activityId) {
+  return rawTableSafe("act_eggs_tbnestlevel").filter(function (r) {
+    return Number(r.activity_id) === Number(activityId);
+  }).sort(function (a, b) { return Number(a.level) - Number(b.level); });
+}
+function eggsTypeRowsFor(activityId) {
+  return rawTableSafe("act_eggs_tbeggstype").filter(function (r) {
+    return Number(r.activity_id) === Number(activityId) || !Number(r.activity_id);
+  });
+}
+// 每个奖励档位的抽取权重由 act_eggs_tbnestlevel.level_up_random/level_times 与
+// act_eggs_tbeggsreward.hard_pity/level 共同推导（无灵巢表时用 hard_pity+档位推导），
+// 不再把所有档位权重写死为 1。
+function eggsRewardWeight(row, nestRow, nestLevel) {
+  const level = Math.max(1, Math.round(combatFiniteNum(row && row.level, 1)));
+  const pity = Math.max(0, Math.round(combatFiniteNum(row && row.hard_pity, 0)));
+  const nl = Math.max(1, Math.round(combatFiniteNum(nestLevel, 1)));
+  let weight;
+  if (nestRow) {
+    const rnd = Array.isArray(nestRow.level_up_random) ? nestRow.level_up_random : [];
+    const stay = Math.max(0, combatFiniteNum(rnd[0], 50));
+    const up = Math.max(0, combatFiniteNum(rnd[1], 50));
+    if (level <= nl) {
+      if (level === nl) weight = Math.max(stay, 10);
+      else weight = Math.max(10, Math.round(stay / (2 * (nl - level + 1))));
+    } else {
+      weight = up / Math.pow(2, level - nl - 1);
+      if (pity > 0) weight = weight / (pity + 1);
+    }
+  } else if (pity > 0) {
+    weight = 40 / ((pity + 1) * level);
+  } else {
+    weight = 40 / level;
+  }
+  return Math.max(1, Math.round(weight || 1));
 }
 function eggsInfoObj(s, activityId, ast) {
   const d = astData(ast);
@@ -3948,25 +4124,38 @@ function activityInfosObj(s, limit) {
 //   SETOUT (travel) -> EXPLOITING (gather) | BATTLE (monster) -> RETURN -> home
 // Every transition is persisted, so a march survives reconnects and keeps
 // settling through tick() even while no request is in flight.
-const SLG_TUNING = {
-  moveSpeed: 2.0,          // grid cells per second (SCArmyGoToBattlePreviewResp.FinalMoveSpeed)
-  minTravelMs: 3000,
-  maxTravelMs: 90000,
-  gatherSpeed: 4000,       // resource units per second
-  baseCarry: 12000,
-  carryPerLevel: 4000,
-  monsterRespawnMs: 180000,
-  resourceRespawnMs: 600000,
-  energyCost: 20,          // constant_tbconstant.slg_initial_move_single
-  energyMax: 200,          // constant_tbconstant.slg_energy_max
-  energyRiseMs: 180000,    // constant_tbconstant.slg_energy_rise
-  freeEnergy: 120,         // constant_tbconstant.slg_free_energy
-  energyItemId: 15,        // EItemCurrency.xingjuntili
-  armyTypeGather: 35,      // PsArmyType.GATHER_NEW_RES
-  workSetout: 1,           // PsArmyWorkType.SETOUT
-  workReturn: 2,
-  workExploiting: 11
-};
+const SLG_TUNING = (function () {
+  const fallbackSchedule = [{ hour: 12, amount: 120 }, { hour: 18, amount: 120 }];
+  const freeSchedule = constantFreeEnergySchedule("slg_free_energy", fallbackSchedule);
+  let freeAmount = 0;
+  freeSchedule.forEach(function (slot) {
+    if (Number(slot.amount) > freeAmount) freeAmount = Number(slot.amount);
+  });
+  return {
+    moveSpeed: 2.0,          // grid cells per second (SCArmyGoToBattlePreviewResp.FinalMoveSpeed)
+    minTravelMs: 3000,
+    maxTravelMs: 90000,
+    gatherSpeed: 4000,       // resource units per second
+    baseCarry: 12000,
+    carryPerLevel: 4000,
+    monsterRespawnMs: 180000,
+    resourceRespawnMs: 600000,
+    energyCost: constantNumber("slg_initial_move_single", 20),
+    energyMax: constantNumber("slg_energy_max", 200),
+    energyRiseMs: constantNumber("slg_energy_rise", 180000),
+    freeEnergy: freeAmount > 0 ? freeAmount : 120,
+    freeEnergySchedule: freeSchedule,
+    armyLimitGuild: constantNumber("slg_initial_move_guild", 3),
+    armyLimitDay: constantNumber("slg_initial_move_day", 2),
+    scoutCastleLimit: constantNumber("slg_scout_castle_limit", 10),
+    scoutCostPairs: constantPairs("slg_scout_cost", [[3, 5000]]),
+    energyItemId: 15,        // EItemCurrency.xingjuntili
+    armyTypeGather: 35,      // PsArmyType.GATHER_NEW_RES
+    workSetout: 1,           // PsArmyWorkType.SETOUT
+    workReturn: 2,
+    workExploiting: 11
+  };
+})();
 const PS_ARMY_STATUS_REST = 0;
 const PS_ARMY_STATUS_BATTLE = 2;
 const DEFAULT_FORMATION = 40001; // PbBattleFormationType.BATTLE_FORMATION_SLG_ATK1
@@ -4052,42 +4241,179 @@ function marchTravelMs(fromX, fromY, toX, toY) {
 }
 
 // Army strength is derived from the player's real progression (fairies, gear,
-// artifacts, pets), so world-map fights settle against what the player owns.
-function playerCombatScore(s) {
-  let score = 1500 + (Number(s.player.level) || 1) * 200 + Math.max(0, (Number(s.player.realm) || 1) - 1) * 150;
-  (s.fairies || []).forEach(function (f) {
-    score += (Number(f.level) || 1) * 150 + (Number(f.star) || 1) * 40;
-    score += Math.max(0, (Number(f.realm) || 1) - 1) * 80;
-    score += (Number(f.honorLvl) || 0) * 50;
-    score += (Number(f.talentUsedTokens) || 0) * 30;
-    if (Number(f.weaponCfgId) > 0) score += (Number(f.weaponEnhLevel) || 1) * 40;
+// artifacts, pets, zhibao, treasures, sutras, skins, chuancheng, fabao, dujie),
+// weighted by the official attr_tbattr combat/assist metadata. Pure read-only
+// calculation: idempotent, safe for missing/malformed fields and never NaN.
+let attrCombatCfgCache = null;
+function attrCombatCfgMap() {
+  if (attrCombatCfgCache) return attrCombatCfgCache;
+  const map = {};
+  rawTableSafe("attr_tbattr").forEach(function (r) {
+    const id = Number(r && r.id);
+    if (id > 0) map[String(id)] = r;
   });
-  (s.gears || []).forEach(function (g) {
+  attrCombatCfgCache = map;
+  return map;
+}
+function attrCombatRow(id) {
+  const nid = Number(id);
+  if (!Number.isFinite(nid)) return null;
+  return attrCombatCfgMap()[String(nid)] || null;
+}
+function attrUnitCombat(id, fallback) {
+  const row = attrCombatRow(id);
+  const v = row ? Number(row.unit_combat) : NaN;
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+function attrAssistValue(id, fallback) {
+  const row = attrCombatRow(id);
+  const v = row ? Number(row.assist_value) : NaN;
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+function combatFiniteNum(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function playerCombatScore(s) {
+  if (!s || typeof s !== "object") return 0;
+  const p = s.player || {};
+  let score = 1500 +
+    Math.max(1, combatFiniteNum(p.level, 1)) * 200 +
+    Math.max(0, combatFiniteNum(p.realm, 1) - 1) * 150;
+  const unitLow = attrUnitCombat(102, 50);
+  const unitMid = attrUnitCombat(103, 50);
+  const unitSmall = attrUnitCombat(104, 10);
+  (Array.isArray(s.fairies) ? s.fairies : []).forEach(function (f) {
+    if (!f) return;
+    score += Math.max(1, combatFiniteNum(f.level, 1)) * 150;
+    score += combatFiniteNum(f.star, 1) * 40;
+    score += Math.max(0, combatFiniteNum(f.realm, 1) - 1) * 80;
+    score += combatFiniteNum(f.honorLvl, 0) * 50;
+    score += combatFiniteNum(f.talentUsedTokens, 0) * 30;
+    if (combatFiniteNum(f.weaponCfgId, 0) > 0) score += Math.max(1, combatFiniteNum(f.weaponEnhLevel, 1)) * 40;
+  });
+  (Array.isArray(s.gears) ? s.gears : []).forEach(function (g) {
     // Only equipped gear contributes to combat power, so putting gear on / off
     // produces a real stat change.
-    if (Number(g.fairyCfgId) > 0) {
-      score += (Number(g.level) || 1) * 60 + (Number(g.star) || 0) * 80 + (Number(g.stage) || 0) * 20;
+    if (g && combatFiniteNum(g.fairyCfgId, 0) > 0) {
+      score += Math.max(1, combatFiniteNum(g.level, 1)) * 60 +
+        combatFiniteNum(g.star, 0) * 80 +
+        combatFiniteNum(g.stage, 0) * 20;
     }
   });
-  (s.artifacts || []).forEach(function (a) {
-    score += (Number(a.star) || 1) * 300;
+  const artifactCfgIds = {};
+  (Array.isArray(s.artifacts) ? s.artifacts : []).forEach(function (a) {
+    if (!a) return;
+    artifactCfgIds[String(Number(a.cfgId) || 0)] = true;
+    score += combatFiniteNum(a.star, 1) * 300 + Math.max(0, combatFiniteNum(a.starStage, 0)) * 20;
   });
-  (s.pets || []).forEach(function (p) {
-    score += (Number(p.level) || 1) * 40;
+  // 仙器（auto_type 1 写入 s.artfacts 映射；已在新至宝列表中的不重复计入）
+  if (s.artfacts && typeof s.artfacts === "object" && !Array.isArray(s.artfacts)) {
+    Object.keys(s.artfacts).forEach(function (k) {
+      const rec = s.artfacts[k];
+      if (!rec) return;
+      const aid = Number(rec.id !== undefined ? rec.id : k) || 0;
+      if (artifactCfgIds[String(aid)]) return;
+      score += combatFiniteNum(rec.star, 1) * 300;
+    });
+  }
+  (Array.isArray(s.pets) ? s.pets : []).forEach(function (pet) {
+    if (!pet) return;
+    score += Math.max(1, combatFiniteNum(pet.level, 1)) * 40 +
+      Math.max(0, combatFiniteNum(pet.realm, 1) - 1) * 30;
   });
-  return Math.round(score);
+  // 至宝（已激活）
+  (Array.isArray(s.zhibaos) ? s.zhibaos : []).forEach(function (z) {
+    if (!z) return;
+    const lvl = Math.max(0, combatFiniteNum(z.lvl, 0));
+    score += Math.round(unitLow * (1 + lvl));
+  });
+  // 古宝（treasureData.list 为 { [id]: { star } }；图鉴 books 为 { [id]: ... }）
+  if (s.treasureData && typeof s.treasureData === "object") {
+    const tList = s.treasureData.list;
+    if (tList && typeof tList === "object" && !Array.isArray(tList)) {
+      Object.keys(tList).forEach(function (k) {
+        const rec = tList[k];
+        if (!rec) return;
+        const star = Math.max(1, combatFiniteNum(rec.star, 1));
+        score += unitSmall + Math.round(unitMid * star);
+      });
+    }
+    const books = s.treasureData.books;
+    if (books && typeof books === "object" && !Array.isArray(books)) {
+      Object.keys(books).forEach(function (k) {
+        if (books[k] !== false && books[k] !== null && books[k] !== undefined) score += unitSmall;
+      });
+    }
+  }
+  // 功法/天书（sutra.list 为 [{ id, starLvl }]；已装配 wears）
+  if (s.sutra && typeof s.sutra === "object") {
+    (Array.isArray(s.sutra.list) ? s.sutra.list : []).forEach(function (x) {
+      if (!x) return;
+      score += Math.max(1, combatFiniteNum(x.starLvl, 1)) * unitSmall;
+    });
+    if (Array.isArray(s.sutra.wears)) score += s.sutra.wears.length * unitSmall;
+  }
+  // 已激活皮肤（owned 记录 status 1/2；未带状态的旧存档也计入）
+  if (s.skinData && typeof s.skinData === "object") {
+    const owned = s.skinData.owned;
+    if (owned && typeof owned === "object" && !Array.isArray(owned)) {
+      Object.keys(owned).forEach(function (k) {
+        const rec = owned[k];
+        if (rec === false || rec === null || rec === undefined) return;
+        if (rec && typeof rec === "object" && rec.status !== undefined) {
+          const st = Number(rec.status);
+          if (st !== 1 && st !== 2) return;
+        }
+        score += unitSmall;
+      });
+    }
+    if (Array.isArray(s.skinData.effectSkinIds)) score += s.skinData.effectSkinIds.length * unitSmall;
+  }
+  // 传承（chuanChengData.byType 记录当前激活传承，cp 已含共鸣加成）
+  if (s.chuanChengData && s.chuanChengData.byType && typeof s.chuanChengData.byType === "object") {
+    Object.keys(s.chuanChengData.byType).forEach(function (k) {
+      const rec = s.chuanChengData.byType[k];
+      if (!rec) return;
+      const lv = Math.max(1, combatFiniteNum(rec.lv, 1));
+      const storedCp = Math.max(0, combatFiniteNum(rec.cp, 0));
+      if (storedCp > 0) score += Math.round(storedCp * 0.05) + lv * unitSmall;
+      else score += lv * unitMid * 2 + lv * unitSmall;
+    });
+  }
+  // 本命法宝（fabao.cfgId>1 为进阶法宝；皮肤与祭炼同样计入）
+  if (s.fabao && typeof s.fabao === "object") {
+    if (combatFiniteNum(s.fabao.cfgId, 0) > 1) {
+      score += unitLow + Math.max(1, combatFiniteNum(s.fabao.schedule, 1)) * unitSmall;
+    }
+    if (s.fabao.skins && typeof s.fabao.skins === "object") {
+      score += Object.keys(s.fabao.skins).length * unitSmall;
+    }
+  }
+  // 渡劫状态
+  if (s.dujie && typeof s.dujie === "object" && combatFiniteNum(s.dujie.duJieStatus, 0) > 0) {
+    score += unitMid;
+  }
+  return Number.isFinite(score) ? Math.max(1, Math.round(score)) : 1;
 }
 
 // ---- 角色属性（SCPropInfo / SCPropUpdate）----
 // 客户端 TbAttr：1=生命 2=能量 3=攻击 4=防御 5=破防 10=护盾。
-// 服务端没有独立的属性投放表（attr_tbattr 只有显示配置），所以以服务端权威战力
-// playerCombatScore() 为基准推导出一套自洽数值：战斗结算/竞技场/域外天魔读的都是
-// 同一个战力，面板显示与结算口径一致，不是写死的占位数字。
+// 以服务端权威战力 playerCombatScore() 为基准，并通过 attr_tbattr 的
+// assist_value 换算属性投放比例（缺表/异常时回退默认比例），战斗结算、
+// 竞技场、域外天魔与面板展示保持同一口径。
 function rolePropsObj(s) {
   const combat = Math.max(1, Math.round(playerCombatScore(s)));
-  const hp = combat * 12;
-  const atk = Math.round(combat * 0.45);
-  const def = Math.round(combat * 0.22);
+  const hpWeight = attrAssistValue(1, 1);
+  const atkWeight = attrAssistValue(3, 100);
+  const defWeight = attrAssistValue(4, 80);
+  const breakWeight = attrAssistValue(5, 80);
+  const shieldWeight = attrAssistValue(10, 25);
+  const energyBase = Math.max(100, Math.round(attrAssistValue(2, 100)));
+  const hp = Math.max(1, Math.round(combat * 12 * (hpWeight / 1)));
+  const atk = Math.max(1, Math.round(combat * 0.45 * (atkWeight / 100)));
+  const def = Math.max(1, Math.round(combat * 0.22 * (defWeight / 80)));
   // 建筑队列上限：基础 1 + 已解锁的建造队列特权卡（礼包 100904/100905 或道具 27/48 等）。
   const buildingQueue = buildQueue.buildingQueueCount(s, config, Date.now());
   return {
@@ -4097,11 +4423,11 @@ function rolePropsObj(s) {
     23000: def,
     // 同时保留基础属性 id（战斗/其它面板用）
     1: hp,
-    2: 100,
+    2: energyBase,
     3: atk,
     4: def,
-    5: Math.round(combat * 0.1),
-    10: Math.round(combat * 0.6),
+    5: Math.max(0, Math.round(combat * 0.1 * (breakWeight / 80))),
+    10: Math.max(0, Math.round(combat * 0.6 * (shieldWeight / 25))),
     // 建筑队列 / 功法队列（EAttr.building_queue=1002, EAttr.gongfa_queue=4001）：
     // 客户端 BuildingQueuePop 直接读取该属性决定已解锁队列数，默认 0 时会被误判为
     // “队列已满/升级中”；这里必须下发真实解锁数量而不是写死 1。
@@ -4971,32 +5297,34 @@ function worldMarch(ctx, body, defaultType) {
 }
 
 const ARENA_BOTS = [
-  { roleId: 90001, name: "云中客" },
-  { roleId: 90002, name: "青莲剑客" },
-  { roleId: 90003, name: "无名散修" }
+  { roleId: 90001, name: "云中客", power: 1200 },
+  { roleId: 90002, name: "青莲剑客", power: 5200 },
+  { roleId: 90003, name: "无名散修", power: 12800 }
 ];
 
 function arenaSelfObj(s) {
   const a = s.arena || { score: 1000, rank: 1 };
+  const score = Number.isFinite(Number(a.score)) ? Number(a.score) : 1000;
+  const rank = Number.isFinite(Number(a.rank)) && Number(a.rank) > 0 ? Number(a.rank) : 1;
   return {
     RoleId: s.player.roleId,
     ServerId: s.player.serverId,
     Name: s.player.name,
     Icon: "",
-    Score: a.score || 1000,
-    Rank: a.rank || 1
+    Score: score,
+    Rank: rank
   };
 }
 
 function arenaBotObj(s, bot, index) {
-  const a = s.arena || { score: 1000, rank: 1 };
+  const self = arenaSelfObj(s);
   return {
     RoleId: bot.roleId,
     ServerId: s.player.serverId,
     Name: bot.name,
     Icon: "",
-    Score: Math.max(0, (a.score || 1000) - 50 * (index + 1)),
-    Rank: (a.rank || 1) + index + 1
+    Score: Math.max(0, (Number(self.Score) || 1000) - 50 * (index + 1)),
+    Rank: (Number(self.Rank) || 1) + index + 1
   };
 }
 
@@ -8452,6 +8780,167 @@ function guildShieldTaskBeans(s) {
   return tasks.filter(function (id) { return id > 0; }).map(function (id) { return guildShieldTaskStatus(s, id); });
 }
 
+// ---- GvG 挖宝状态（slg_res_tbslgdig + s.slg.dig 持久化坐标/领奖去重） ----
+function digNodeKey(vwid, nodeId) {
+  return String(Number(vwid) || 0) + ":" + String(Number(nodeId) || 0);
+}
+function digConfigRows() {
+  return rawTableSafe("slg_res_tbslgdig");
+}
+function digConfigById(id) {
+  const cid = Number(id);
+  if (!Number.isFinite(cid) || cid <= 0) return null;
+  return digConfigRows().find(function (r) { return Number(r.id) === cid; }) || null;
+}
+function digConfigForNode(vwid, nodeId, index) {
+  const rows = digConfigRows();
+  if (!rows.length) return null;
+  const v = Math.max(1, Math.floor(combatFiniteNum(vwid, 1))) - 1;
+  let idx;
+  if (Number.isFinite(Number(index))) idx = Math.max(0, Math.floor(Number(index)));
+  else idx = Math.max(0, (Math.abs(Math.floor(combatFiniteNum(nodeId, 0))) % 100) - 1);
+  return rows[(v + idx) % rows.length] || rows[0] || null;
+}
+function digRewardPairsFor(row) {
+  if (!row) return [];
+  const parse = function (raw) {
+    const list = config.pairsToItems ? config.pairsToItems(raw || []) : [];
+    return list.map(function (it) { return [it.ItemId, it.ItemNum]; });
+  };
+  let pairs = parse(row.dig_reward);
+  if (!pairs.length) pairs = parse(row.click_reward);
+  if (!pairs.length) pairs = parse(row.click_preview_reward);
+  if (!pairs.length) pairs = parse(row.rewards);
+  return pairs;
+}
+function ensureSlgDigState(s) {
+  const slg = ensureSlg(s);
+  if (!slg.dig || typeof slg.dig !== "object") slg.dig = { version: 1, nodes: {}, claimed: {} };
+  const dig = slg.dig;
+  if (!dig.version) dig.version = 1;
+  if (!dig.nodes || typeof dig.nodes !== "object") dig.nodes = {};
+  if (!dig.claimed || typeof dig.claimed !== "object") dig.claimed = {};
+  return dig;
+}
+function digFindWorldNodeInGvg(gvg, vwid, nodeId) {
+  if (!gvg || !gvg.digNodes) return null;
+  const bucket = gvg.digNodes[String(vwid)];
+  const nid = Number(nodeId) || 0;
+  if (Array.isArray(bucket)) {
+    return bucket.find(function (n) { return Number(n && n.nodeId) === nid; }) || null;
+  }
+  if (bucket && typeof bucket === "object") {
+    if (bucket[String(nid)]) return bucket[String(nid)];
+    const keys = Object.keys(bucket);
+    for (let i = 0; i < keys.length; i++) {
+      const rec = bucket[keys[i]];
+      if (rec && Number(rec.nodeId) === nid) return rec;
+    }
+  }
+  return null;
+}
+// 读取/初始化 world_state.gvg.digNodes，并同步持久化到 s.slg.dig（坐标+配置+领奖去重）。
+function digEnsureNodesForState(s, vwid, now) {
+  const slg = ensureSlg(s);
+  const dig = ensureSlgDigState(s);
+  const ws = world.data();
+  if (!ws.gvg || typeof ws.gvg !== "object") ws.gvg = {};
+  const gvg = ws.gvg;
+  if (!gvg.digNodes || typeof gvg.digNodes !== "object") gvg.digNodes = {};
+  if (!gvg.digs || typeof gvg.digs !== "object") gvg.digs = {};
+  const ts = Number(now) || Date.now();
+  const vkey = String(vwid);
+  let bucket = gvg.digNodes[vkey];
+  let changed = false;
+  if (!Array.isArray(bucket)) {
+    if (bucket && typeof bucket === "object") {
+      const arr = Object.keys(bucket).map(function (k) { return bucket[k]; }).filter(Boolean);
+      gvg.digNodes[vkey] = arr;
+      bucket = arr;
+      changed = true;
+    } else {
+      gvg.digNodes[vkey] = [];
+      bucket = gvg.digNodes[vkey];
+      changed = true;
+    }
+  }
+  if (!bucket.length) {
+    Object.keys(dig.nodes).forEach(function (k) {
+      const rec = dig.nodes[k];
+      if (!rec || Number(rec.vwid) !== Number(vwid)) return;
+      bucket.push({
+        nodeId: Number(rec.nodeId) || 0,
+        x: Number(rec.x) || 0,
+        y: Number(rec.y) || 0,
+        cfgId: Number(rec.cfgId) || 0,
+        status: Number(rec.status) || 0,
+        ownerRoleId: Number(rec.ownerRoleId) || 0,
+        seededAt: Number(rec.seededAt) || ts
+      });
+      changed = true;
+    });
+    bucket.sort(function (a, b) { return Number(a.nodeId) - Number(b.nodeId); });
+  }
+  if (!bucket.length) {
+    const cx = Math.round(combatFiniteNum(slg.homeX != null ? slg.homeX : slg.x, 15)) + 3;
+    const cy = Math.round(combatFiniteNum(slg.homeY != null ? slg.homeY : slg.y, 15)) + 3;
+    for (let i = 1; i <= 3; i++) {
+      const nid = Number(vwid) * 100 + i;
+      const cfg = digConfigForNode(vwid, nid, i - 1);
+      bucket.push({
+        nodeId: nid,
+        x: cx + i,
+        y: cy - i,
+        cfgId: cfg ? Number(cfg.id) : 0,
+        status: 0,
+        ownerRoleId: 0,
+        seededAt: ts
+      });
+    }
+    changed = true;
+  }
+  bucket.forEach(function (n, idx) {
+    if (!n || typeof n !== "object") return;
+    if (!(Number(n.nodeId) > 0)) {
+      n.nodeId = Number(vwid) * 100 + idx + 1;
+      changed = true;
+    }
+    if (!Number.isFinite(Number(n.x)) || !Number.isFinite(Number(n.y)) || Number(n.x) <= 0 || Number(n.y) <= 0) {
+      const cx = Math.round(combatFiniteNum(slg.homeX != null ? slg.homeX : slg.x, 15)) + 3;
+      const cy = Math.round(combatFiniteNum(slg.homeY != null ? slg.homeY : slg.y, 15)) + 3;
+      n.x = cx + idx + 1;
+      n.y = cy - (idx + 1);
+      changed = true;
+    }
+    let cfgId = Number(n.cfgId) || 0;
+    if (!(cfgId > 0) || !digConfigById(cfgId)) {
+      const cfg = digConfigForNode(vwid, n.nodeId, idx);
+      cfgId = cfg ? Number(cfg.id) : 0;
+      if (Number(n.cfgId) !== cfgId) { n.cfgId = cfgId; changed = true; }
+    }
+    const key = digNodeKey(vwid, n.nodeId);
+    const prev = dig.nodes[key];
+    const x = Number(n.x);
+    const y = Number(n.y);
+    if (!prev || Number(prev.cfgId) !== cfgId || Number(prev.x) !== x || Number(prev.y) !== y ||
+        Number(prev.status) !== (Number(n.status) || 0) || Number(prev.ownerRoleId) !== (Number(n.ownerRoleId) || 0)) {
+      dig.nodes[key] = {
+        vwid: Number(vwid) || 1,
+        nodeId: Number(n.nodeId) || 0,
+        cfgId: cfgId,
+        x: x,
+        y: y,
+        status: Number(n.status) || 0,
+        ownerRoleId: Number(n.ownerRoleId) || 0,
+        seededAt: Number(prev && prev.seededAt) || Number(n.seededAt) || ts
+      };
+      changed = true;
+    }
+  });
+  if (changed) world.save();
+  return { ws: ws, gvg: gvg, bucket: bucket, dig: dig, changed: changed };
+}
+
 function ensureChatStructure(s) {
   if (!s.chat || typeof s.chat !== "object") s.chat = { messages: [], nextId: 1, ready: false, readyAt: 0 };
   if (!Array.isArray(s.chat.messages)) s.chat.messages = [];
@@ -10403,7 +10892,7 @@ const explicit = {
     const items = [];
     if (setRow) {
       const useItem = Number(setRow.use) || 0;
-      const maps = Array.isArray(setRow.map) ? setRow.map(Number) : [];
+      const maps = Array.isArray(setRow.map) ? setRow.map.map(Number) : [];
       const okMap = !maps.length || maps.indexOf(useMap) >= 0;
       const paid = useItem > 0 ? consumeItems(s, useItem, count) : true;
       if (okMap && paid) {
@@ -10492,8 +10981,11 @@ const explicit = {
     const eggId = Number(body && body.EggId) || 0;
     const ast = activityState(s, activityId);
     const row = eggsRow(activityId);
-    const allowed = row && Array.isArray(row.choose_egg) ? row.choose_egg.map(Number) : [];
-    if (eggId > 0 && (!allowed.length || allowed.indexOf(eggId) >= 0)) {
+    const typeIds = eggsTypeRowsFor(activityId).map(function (r) { return Number(r.eggs_id); }).filter(function (id) { return id > 0; });
+    const rowAllowed = row && Array.isArray(row.choose_egg) ? row.choose_egg.map(Number) : [];
+    const allowed = rowAllowed.length ? rowAllowed : typeIds;
+    const typeOk = !typeIds.length || typeIds.indexOf(eggId) >= 0;
+    if (eggId > 0 && typeOk && (!allowed.length || allowed.indexOf(eggId) >= 0)) {
       astData(ast).chosenBeastId = eggId;
       store.save();
     }
@@ -10511,11 +11003,17 @@ const explicit = {
     const row = eggsRow(activityId);
     const items = [];
     let record = null;
-    let ok = false;
-    if (row && Number(d.chosenBeastId) > 0) {
+    const now = Date.now();
+    const chosenEgg = Number(d.chosenBeastId) || 0;
+    const typeIds = eggsTypeRowsFor(activityId).map(function (r) { return Number(r.eggs_id); }).filter(function (id) { return id > 0; });
+    const chooseAllowed = row && Array.isArray(row.choose_egg) ? row.choose_egg.map(Number) : [];
+    const eggValid = chosenEgg > 0 &&
+      (!typeIds.length || typeIds.indexOf(chosenEgg) >= 0) &&
+      (!chooseAllowed.length || chooseAllowed.indexOf(chosenEgg) >= 0);
+    if (row && eggValid) {
       const costItem = Array.isArray(row.cost_item) ? Number(row.cost_item[0]) : 0;
       const costNum = Array.isArray(row.cost_item) ? Math.max(1, Number(row.cost_item[1]) || 1) : 1;
-      const freeDay = todayKey(Date.now());
+      const freeDay = todayKey(now);
       let paid = true;
       if (d.freeDay !== freeDay) { d.freeDay = freeDay; d.freeUsed = 0; }
       if ((Number(d.freeUsed) || 0) < 1) {
@@ -10524,28 +11022,90 @@ const explicit = {
         paid = costItem > 0 ? consumeItems(s, costItem, costNum) : true;
       }
       if (paid) {
-        ok = true;
-        const rewardRows = (config.rawTable("act_eggs_tbeggsreward") || []).filter(function (r) {
-          return Number(r.activity_id) === activityId;
+        const rewardRows = eggsRewardRowsFor(activityId);
+        const nestRows = eggsNestRowsFor(activityId);
+        let nestLevel = Math.max(1, Math.round(combatFiniteNum(d.nestLevel, 1)));
+        if (nestRows.length && !nestRows.some(function (r) { return Number(r.level) === nestLevel; })) {
+          nestLevel = Number(nestRows[0].level) || 1;
+        }
+        d.nestLevel = nestLevel;
+        if (!(Number(d.nestMultiplier) > 0)) d.nestMultiplier = 1;
+        const nestRow = nestRows.find(function (r) { return Number(r.level) === nestLevel; }) || null;
+        if (!d.pityCounters || typeof d.pityCounters !== "object") d.pityCounters = {};
+        if (!d.levelHitCounts || typeof d.levelHitCounts !== "object") d.levelHitCounts = {};
+        if (!d.levelActualRewards || typeof d.levelActualRewards !== "object") d.levelActualRewards = {};
+        // 累计硬保底计数；达到 hard_pity 的档位优先命中（同时达标取最高档）。
+        let forced = null;
+        rewardRows.forEach(function (r) {
+          const pity = Math.max(0, Math.round(combatFiniteNum(r.hard_pity, 0)));
+          if (pity <= 0) return;
+          const key = String(Number(r.level) || 1);
+          d.pityCounters[key] = Math.max(0, Math.round(combatFiniteNum(d.pityCounters[key], 0))) + 1;
+          if (d.pityCounters[key] >= pity) {
+            if (!forced || Number(r.level) > Number(forced.level)) forced = r;
+          }
         });
-        const hit = pickWeighted(rewardRows, function (r) { return 1; });
-        if (hit) addRewardPairs(s, hit.reward_id || [], items);
-        d.totalHatchCount = (Number(d.totalHatchCount) || 0) + 1;
-        d.points = (Number(d.points) || 0) + 10;
-        d.dailyPoints = (Number(d.dailyPoints) || 0) + 10;
-        d.basketCount = (Number(d.basketCount) || 0) + 1;
-        if (!Array.isArray(d.grid)) d.grid = [];
-        d.grid.push(Number(d.chosenBeastId));
-        record = {
-          FilledEggs: [Number(d.chosenBeastId)],
-          FilledPositions: [Math.max(0, d.grid.length - 1)],
-          DestinyHitCount: 0,
-          DestinyRewards: [],
-          Steps: [],
-          TotalRewards: items,
-          TimestampMs: Date.now()
-        };
-        store.save();
+        const hit = forced || pickWeighted(rewardRows, function (r) {
+          return eggsRewardWeight(r, nestRow, nestLevel);
+        }) || rewardRows[0] || null;
+        if (hit) {
+          const hitLevel = Math.max(1, Math.round(combatFiniteNum(hit.level, 1)));
+          rewardRows.forEach(function (r) {
+            const pity = Math.max(0, Math.round(combatFiniteNum(r.hard_pity, 0)));
+            if (pity > 0 && Number(r.level) <= hitLevel) d.pityCounters[String(Number(r.level) || 1)] = 0;
+          });
+          const hitKey = String(hitLevel);
+          d.levelHitCounts[hitKey] = Math.max(0, Math.round(combatFiniteNum(d.levelHitCounts[hitKey], 0))) + 1;
+          addRewardPairs(s, hit.reward_id || [], items);
+          if (items.length) {
+            const prevList = Array.isArray(d.levelActualRewards[hitKey]) ? d.levelActualRewards[hitKey].slice(-49) : [];
+            items.forEach(function (it) { prevList.push({ ItemId: it.ItemId, ItemNum: it.ItemNum }); });
+            d.levelActualRewards[hitKey] = prevList.slice(-100);
+          }
+          d.totalHatchCount = Math.max(0, Math.round(combatFiniteNum(d.totalHatchCount, 0))) + 1;
+          d.points = Math.max(0, Math.round(combatFiniteNum(d.points, 0))) + 10;
+          d.dailyPoints = Math.max(0, Math.round(combatFiniteNum(d.dailyPoints, 0))) + 10;
+          d.basketCount = Math.max(0, Math.round(combatFiniteNum(d.basketCount, 0))) + 1;
+          if (!Array.isArray(d.grid)) d.grid = [];
+          d.grid.push(chosenEgg);
+          // 灵巢进阶：按 level_times + level_times_increase 累计次数，达标后按
+          // level_up_random[1] 的百分比概率升阶，并同步 nestMultiplier。
+          if (nestRows.length) {
+            if (nestLevel < Number(nestRows[nestRows.length - 1].level)) {
+              d.nestHatchCount = Math.max(0, Math.round(combatFiniteNum(d.nestHatchCount, 0))) + 1;
+              const need = Math.max(1, Math.round(combatFiniteNum(nestRow && nestRow.level_times, 1) +
+                combatFiniteNum(nestRow && nestRow.level_times_increase, 0)));
+              if (d.nestHatchCount >= need) {
+                const rnd = nestRow && Array.isArray(nestRow.level_up_random) ? nestRow.level_up_random : [0, 100];
+                const upChance = Math.max(0, Math.min(100, combatFiniteNum(rnd[1], 100)));
+                if (upChance >= 100 || Math.random() * 100 < upChance) {
+                  const nextRow = nestRows.find(function (r) { return Number(r.level) === nestLevel + 1; });
+                  if (nextRow) {
+                    nestLevel = Number(nextRow.level) || nestLevel;
+                    d.nestLevel = nestLevel;
+                  }
+                }
+                d.nestHatchCount = 0;
+              }
+            } else {
+              d.nestHatchCount = Math.max(0, Math.round(combatFiniteNum(d.nestHatchCount, 0))) + 1;
+            }
+            const curNest = nestRows.find(function (r) { return Number(r.level) === nestLevel; }) || nestRows[0];
+            d.nestLevel = nestLevel;
+            d.nestMultiplier = Math.max(1, Math.round(combatFiniteNum(curNest && curNest.level_times, 1) +
+              combatFiniteNum(curNest && curNest.level_times_increase, 0)));
+          }
+          record = {
+            FilledEggs: [chosenEgg],
+            FilledPositions: [Math.max(0, d.grid.length - 1)],
+            DestinyHitCount: hitLevel >= 3 ? 1 : 0,
+            DestinyRewards: hitLevel >= 3 ? items.map(function (it) { return { ItemId: it.ItemId, ItemNum: it.ItemNum }; }) : [],
+            Steps: [],
+            TotalRewards: items,
+            TimestampMs: now
+          };
+          store.save();
+        }
       }
     }
     const out = [{
@@ -11367,27 +11927,47 @@ const explicit = {
     const now = Date.now();
     const out = advanceArmies(s, now);
     const date = new Date(now);
-    const hour = date.getHours();
-    // slg_free_energy: 120 energy at 12:00 and 18:00. The most recent slot is
-    // claimable once; the response always reports the next slot.
-    let slotStart;
-    if (hour >= 18) slotStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 18, 0, 0, 0).getTime();
-    else if (hour >= 12) slotStart = new Date(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0, 0).getTime();
-    else slotStart = new Date(date.getFullYear(), date.getMonth(), date.getDate() - 1, 18, 0, 0, 0).getTime();
-    const slotKey = String(slotStart);
+    // slg_free_energy 配置为 [[hour, amount], ...]（默认 [12,120] / [18,120]）。
+    // 最近一个已过去的时段可领一次，响应始终返回下一个时段。
+    const sched = (Array.isArray(SLG_TUNING.freeEnergySchedule) && SLG_TUNING.freeEnergySchedule.length)
+      ? SLG_TUNING.freeEnergySchedule
+      : [{ hour: 12, amount: 120 }, { hour: 18, amount: 120 }];
+    let lastSlot = null;
+    let lastAmount = 0;
+    let nextSlot = null;
+    sched.forEach(function (slot) {
+      const hour = Math.max(0, Math.min(23, Math.round(combatFiniteNum(slot && slot.hour, 0))));
+      const amount = Math.max(1, Math.round(combatFiniteNum(slot && slot.amount, SLG_TUNING.freeEnergy)));
+      const t = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour, 0, 0, 0).getTime();
+      if (t <= now) {
+        lastSlot = t;
+        lastAmount = amount;
+      } else if (nextSlot === null) {
+        nextSlot = t;
+      }
+    });
+    if (lastSlot === null) {
+      const last = sched[sched.length - 1] || { hour: 18, amount: 120 };
+      const hour = Math.max(0, Math.min(23, Math.round(combatFiniteNum(last.hour, 18))));
+      lastSlot = new Date(date.getFullYear(), date.getMonth(), date.getDate() - 1, hour, 0, 0, 0).getTime();
+      lastAmount = Math.max(1, Math.round(combatFiniteNum(last.amount, SLG_TUNING.freeEnergy)));
+    }
+    if (nextSlot === null) {
+      const first = sched[0] || { hour: 12, amount: 120 };
+      const hour = Math.max(0, Math.min(23, Math.round(combatFiniteNum(first.hour, 12))));
+      nextSlot = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, hour, 0, 0, 0).getTime();
+    }
+    const slotKey = String(lastSlot);
     if (!slg.freeEnergyClaimed[slotKey] && energyCount(s) < SLG_TUNING.energyMax) {
-      const add = Math.min(SLG_TUNING.freeEnergy, SLG_TUNING.energyMax - energyCount(s));
+      const add = Math.min(lastAmount, SLG_TUNING.energyMax - energyCount(s));
       if (add > 0) {
         addItem(s, SLG_TUNING.energyItemId, add);
         slg.freeEnergyClaimed[slotKey] = true;
         out.push(itemListPush(s));
       }
     }
-    const next = hour >= 18
-      ? new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1, 12, 0, 0, 0).getTime()
-      : new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour >= 12 ? 18 : 12, 0, 0, 0).getTime();
     store.save();
-    out.push({ name: "SCClaimSlgFreeEnergyResp", obj: { NextFreeEnergyClaimTime: next } });
+    out.push({ name: "SCClaimSlgFreeEnergyResp", obj: { NextFreeEnergyClaimTime: nextSlot } });
     return out;
   },
 
@@ -12064,12 +12644,14 @@ const explicit = {
     const s = store.get();
     const targetId = Number(body && body.RoleId) || 0;
     const sArena = s.arena || (s.arena = { score: 1000, rank: 1, attacks: 5, wins: 0 });
-    const today = todayKey(Date.now());
+    const now = Date.now();
+    const today = todayKey(now);
     if (sArena.attacksDay !== today) {
       sArena.attacksDay = today;
       sArena.attacks = 5;
     }
     if (!Number.isFinite(Number(sArena.attacks))) sArena.attacks = 5;
+    if (!Number.isFinite(Number(sArena.score))) sArena.score = 1000;
     const index = ARENA_BOTS.findIndex(function (b) { return b.roleId === targetId; });
     const attackerBefore = arenaSelfObj(s);
     if (index < 0) {
@@ -12084,33 +12666,80 @@ const explicit = {
         }
       }];
     }
-    const defender = arenaBotObj(s, ARENA_BOTS[index], index);
+    const bot = ARENA_BOTS[index];
+    const defenderBefore = arenaBotObj(s, bot, index);
     if ((Number(sArena.attacks) || 0) <= 0) {
       return [{
         name: "SCArenaAttackResp",
         obj: {
           Attacker: attackerBefore,
-          Defender: defender,
+          Defender: defenderBefore,
           AttackerScoreChange: 0,
           DefenderScoreChange: 0,
           BattleReport: ""
         }
       }];
     }
-    sArena.attacks = Number(sArena.attacks) - 1;
-    sArena.score = (sArena.score || 1000) + 10;
-    sArena.wins = (sArena.wins || 0) + 1;
+    // 真实战力对比：默认初始玩家（约 2230）可战胜低战力首名对手，
+    // 高战力对手（5200/12800）进入败局扣分分支。
+    const attackerPower = Math.max(1, Math.round(playerCombatScore(s)));
+    const defenderPower = Math.max(1, Math.round(combatFiniteNum(bot.power, 1000)));
+    const win = attackerPower >= defenderPower;
+    const attackerScoreBefore = Math.max(0, Math.round(combatFiniteNum(sArena.score, 1000)));
+    const defenderScoreBefore = Math.max(0, Math.round(combatFiniteNum(defenderBefore.Score, 0)));
+    let attackerDelta = win ? 10 : -5;
+    if (attackerScoreBefore + attackerDelta < 0) attackerDelta = -attackerScoreBefore;
+    const defenderDelta = win ? -Math.min(10, defenderScoreBefore) : 5;
+    sArena.attacks = Math.max(0, (Number(sArena.attacks) || 0) - 1);
+    sArena.score = Math.max(0, attackerScoreBefore + attackerDelta);
+    if (win) sArena.wins = Math.max(0, Math.round(combatFiniteNum(sArena.wins, 0))) + 1;
+    else sArena.losses = Math.max(0, Math.round(combatFiniteNum(sArena.losses, 0))) + 1;
     bumpCounter(s, "arenaBattles", 1);
     const changed = evaluateTasks(s);
+    const attackerAfter = arenaSelfObj(s);
+    const defenderAfter = Object.assign({}, defenderBefore, {
+      Score: Math.max(0, defenderScoreBefore + defenderDelta)
+    });
+    const report = {
+      Version: 1,
+      Mode: "ClassicArena",
+      TimestampMs: now,
+      Result: win ? "Win" : "Lose",
+      Winner: win ? "Attacker" : "Defender",
+      Attacker: {
+        RoleId: Number(s.player.roleId) || 0,
+        Name: s.player.name || "",
+        Power: attackerPower,
+        ScoreBefore: attackerScoreBefore,
+        ScoreAfter: Number(attackerAfter.Score) || 0
+      },
+      Defender: {
+        RoleId: bot.roleId,
+        Name: bot.name || "",
+        Power: defenderPower,
+        ScoreBefore: defenderScoreBefore,
+        ScoreAfter: Number(defenderAfter.Score) || 0
+      },
+      AttackerScoreChange: attackerDelta,
+      DefenderScoreChange: defenderDelta,
+      Rounds: [{
+        Round: 1,
+        AttackerPower: attackerPower,
+        DefenderPower: defenderPower,
+        Winner: win ? "Attacker" : "Defender"
+      }]
+    };
+    let battleReport = "";
+    try { battleReport = JSON.stringify(report); } catch (e) { battleReport = ""; }
     store.save();
     const out = [{
       name: "SCArenaAttackResp",
       obj: {
-        Attacker: attackerBefore,
-        Defender: defender,
-        AttackerScoreChange: 10,
-        DefenderScoreChange: -10,
-        BattleReport: ""
+        Attacker: attackerAfter,
+        Defender: defenderAfter,
+        AttackerScoreChange: attackerDelta,
+        DefenderScoreChange: defenderDelta,
+        BattleReport: battleReport
       }
     }];
     const push = taskChangedPush(s, changed);
@@ -13688,21 +14317,20 @@ const explicit = {
   CSGvgQueryDigValidReq: function (ctx, body) {
     const s = store.get();
     const vwid = Number(body && body.Vwid) || Number((s.slg && s.slg.worldId) || 1);
-    const ws = world.data().gvg;
-    if (!ws.digNodes[String(vwid)]) {
-      const cx = Number((s.slg && s.slg.homeX) || 15) + 3;
-      const cy = Number((s.slg && s.slg.homeY) || 15) + 3;
-      ws.digNodes[String(vwid)] = [1, 2, 3].map(function (i) {
-        return { nodeId: vwid * 100 + i, x: cx + i, y: cy - i, status: 0, ownerRoleId: 0 };
-      });
-      world.save();
-    }
+    const state = digEnsureNodesForState(s, vwid, Date.now());
+    if (state.changed) store.save();
     return [{
       name: "SCGvgQueryDigValidResp",
       obj: {
         Vwid: vwid,
-        InfoList: ws.digNodes[String(vwid)].map(function (n) {
-          return { NodeId: n.nodeId, PosX: n.x, PosY: n.y, Status: Number(n.status) || 0, OwnerRoleId: Number(n.ownerRoleId) || 0 };
+        InfoList: state.bucket.map(function (n) {
+          return {
+            NodeId: Number(n.nodeId) || 0,
+            PosX: Number(n.x) || 0,
+            PosY: Number(n.y) || 0,
+            Status: Number(n.status) || 0,
+            OwnerRoleId: Number(n.ownerRoleId) || 0
+          };
         })
       }
     }];
@@ -13712,20 +14340,64 @@ const explicit = {
     const s = store.get();
     const vwid = Number(body && body.Vwid) || Number((s.slg && s.slg.worldId) || 1);
     const nodeId = Number(body && body.DigNodeId) || (vwid * 100 + 1);
+    const state = digEnsureNodesForState(s, vwid, Date.now());
+    const node = digFindWorldNodeInGvg(state.gvg, vwid, nodeId);
+    if (!node) {
+      return [{
+        name: "SCGvgQueryDigRewardInfoResp",
+        obj: {
+          DigNodeId: nodeId,
+          NodePosX: 0,
+          NodePosY: 0,
+          RewardItems: [],
+          RewardPlayerInfos: [],
+          CostTimeInfos: [],
+          AllRewardRateList: [],
+          OwnerInfo: roleSimpleStruct(s, true),
+          IsExist: false,
+          RandRewardDict: {},
+          TotalRewardCount: 0
+        }
+      }];
+    }
+    const cfg = digConfigById(node.cfgId) || digConfigForNode(vwid, nodeId, Math.max(0, (Number(nodeId) % 100) - 1));
+    const rewardItems = config.pairsToItems(digRewardPairsFor(cfg));
+    const key = digNodeKey(vwid, nodeId);
+    const dig = state.dig;
+    const existing = dig.nodes[key] || {};
+    const x = Number(node.x) || 0;
+    const y = Number(node.y) || 0;
+    const cfgId = cfg ? Number(cfg.id) : 0;
+    if (Number(existing.cfgId) !== cfgId || Number(existing.x) !== x || Number(existing.y) !== y) {
+      dig.nodes[key] = Object.assign({}, existing, {
+        vwid: Number(vwid) || 1,
+        nodeId: Number(nodeId) || 0,
+        cfgId: cfgId,
+        x: x,
+        y: y,
+        status: Number(node.status) || 0,
+        ownerRoleId: Number(node.ownerRoleId) || 0,
+        seededAt: Number(existing.seededAt) || Number(node.seededAt) || Date.now()
+      });
+      store.save();
+    } else if (state.changed) {
+      store.save();
+    }
+    const rate = rewardItems.length ? 100 : 0;
     return [{
       name: "SCGvgQueryDigRewardInfoResp",
       obj: {
         DigNodeId: nodeId,
-        NodePosX: 18,
-        NodePosY: 18,
-        RewardItems: [{ ItemId: 80007, ItemNum: 500 }, { ItemId: 3, ItemNum: 2000 }],
+        NodePosX: x,
+        NodePosY: y,
+        RewardItems: rewardItems,
         RewardPlayerInfos: [],
         CostTimeInfos: [],
-        AllRewardRateList: [100],
+        AllRewardRateList: rewardItems.length ? [rate] : [],
         OwnerInfo: roleSimpleStruct(s, true),
         IsExist: true,
         RandRewardDict: {},
-        TotalRewardCount: 2
+        TotalRewardCount: rewardItems.length
       }
     }];
   },
@@ -13734,21 +14406,58 @@ const explicit = {
     const s = store.get();
     const vwid = Number(body && body.Vwid) || Number((s.slg && s.slg.worldId) || 1);
     const nodeId = Number(body && body.DigNodeId) || (vwid * 100 + 1);
-    const ws = world.data().gvg;
+    const state = digEnsureNodesForState(s, vwid, Date.now());
+    const gvg = state.gvg;
+    const dig = state.dig;
     const rid = String(s.player.roleId);
-    if (!ws.digs[rid] || typeof ws.digs[rid] !== "object") ws.digs[rid] = { rewarded: [] };
-    if (!Array.isArray(ws.digs[rid].rewarded)) ws.digs[rid].rewarded = [];
-    const key = vwid + ":" + nodeId;
+    if (!gvg.digs[rid] || typeof gvg.digs[rid] !== "object") gvg.digs[rid] = { rewarded: [] };
+    if (!Array.isArray(gvg.digs[rid].rewarded)) gvg.digs[rid].rewarded = [];
+    const key = digNodeKey(vwid, nodeId);
+    const node = digFindWorldNodeInGvg(gvg, vwid, nodeId);
     const items = [];
-    let result = 1;
-    if (ws.digs[rid].rewarded.indexOf(key) < 0) {
-      addRewardPairs(s, [[80007, 500], [3, 2000]], items);
-      ws.digs[rid].rewarded.push(key);
-      result = 0;
-      world.save();
-      store.save();
+    let result = 2;
+    let rewardRate = 0;
+    if (node) {
+      const already = !!dig.claimed[key] || gvg.digs[rid].rewarded.indexOf(key) >= 0;
+      if (already) {
+        result = 1;
+      } else {
+        const cfg = digConfigById(node.cfgId) || digConfigForNode(vwid, nodeId, Math.max(0, (Number(nodeId) % 100) - 1));
+        const rewardItems = config.pairsToItems(digRewardPairsFor(cfg));
+        rewardItems.forEach(function (it) {
+          addItem(s, it.ItemId, it.ItemNum);
+          items.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+        });
+        if (items.length) {
+          const now = Date.now();
+          dig.claimed[key] = {
+            vwid: Number(vwid) || 1,
+            nodeId: Number(nodeId) || 0,
+            cfgId: cfg ? Number(cfg.id) : 0,
+            claimedAt: now,
+            rewardItems: items.map(function (it) { return { ItemId: it.ItemId, ItemNum: it.ItemNum }; })
+          };
+          gvg.digs[rid].rewarded.push(key);
+          node.status = 1;
+          node.ownerRoleId = Number(s.player.roleId) || 0;
+          if (dig.nodes[key]) {
+            dig.nodes[key].status = 1;
+            dig.nodes[key].ownerRoleId = node.ownerRoleId;
+          }
+          result = 0;
+          rewardRate = 100;
+          world.save();
+          store.save();
+        } else {
+          result = 2;
+        }
+      }
     }
-    const out = [{ name: "SCGvgDigGainRewardResp", obj: { Result: result, RewardItems: items, RewardRate: 100 } }];
+    if (result !== 0 && state.changed) store.save();
+    const out = [{
+      name: "SCGvgDigGainRewardResp",
+      obj: { Result: result, RewardItems: items, RewardRate: rewardRate }
+    }];
     if (items.length) out.push(itemListPush(s));
     return out;
   },
@@ -20555,12 +21264,6 @@ const explicitResponseNames = {
   CSSelectProfessionReq: "CSSelectProfessionResp",
   CSFairySleepwalkGroupReq: "SCFairySleepwalkGroupResp",
   CSFinalSeasonPreActServerVolUpdateReq: "SCFinalSeasonPreActServerVolResp",
-  CSSeasonServerTransferAcceptInviteReq: "SCSeasonServerTransferListForNormalResp",
-  CSSeasonServerTransferRejectInviteReq: "SCSeasonServerTransferListForNormalResp",
-  CSSeasonServerTransferSendApplyReq: "SCSeasonServerTransferListForNormalResp",
-  CSSeasonServerTransferInviteReq: "SCSeasonServerTransferListForPresidentResp",
-  CSSeasonServerTransferDealApplyReq: "SCSeasonServerTransferListForPresidentResp",
-  CSSeasonServerTransferSetConditionReq: "SCSeasonServerTransferMainInfoResp",
   CSQueryGuildWeekBossAttackRecordsReq: "SCQueryGuildWeekBossAttackRecordResp",
   CSThankGuildFairyBoatGuardReq: "SCQueryGuildFairyBoatResp",
   CSAssignGuildFairyBoatGuardReq: "SCQueryGuildFairyBoatDetailResp",
@@ -20894,5 +21597,9 @@ module.exports = {
   NONCE,
   buildDiscipleFromConfig,
   discipleConfigById,
-  apprenticeObj
+  apprenticeObj,
+  SLG_TUNING,
+  isSwitchOpen,
+  unlockConditionDesc,
+  playerCombatScore
 };

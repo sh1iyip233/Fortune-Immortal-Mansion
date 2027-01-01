@@ -7,12 +7,25 @@
  * Usage: node test_activity_minigames.js
  */
 
+// Batch D: 未显式传入 ZH_DATA_DIR 时自动隔离到系统临时目录，避免污染 server/data/。
+if (!process.env.ZH_DATA_DIR) {
+  const __isoFs = require("fs");
+  const __isoOs = require("os");
+  const __isoPath = require("path");
+  const __isoDir = __isoPath.join(__isoOs.tmpdir(), "zh-activity-test-" + process.pid + "-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36));
+  process.env.ZH_DATA_DIR = __isoDir;
+  process.on("exit", function () {
+    try { __isoFs.rmSync(__isoDir, { recursive: true, force: true }); } catch (e) {}
+  });
+}
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
 const fs = require("fs");
 const world = require("./lib/world_state");
 const cifuModule = require("./lib/activity_cifu");
+const config = require("./lib/config");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -1093,6 +1106,89 @@ store.runWithSave(saveKey, function () {
   });
   log("真实行为埋点路径：建筑/炼丹/弟子冷却加速(按道具面值 1015=60000ms)、灵玉加速不计入 8310012、创建仙门灵玉、互助存档持久化、妖王跨阈值推送 均通过");
 
+  // ================= 12) 灵蛋（活动 416，act_type 91）：选蛋/孵化/蛋篮领奖 =================
+  s.items["1000420"] = 100;
+  delete s.activities["416"];
+  let er = call("CSActEggsChooseEggReq", { ActivityId: 416, EggId: 10001 });
+  assert(er[0].name === "SCActEggsChooseEggResp" && Number(first(er).EggId) === 10001, "eggs choose egg response");
+  assert(Number(s.activities["416"].data.chosenBeastId) === 10001, "eggs chosen beast id persisted");
+  const eggCostRow = config.rawTable("act_eggs_tbacteggs").find(function (x) { return Number(x.activity_id) === 416; });
+  const eggCostNum = Math.max(1, Number(eggCostRow.cost_item[1]) || 10);
+  const eggInvBefore = Number(s.items["1000420"]);
+  er = withRandom([0, 0, 0, 0, 0], function () { return call("CSActEggsHatchOneReq", { ActivityId: 416 }); });
+  assert(er[0].name === "SCActEggsHatchOneResp", "eggs hatch response name");
+  const eggHatch = first(er);
+  assert(eggHatch.Record && Array.isArray(eggHatch.Record.FilledEggs) && eggHatch.Record.FilledEggs.length === 1, "eggs hatch returns filled egg record");
+  assert(Number(s.activities["416"].data.totalHatchCount) === 1 && Number(s.activities["416"].data.basketCount) === 1, "eggs first hatch increments hatch count and basket");
+  assert(Number(s.activities["416"].data.points) >= 10 && Number(s.activities["416"].data.freeUsed) === 1, "eggs first hatch grants points and uses daily free quota");
+  assert(Number(s.items["1000420"]) >= eggInvBefore, "eggs first daily free hatch must not consume paid cost");
+  // 当日免费次数用尽后：付费材料不足时孵化被拒绝，不扣材料也不增加蛋篮
+  const eggSpentBefore = Number((s.counters.itemSpent || {})["1000420"]) || 0;
+  s.items["1000420"] = eggCostNum - 1;
+  er = call("CSActEggsHatchOneReq", { ActivityId: 416 });
+  assert(!(first(er).Record && Array.isArray(first(er).Record.FilledEggs) && first(er).Record.FilledEggs.length), "eggs paid hatch insufficient cost rejected");
+  assert(Number(s.activities["416"].data.basketCount) === 1 && Number(s.activities["416"].data.totalHatchCount) === 1 && Number(s.items["1000420"]) === eggCostNum - 1, "eggs rejected paid hatch leaves state and cost untouched");
+  assert((Number((s.counters.itemSpent || {})["1000420"]) || 0) === eggSpentBefore, "eggs rejected paid hatch does not record item spend");
+  // 材料足够时第二次孵化扣除配置 cost_item（硬保底/档位奖励另行到账）
+  s.items["1000420"] = eggCostNum;
+  er = withRandom([0, 0, 0, 0, 0], function () { return call("CSActEggsHatchOneReq", { ActivityId: 416 }); });
+  assert(Number(s.activities["416"].data.basketCount) === 2 && Number(s.activities["416"].data.totalHatchCount) === 2, "eggs second hatch increments basket to 2");
+  assert((Number((s.counters.itemSpent || {})["1000420"]) || 0) === eggSpentBefore + eggCostNum, "eggs paid hatch consumes configured cost item");
+  assert(Number(s.items["1000420"]) > 0, "eggs paid hatch grants configured reward items");
+  // 蛋篮领奖：合并发放并在背包到账，清空 basketCount；重复领取拒绝
+  const eggBeforeBasket = Number(s.items["1000420"]) || 0;
+  er = call("CSActEggsCollectBasketReq", { ActivityId: 416 });
+  let basketResp = er.find(function (x) { return x.name === "SCActEggsCollectBasketResp"; });
+  assert(basketResp && (basketResp.obj.Rewards || []).length >= 1, "eggs collect basket grants rewards");
+  assert(er.some(function (x) { return x.name === "SCItemListResp"; }), "eggs collect basket pushes item list");
+  assert(Number(s.activities["416"].data.basketCount) === 0, "eggs collect basket clears basket count");
+  const eggAfterBasket = Number(s.items["1000420"]) || 0;
+  assert(eggAfterBasket > eggBeforeBasket, "eggs basket reward added to inventory: " + eggBeforeBasket + " -> " + eggAfterBasket);
+  er = call("CSActEggsCollectBasketReq", { ActivityId: 416 });
+  basketResp = er.find(function (x) { return x.name === "SCActEggsCollectBasketResp"; });
+  assert(basketResp && (basketResp.obj.Rewards || []).length === 0 && Number(s.items["1000420"]) === eggAfterBasket, "eggs collect basket duplicate rejected");
+  log("灵蛋：选蛋/每日免费与付费孵化扣费/蛋篮合并发奖并清空/重复领取拒绝");
+
+  // ================= 13) 探宝（活动 346，act_type 74）：任务未达拒绝/达标领取/去重 =================
+  s.items["1000011"] = 200;
+  delete s.activities["346"];
+  const tanbaoRows = config.rawTable("acttanbao_tbtanbaotask");
+  const tanbaoTask1 = tanbaoRows.find(function (x) { return Number(x.act_id) === 346 && Number(x.id) === 1; });
+  const tanbaoTask2 = tanbaoRows.find(function (x) { return Number(x.act_id) === 346 && Number(x.id) === 2; });
+  const tanbaoNeed1 = Number(tanbaoTask1.cost_item[0][1]);
+  const tanbaoNeed2 = Number(tanbaoTask2.cost_item[0][1]);
+  // 未完成（进度 0）时领取任务 1 被拒绝
+  const tbInv0 = Number(s.items["1000011"]);
+  let tr = call("CSActTanBaoTakeTaskReward", { ActivityId: 346, CfgIds: [1] });
+  assert(tr[0].name === "SCActTanBaoTakeTaskReward", "tanbao task reward response name");
+  assert((s.activities["346"].rewarded || []).indexOf(1) < 0, "tanbao incomplete task 1 rejected");
+  assert(!tr.some(function (x) { return x.name === "SCItemListResp"; }) && Number(s.items["1000011"]) === tbInv0, "tanbao incomplete task grants no items");
+  // 开箱累积探宝进度（costItemCnt）直至达到任务 1 门槛
+  let tbGuards = 0;
+  while (Number(s.activities["346"].data.costItemCnt || 0) < tanbaoNeed1 && tbGuards++ < 30) {
+    call("CSActTanBaoOpenBox1", { ActivityId: 346, BoxIdx: 1 });
+  }
+  assert(Number(s.activities["346"].data.costItemCnt) >= tanbaoNeed1, "tanbao open boxes accumulates progress to task 1 threshold: " + s.activities["346"].data.costItemCnt);
+  assert(Number(s.activities["346"].data.totalOpenCnt) === tbGuards && Number(s.items["1000011"]) < tbInv0, "tanbao open consumes items and counts opens");
+  // 未达到更高门槛的任务 2 仍被拒绝
+  if (Number(s.activities["346"].data.costItemCnt) < tanbaoNeed2) {
+    tr = call("CSActTanBaoTakeTaskReward", { ActivityId: 346, CfgIds: [2] });
+    assert((s.activities["346"].rewarded || []).indexOf(2) < 0 && !tr.some(function (x) { return x.name === "SCItemListResp"; }), "tanbao higher-threshold task 2 still rejected");
+  }
+  // 达标后领取任务 1 成功，发奖并落盘；重复领取去重
+  const tbInvBeforeClaim = Number(s.items["1000011"]);
+  const tbItem1016Before = Number(s.items["1016"]) || 0;
+  tr = call("CSActTanBaoTakeTaskReward", { ActivityId: 346, CfgIds: [1] });
+  assert(tr.some(function (x) { return x.name === "SCItemListResp"; }), "tanbao completed task 1 claim pushes item list");
+  assert((s.activities["346"].rewarded || []).indexOf(1) >= 0, "tanbao completed task 1 marked rewarded");
+  assert(Number(s.items["1016"]) === tbItem1016Before + 1 && Number(s.items["1000011"]) === tbInvBeforeClaim + 5, "tanbao task 1 rewards granted per config");
+  tr = call("CSActTanBaoTakeTaskReward", { ActivityId: 346, CfgIds: [1] });
+  assert(!tr.some(function (x) { return x.name === "SCItemListResp"; }) && Number(s.items["1016"]) === tbItem1016Before + 1, "tanbao duplicate task claim deduped");
+  // 非法任务 ID 拒绝
+  tr = call("CSActTanBaoTakeTaskReward", { ActivityId: 346, CfgIds: [999999] });
+  assert((s.activities["346"].rewarded || []).indexOf(999999) < 0 && !tr.some(function (x) { return x.name === "SCItemListResp"; }), "tanbao invalid task id rejected");
+  log("探宝：未达门槛拒绝/开箱累积进度/达标领取发奖/重复与非法任务拒绝");
+
   // 目标协议覆盖率审计：所有本次补齐的协议 + 已实现的世界树/天南/精卫入口
   // 必须显式派发，且本次测试实际调用了所有新增协议。
   const REQUIRED = [
@@ -1110,7 +1206,9 @@ store.runWithSave(saveKey, function () {
     "CSSpiritPoolAnonymousReq", "CSSpiritPoolAnonymousNewReq",
     "CSSpiritPoolGetBlessingReq", "CSSpiritPoolGetBlessingNewReq", "CSSpiritPoolGetPayRecordReq",
     "CSSendBlessReq", "CSBlessingTakeNewReq", "CSBlessingTakeBatchNewReq",
-    "CSBlessingToLotusReq", "CSBlessingToLotusBatchReq", "CSGetLotusReq", "CSGetBlessRecordsReq"
+    "CSBlessingToLotusReq", "CSBlessingToLotusBatchReq", "CSGetLotusReq", "CSGetBlessRecordsReq",
+    "CSActEggsChooseEggReq", "CSActEggsHatchOneReq", "CSActEggsCollectBasketReq",
+    "CSActTanBaoOpenBox1", "CSActTanBaoTakeTaskReward"
   ];
   const ALREADY_IMPLEMENTED = [
     "CSQueryCurrentWorldTreeInfoReq", "CSWorldTreeDonateReq", "CSQueryWorldTreeDonateRankReq",

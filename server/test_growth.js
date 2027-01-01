@@ -9,6 +9,18 @@
  * Usage: node test_growth.js
  */
 
+// Batch D: 未显式传入 ZH_DATA_DIR 时自动隔离到系统临时目录，避免污染 server/data/。
+if (!process.env.ZH_DATA_DIR) {
+  const __isoFs = require("fs");
+  const __isoOs = require("os");
+  const __isoPath = require("path");
+  const __isoDir = __isoPath.join(__isoOs.tmpdir(), "zh-growth-test-" + process.pid + "-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36));
+  process.env.ZH_DATA_DIR = __isoDir;
+  process.on("exit", function () {
+    try { __isoFs.rmSync(__isoDir, { recursive: true, force: true }); } catch (e) {}
+  });
+}
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
@@ -60,6 +72,7 @@ store.runWithSave(saveKey, function () {
   ];
 
   function call(name, body) {
+    assert(handlers.isExplicit(name), name + " is not explicitly dispatched");
     const responses = handlers.handle(ctx, { name: name, body: body || {} });
     assert(Array.isArray(responses) && responses.length > 0, name + " returned no responses (explicit=" + handlers.isExplicit(name) + ")");
     responses.forEach(function (r) {
@@ -1196,6 +1209,8 @@ store.runWithSave(saveKey, function () {
   log("皮肤/激活/佩戴/特效/点赞/博物馆");
 
   // ---- 古宝与古宝图鉴 ----
+  // 前置仙友梦游/抽卡随机奖池可能抽到 8210xx 古宝并通过 auto_type=3 自动激活，先重置古宝状态避免偶发 OldStarLv=1。
+  s.treasureData = { list: {}, books: {} };
   s.items["841001"] = 1000; s.items["841002"] = 1000; s.items["841003"] = 0;
   s.items["842001"] = 0; s.items["800000"] = 10;
   // 负向：碎片不足不可激活
@@ -1286,6 +1301,171 @@ store.runWithSave(saveKey, function () {
   r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1401 });
   assert(Number(first(r).ChuanChengId) === 1303, "chuan cheng skip-level 1401 must reject");
   log("传承展示/升级/越级拒绝/扣材料");
+
+  // ---- Batch D: 仙友装备穿脱/锻造/升星、宠物 5 协议、宗门威望/峰主 ----
+  // 1) 仙友装备穿脱与同部位替换
+  const equipFairyCfg = Number(fairyId);
+  s.gears = (s.gears || []).filter(function (g) { return Number(g.uid) !== 9301 && Number(g.uid) !== 9302; });
+  s.gears.push({ uid: 9301, cfgId: 700501, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
+  s.gears.push({ uid: 9302, cfgId: 700501, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
+  const eqGear1 = s.gears.find(function (g) { return Number(g.uid) === 9301; });
+  const eqGear2 = s.gears.find(function (g) { return Number(g.uid) === 9302; });
+  // 非法仙友/装备不生效
+  r = call("CSFairyPutOnGear", { FairyCfgId: 999999, GearUid: 9301 });
+  assert(Number(eqGear1.fairyCfgId) === 0, "put on gear with unknown fairy must not equip");
+  r = call("CSFairyPutOnGear", { FairyCfgId: equipFairyCfg, GearUid: 9301 });
+  assert(find(r, "SCFairyPutOnGear") && Number(eqGear1.fairyCfgId) === equipFairyCfg, "fairy put on gear equips");
+  const putOnQuery = find(r, "SCFairyQuery");
+  assert(putOnQuery && (putOnQuery.obj.Fairies || []).some(function (f) {
+    return Number(f.CfgId) === equipFairyCfg && (f.Gears || []).some(function (g) { return Number(g.Uid) === 9301; });
+  }), "fairy query reflects equipped gear after put on");
+  // 同部位替换：穿戴 9302 后 9301 自动卸下
+  r = call("CSFairyPutOnGear", { FairyCfgId: equipFairyCfg, GearUid: 9302 });
+  assert(Number(eqGear2.fairyCfgId) === equipFairyCfg && Number(eqGear1.fairyCfgId) === 0, "same-slot gear replaces previous and unequips old");
+  // 卸下
+  r = call("CSFairyTakeOffGear", { GearUid: 9302 });
+  assert(find(r, "SCFairyTakeOffGear") && Number(eqGear2.fairyCfgId) === 0, "fairy take off gear unequips");
+  call("CSFairyPutOnGear", { FairyCfgId: equipFairyCfg, GearUid: 9301 });
+  // 2) 装备锻造（700501 -> forgeGroup 1501：star0 stage0 -> stage1）扣材料与不足拒绝
+  s.items["71"] = 20000; s.items["6"] = 30000000; s.items["63"] = 500; s.items["69"] = 10;
+  r = call("CSFairyGearForgeReq", { GearUid: 9301 });
+  assert(find(r, "SCFairyGearForgeResp") && Number(first(r).Gear.ForgeStar) === 0 && Number(first(r).Gear.ForgeStage) === 1, "fairy gear forge 0/0 -> 0/1");
+  assert(Number(eqGear1.stage) === 1 && Number(s.items["71"]) === 20000 - 12500 && Number(s.items["6"]) === 30000000 - 23437500 && Number(s.items["63"]) === 500 - 150, "fairy gear forge consumes configured materials");
+  s.items["6"] = 0;
+  r = call("CSFairyGearForgeReq", { GearUid: 9301 });
+  assert(Number(eqGear1.stage) === 1 && Number(s.items["71"]) === 7500 && Number(s.items["63"]) === 350 && Number(s.items["6"] || 0) === 0, "fairy gear forge insufficient must reject without consume");
+  // 3) 仙友升星（CSFairyStarUp）：消耗碎片、不足拒绝、推送最新仙友列表
+  const starFairy = s.fairies.find(function (f) { return Number(f.cfgId) === equipFairyCfg; });
+  assert(!!starFairy, "starter fairy present for star up");
+  const starCfg = config.table("character_tbfairy").find(function (x) { return Number(x.id) === equipFairyCfg; });
+  const starDebrisId = String(Number(starCfg.debris_id));
+  const starBefore = { star: Number(starFairy.star) || 0, stage: Number(starFairy.starStage) || 0 };
+  const starRowCur = config.table("character_tbfairystar").find(function (x) {
+    return Number(x.group_id) === Number(starCfg.star_group) && Number(x.star_num) === starBefore.star && Number(x.star_stage) === starBefore.stage;
+  });
+  assert(!!starRowCur && Number(starRowCur.cost) > 0, "fairy star config row present");
+  const starCost = Number(starRowCur.cost);
+  s.items[starDebrisId] = 0;
+  r = call("CSFairyStarUp", { CfgId: equipFairyCfg });
+  assert(Number(starFairy.star) === starBefore.star && Number(starFairy.starStage) === starBefore.stage && !find(r, "SCFairyQuery"), "fairy star up insufficient debris rejected");
+  s.items[starDebrisId] = starCost;
+  r = call("CSFairyStarUp", { CfgId: equipFairyCfg });
+  const expectStar = starBefore.stage >= 4 ? starBefore.star + 1 : starBefore.star;
+  const expectStage = starBefore.stage >= 4 ? 0 : starBefore.stage + 1;
+  assert((Number(s.items[starDebrisId]) || 0) === 0 && Number(starFairy.star) === expectStar && Number(starFairy.starStage) === expectStage, "fairy star up consumes debris and advances star/stage");
+  const starQueryResp = find(r, "SCFairyQuery");
+  assert(starQueryResp && (starQueryResp.obj.Fairies || []).some(function (f) {
+    return Number(f.CfgId) === equipFairyCfg && Number(f.StarNum) === expectStar && Number(f.StarStage) === expectStage;
+  }), "fairy star up pushes updated SCFairyQuery");
+  log("仙友装备：穿脱/同部位替换/锻造扣费与不足拒绝/升星扣碎片");
+
+  // 4) 宠物 5 协议：查询/升级/突破/洗炼/契约
+  s.pets = s.pets || [];
+  const pet1 = s.pets.find(function (p) { return Number(p.petId) === 1; });
+  assert(!!pet1, "default pet 1 present");
+  r = call("CSGetPetInfoReq", {});
+  let petResp = find(r, "SCPetResp");
+  assert(petResp && (petResp.obj.Pets || []).some(function (p) { return Number(p.PetId) === 1 && Number(p.Level) >= 1; }), "pet info returns persisted pet list");
+  // 升级：材料不足拒绝，足够扣材料升级
+  const lvRowPet = config.table("pet_tbpetlevel").filter(function (x) { return Number(x.group_id) === 101 && Number(x.level) === 2; })[0];
+  const lvCostItem = String(lvRowPet.cost[0][0]);
+  const lvCostNum = Number(lvRowPet.cost[0][1]);
+  s.items[lvCostItem] = lvCostNum - 1;
+  r = call("CSPetLevelUpReq", { PetId: 1 });
+  assert(Number(pet1.level) === 1 && Number(s.items[lvCostItem]) === lvCostNum - 1, "pet level up insufficient cost must reject");
+  s.items[lvCostItem] = lvCostNum;
+  r = call("CSPetLevelUpReq", { PetId: 1 });
+  assert(Number(pet1.level) === 2 && (Number(s.items[lvCostItem]) || 0) === 0 && Number(pet1.power) === Number(lvRowPet.power), "pet level up consumes cost and updates level/power");
+  assert(find(r, "SCPetResp") && (find(r, "SCPetResp").obj.Pets || []).some(function (p) { return Number(p.PetId) === 1 && Number(p.Level) === 2; }), "pet level up response reflects level 2");
+  // 突破：等级不足或材料不足拒绝，满足后扣材料提升境界
+  pet1.level = 19;
+  r = call("CSPetBreakthroughReq", { PetId: 1 });
+  assert(Number(pet1.realm) === 1, "pet breakthrough below required level rejected");
+  pet1.level = 20;
+  const realmRowPet = config.table("pet_tbpetrealm").filter(function (x) { return Number(x.group_id) === 101 && Number(x.realm_lv) === 2; })[0];
+  const realmCostItem = String(realmRowPet.cost[0][0]);
+  const realmCostNum = Number(realmRowPet.cost[0][1]);
+  const petPowerBefore = Number(pet1.power) || 0;
+  s.items[realmCostItem] = 0;
+  r = call("CSPetBreakthroughReq", { PetId: 1 });
+  assert(Number(pet1.realm) === 1 && Number(s.items[realmCostItem] || 0) === 0, "pet breakthrough insufficient cost rejected");
+  s.items[realmCostItem] = realmCostNum;
+  r = call("CSPetBreakthroughReq", { PetId: 1 });
+  assert(Number(pet1.realm) === 2 && (Number(s.items[realmCostItem]) || 0) === 0 && Number(pet1.power) === petPowerBefore + Number(realmRowPet.power), "pet breakthrough consumes cost and raises realm/power");
+  // 洗炼：材料不足不改变属性，足够消耗并刷新洗炼属性
+  const refineCostItem = "1905";
+  s.items[refineCostItem] = 0;
+  const refineBeforePet = JSON.stringify(pet1.refine || {});
+  r = call("CSPetRefineReq", { PetId: 1, Advanced: false });
+  assert(JSON.stringify(pet1.refine || {}) === refineBeforePet && Number(s.items[refineCostItem] || 0) === 0, "pet refine insufficient cost rejected");
+  s.items[refineCostItem] = 1;
+  r = call("CSPetRefineReq", { PetId: 1, Advanced: false });
+  petResp = find(r, "SCPetResp");
+  assert((Number(s.items[refineCostItem]) || 0) === 0 && Object.keys(pet1.refine || {}).length > 0, "pet refine consumes cost and writes refine attrs");
+  assert(petResp && Object.keys((petResp.obj.Pets.find(function (p) { return Number(p.PetId) === 1; }) || {}).RefineAttrs || {}).length > 0, "pet refine response exposes RefineAttrs");
+  // 契约：一次性，好感动增益按配置上限截断且重放不叠加
+  pet1.contracted = false;
+  pet1.favorability = 0;
+  pet1.contractCount = 0;
+  r = call("CSUpdatePetContractReq", { PetId: 1, FavorabilityGain: 9999 });
+  assert(Number(first(r).Favorability) === 100 && first(r).Contracted === true && Number(pet1.favorability) === 100 && pet1.contracted === true, "pet contract clamps favorability to configured cap");
+  r = call("CSUpdatePetContractReq", { PetId: 1, FavorabilityGain: 50 });
+  assert(Number(first(r).Favorability) === 100 && Number(pet1.favorability) === 100, "pet contract replay must not add favorability");
+  log("宠物：查询/升级/突破/洗炼/契约（扣费、门槛与幂等）");
+
+  // 5) 宗门威望（CSPrestige*）：查询/峰主/任务奖励/宝箱/事件激活
+  s.prestige = { value: 100000, maxValue: 100000, taskGroupId: 1001, boxRewardTime: Date.now() - 1000, events: {}, boxClaimCount: 0, peaks: {} };
+  r = call("CSPrestigeQueryInfoReq", {});
+  const prestigeResp = first(r);
+  assert(Number(prestigeResp.CurValue) >= 100000 && Number(prestigeResp.CurTaskGroupId) === 1001, "prestige query returns current value/group");
+  assert((prestigeResp.Peaks || []).length >= 5 && prestigeResp.Peaks.some(function (pk) { return Number(pk.PeakId) === 1001; }), "prestige query exposes 5 peaks");
+  assert([8500, 8501, 8502, 8503, 8504].every(function (bid) {
+    return (s.buildings || []).some(function (b) { return Number(b.id) === bid && Number(b.level) >= 1; });
+  }), "peak buildings 8500-8504 initialized");
+  // 峰主设置：合法仙友生效，一仙友仅占一峰，非法峰/未拥有仙友拒绝
+  r = call("CSPrestigeSetPeakFairyReq", { PeakId: 1001, FairyId: equipFairyCfg });
+  assert(find(r, "SCPrestigeSetPeakFairyResp") && Number(s.prestige.peaks["1001"]) === equipFairyCfg, "prestige set peak fairy persists");
+  r = call("CSPrestigeSetPeakFairyReq", { PeakId: 1002, FairyId: equipFairyCfg });
+  assert(Number(s.prestige.peaks["1002"]) === equipFairyCfg && Number(s.prestige.peaks["1001"]) === 0, "prestige fairy moves between peaks exclusively");
+  r = call("CSPrestigeSetPeakFairyReq", { PeakId: 9999, FairyId: equipFairyCfg });
+  assert(Number(s.prestige.peaks["1002"]) === equipFairyCfg && !s.prestige.peaks["9999"], "prestige invalid peak rejected");
+  r = call("CSPrestigeSetPeakFairyReq", { PeakId: 1003, FairyId: 999999 });
+  assert(Number(s.prestige.peaks["1003"] || 0) === 0, "prestige set peak unowned fairy rejected");
+  // 任务奖励：未完成任务不可领，完成可领一次并推进任务组
+  const grp1001 = config.table("task_tbtaskprestigegroup").find(function (g) { return Number(g.id) === 1001; });
+  const prestigeTaskId = Number(grp1001.task_id[0]);
+  const prestigeTask = (s.tasks || []).find(function (t) { return Number(t.taskId) === prestigeTaskId; });
+  assert(!!prestigeTask, "prestige task seeded into task list");
+  prestigeTask.status = 0; prestigeTask.progress = 0;
+  r = call("CSPrestigeClaimTaskRewardReq", { TaskIds: [prestigeTaskId] });
+  assert((first(r).TaskIds || []).length === 0 && Number(s.prestige.taskGroupId) === 1001, "prestige unfinished task reward rejected");
+  prestigeTask.status = 1; prestigeTask.progress = 1;
+  r = call("CSPrestigeClaimTaskRewardReq", { TaskIds: [prestigeTaskId] });
+  assert((first(r).TaskIds || []).indexOf(prestigeTaskId) >= 0 && Number(prestigeTask.status) === 2, "prestige completed task reward claimed");
+  assert(Number(first(r).CurTaskGroupId) === Number(grp1001.next_id || 1002) && Number(s.prestige.taskGroupId) === Number(grp1001.next_id || 1002), "prestige group advances after all tasks claimed");
+  r = call("CSPrestigeClaimTaskRewardReq", { TaskIds: [prestigeTaskId] });
+  assert((first(r).TaskIds || []).length === 0, "prestige duplicate task reward rejected");
+  // 周游宝箱：冷却到期可领一次，冷却期内拒绝
+  s.prestige.boxRewardTime = Date.now() - 1000;
+  r = call("CSPrestigeClaimBoxRewardReq", {});
+  assert((first(r).Reward || []).length > 0 && Number(first(r).NextBoxRewardTime) > Date.now(), "prestige box reward granted when due");
+  r = call("CSPrestigeClaimBoxRewardReq", {});
+  assert((first(r).Reward || []).length === 0 && Number(first(r).NextBoxRewardTime) > Date.now(), "prestige box reward rejected during cooldown");
+  // 法则事件激活：扣材料并写持续/冷却时间，激活中与非法事件拒绝
+  const hallB = (s.buildings || []).find(function (b) { return Number(b.id) === 1001; });
+  if (hallB) hallB.level = Math.max(Number(hallB.level) || 1, 3);
+  s.items["3"] = 100000;
+  const i3BeforeEvent = Number(s.items["3"]);
+  r = call("CSPrestigeActivateEventReq", { EventId: 1001 });
+  const evResp = first(r);
+  assert(evResp.Events && Number(evResp.Events.EventId) === 1001 && Number(evResp.Events.EndTime) > Date.now(), "prestige event activated");
+  assert(Number(s.items["3"]) === i3BeforeEvent - 10, "prestige event consumes configured cost item");
+  const evEnd = Number(evResp.Events.EndTime);
+  r = call("CSPrestigeActivateEventReq", { EventId: 1001 });
+  assert(Number(first(r).Events.EndTime) === evEnd && Number(s.items["3"]) === i3BeforeEvent - 10, "prestige active event cannot be re-activated");
+  r = call("CSPrestigeActivateEventReq", { EventId: 999999 });
+  assert(Number(first(r).Events.EventId) === 999999 && Number(first(r).Events.EndTime) === 0, "prestige invalid event rejected");
+  log("威望：查询/聚灵峰初始化/峰主设置与互斥/任务奖励推进/宝箱冷却/法则事件扣费激活");
 
   // ---- growth_handlers.loginPushes ----
   const createGrowthHandlers = require("./lib/growth_handlers");

@@ -8,7 +8,26 @@
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
+
+// Standalone runs must never write into server/data: create a throwaway data dir
+// unless the caller (e.g. run_all_tests.js) already provided ZH_DATA_DIR.
+let autoTempDataDir = null;
+if (!process.env.ZH_DATA_DIR) {
+  autoTempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "zh-cross-test-"));
+  process.env.ZH_DATA_DIR = autoTempDataDir;
+}
+function cleanupAutoTempDataDir() {
+  if (!autoTempDataDir) return;
+  const dir = autoTempDataDir;
+  autoTempDataDir = null;
+  try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch (e) {}
+}
+process.on("exit", cleanupAutoTempDataDir);
+process.on("SIGINT", function () { cleanupAutoTempDataDir(); process.exit(130); });
+process.on("SIGTERM", function () { cleanupAutoTempDataDir(); process.exit(143); });
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
@@ -104,7 +123,13 @@ store.runWithSave(saveKey, function () {
   let fr = first(r);
   assert(Number(fr.RoleId) === userId && Array.isArray(fr.Records) && fr.Records.length >= 1, "fight record exists");
   assert(fr.Records[0].RoleSimple.length === 2 && fr.Records[0].Records.length >= 1, "fight record detail");
-  assert(Number(fr.WinCount) >= 0 && Number(fr.KillScore) >= 0 && Number(fr.Rank) === regRank, "fight record stats");
+  const frBattle = fr.Records[0].Records[0];
+  const frWins = fr.Records.reduce(function (n, rec) {
+    return n + (rec.Records || []).filter(function (b) { return Number(b.Win) === 1; }).length;
+  }, 0);
+  const expectedKillScore = Number(frBattle.Win) === 1 ? Number(frBattle.WinScore) : Math.floor(Number(frBattle.LoseScore) / 2);
+  assert(Number(frBattle.Win) === 1 && frWins === 1, "fresh registered player wins opening arena record against bots");
+  assert(Number(fr.WinCount) === frWins && Number(fr.KillScore) === expectedKillScore && Number(fr.KillScore) > 0 && Number(fr.Rank) === regRank, "fight record stats match battle record");
   const winCount = Number(fr.WinCount);
 
   r = call("CSGvgDouFaPeakArenaQuerySpecialFightRecordReq", { CfgId: CFG, RoleId: userId, StageType: 1000, Round: 1 });
@@ -385,9 +410,14 @@ store.runWithSave(saveKey, function () {
   assert(applyC && Number(applyC.ApplyStatus) === 2, "normal sees approved apply");
 
   const sc = accC.state();
+  const cItemsBefore = {
+    i08: Number(sc.items["71008"]) || 0,
+    i09: Number(sc.items["71009"]) || 0,
+    i10: Number(sc.items["71010"]) || 0
+  };
   r = accC.call("CSSeaonServerTransferConfirmReq", { TargetServerId: 1 });
   assert(r[0].name === "SCSeaonServerTransferConfirmResp", "approved applicant confirms");
-  assert(Number(sc.items["71010"]) >= 0 || Number(sc.items["71009"]) >= 0 || Number(sc.items["71008"]) >= 0, "applicant items valid");
+  assert(Number(sc.items["71008"]) === cItemsBefore.i08 - 2 && Number(sc.items["71009"]) === cItemsBefore.i09 && Number(sc.items["71010"]) === cItemsBefore.i10, "applicant confirm consumes exact migration cost (71008 x2)");
   assert(accC.state().cross && accC.state().cross.transfer && accC.state().cross.transfer.hasTransfered === true, "applicant marked transferred");
   log("转服申请/拒绝/通过/确认");
 
@@ -535,7 +565,8 @@ store.runWithSave(saveKey, function () {
 
   r = accA.call("CSS2GetNearestResourceZoneReq", {});
   let near = first(r).Pos;
-  assert(near && Number(near.X) > 0 && Number(near.Y) > 0 && Number(near.Vwid) === 1, "nearest resource zone position");
+  // S2 refresh table's closest valid point to default home (15,15) is (14,14) in Vwid 1.
+  assert(near && Number(near.X) === 14 && Number(near.Y) === 14 && Number(near.Vwid) === 1, "nearest resource zone should be exact config point 14;14 vwid 1");
   log("S2 最近资源区");
 
   r = accA.call("CSS2ResourcePowerActivityReq", {});
@@ -572,8 +603,11 @@ store.runWithSave(saveKey, function () {
   r = accA.call("CSS2NoviceExploreInfoReq", {});
   let nv = first(r);
   assert(nv.IsActive === true && Number(nv.EndTimeSec) > Number(nv.ServerTimeSec), "novice explore active window");
-  assert(Number(nv.FreeMoveCap) >= 1 && Number(nv.FreeMoveRemaining) >= 0, "novice explore free moves");
-  assert(Number(nv.RefundDailyLimit) >= 0 && Number(nv.RefundRemainingToday) >= 0, "novice explore refund info");
+  const s2General = (config.rawTable("season_tbs2seasongeneralconfig") || [])[0] || {};
+  const expectedFreeMoveCap = Math.max(1, Number(s2General.free_city_relocation_limit) || 5);
+  const expectedRefundLimit = Math.max(0, Number(s2General.daily_defeat_return_count) || 8);
+  assert(Number(nv.FreeMoveCap) === expectedFreeMoveCap && Number(nv.FreeMoveRemaining) === expectedFreeMoveCap, "novice explore free moves initialized to configured cap");
+  assert(Number(nv.RefundDailyLimit) === expectedRefundLimit && Number(nv.RefundRemainingToday) === expectedRefundLimit, "novice explore refund info initialized to configured daily limit");
   assert(Number(nv.InstanceStartTimeSec) > 0 && Number(nv.RefundNextResetTimeSec) > 0, "novice explore timestamps");
   log("S2 新手探索信息");
 

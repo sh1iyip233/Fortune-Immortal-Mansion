@@ -133,6 +133,7 @@ class Account {
   close() { try { this.gs.close(); } catch (e) {} }
 }
 
+let ensuredGuildId = 0;
 async function main() {
   const A = await new Account("A", 1).registerAndLogin("worldA");
   const B = await new Account("B", 1).registerAndLogin("worldB");
@@ -223,7 +224,7 @@ async function main() {
   // ---- Guild help ----
   await A.call("CSGuildAddMutualAidBuildingReq", { BuidlingId: 1001 }, "SCGuildAddMutualAidBuildingResp");
   const bList = await A.call("CSGuildGetMutualAidBuildingListReq", {}, "SCGuildGetMutualAidBuildingListResp");
-  assert(bList.obj.TodayRewardedCount !== undefined, "mutual aid building list failed");
+  assert(bList.obj && Number(bList.obj.TodayRewardedCount) === 0, "mutual aid building list initial rewarded count should be 0");
   const help = await B.call("CSGuildHelpOtherReduceTimeReq", {}, "SCGuildHelpOtherReduceTimeResp");
   assert(num(help.obj.TodayRewardedCount) >= 1, "help rewarded count missing");
   log("guild help ok");
@@ -273,6 +274,22 @@ async function main() {
   log("throne king ok (notice/office/king reward/server-win reward)");
 
   // ---- Season ----
+  // On a completely blank temp DB there are no guilds yet, so CSSeasonTeamRankResp
+  // would legitimately carry an empty GuildRankList. If the world has no guild and
+  // A is not in one, bootstrap one through real protocols (recharge -> create guild)
+  // after first checking the world guild list.
+  const guildListBefore = await A.call("CSGetAllGuildListReq", {}, "SCGetAllGuildListResp");
+  assert(Array.isArray(guildListBefore.obj.Guilds), "world guild list malformed");
+  if (guildListBefore.obj.Guilds.length === 0) {
+    const topup = await A.call("CSGMRecharge", { CommodityId: 1000113 }, "SCGMRecharge");
+    assert(Number(topup.obj.ErrCode) === 0, "guild bootstrap recharge failed: ErrCode=" + topup.obj.ErrCode);
+    const guildName = "问道" + String(Date.now() % 10000).padStart(4, "0");
+    const created = await A.call("CSCreateGuildReq", { GuildName: guildName }, "SCCreateGuildResp");
+    assert(Number(created.obj.Result) === 0 && Number(created.obj.NewGuildId) > 0, "guild creation on blank world failed: Result=" + created.obj.Result);
+    ensuredGuildId = Number(created.obj.NewGuildId);
+    const guildListAfter = await A.call("CSGetAllGuildListReq", {}, "SCGetAllGuildListResp");
+    assert((guildListAfter.obj.Guilds || []).some(function (g) { return Number(g.GuildID) === ensuredGuildId; }), "created guild missing from world guild list");
+  }
   const groups = await A.call("CSSeasonGroupInfoReq", {}, "SCSeasonGroupInfoResp");
   assert((groups.obj.GroupInfos || []).length === 2, "season groups missing");
   const daoInfo = await A.call("CSSeasonDaoInfoReq", {}, "SCSeasonDaoInfoResp");
@@ -313,6 +330,10 @@ async function main() {
   assert(teamInfo.obj.TeamInfo && teamInfo.obj.TeamInfo.TeamName === "问道盟", "season team info missing");
   const teamRank = await A.call("CSSeasonTeamRankReq", {}, "SCSeasonTeamRankResp");
   assert((teamRank.obj.TeamRankList || []).length >= 1 && (teamRank.obj.GuildRankList || []).length >= 1, "season team rank missing");
+  assert(Number(teamRank.obj.GuildRankList[0].GuildId) > 0, "guild rank entry missing guild id");
+  if (ensuredGuildId) {
+    assert(teamRank.obj.SelfGuildInfo && Number(teamRank.obj.SelfGuildInfo.GuildId) === ensuredGuildId, "season team rank self guild missing created guild");
+  }
   log("season ok (dao hall/laws/S2 exchange/pre-act/team)");
 
   console.log("\nALL WORLD / CROSS-SERVER REGRESSION CHECKS PASSED");

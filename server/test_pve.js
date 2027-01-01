@@ -8,6 +8,18 @@
  * Usage: node test_pve.js
  */
 
+// Batch D: 未显式传入 ZH_DATA_DIR 时自动隔离到系统临时目录，避免污染 server/data/。
+if (!process.env.ZH_DATA_DIR) {
+  const __isoFs = require("fs");
+  const __isoOs = require("os");
+  const __isoPath = require("path");
+  const __isoDir = __isoPath.join(__isoOs.tmpdir(), "zh-pve-test-" + process.pid + "-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36));
+  process.env.ZH_DATA_DIR = __isoDir;
+  process.on("exit", function () {
+    try { __isoFs.rmSync(__isoDir, { recursive: true, force: true }); } catch (e) {}
+  });
+}
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
@@ -32,6 +44,7 @@ store.runWithSave(saveKey, function () {
 
   function call(name, body) {
     called.add(name);
+    assert(handlers.isExplicit(name), name + " is not explicitly dispatched");
     const responses = handlers.handle(ctx, { name: name, body: body || {} });
     assert(Array.isArray(responses) && responses.length > 0, name + " returned no responses (explicit=" + handlers.isExplicit(name) + ")");
     responses.forEach(function (r) {
@@ -667,6 +680,168 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Technology.IsActive === false, "technology other role rejected");
   log("训练场/斗法台/剧情与关卡奖励/科技阶段：扣费、冷却与重放拒绝、录像与去重");
 
+  // ================= 雷达（堪舆任务）=================
+  r = call("CSQueryRadarInfo", {});
+  assert(find(r, "SCQueryRadarInfo") && first(r).RadarData, "radar query mapping");
+  let radarTasks = first(r).RadarData.RadarTasks || [];
+  assert(radarTasks.length >= 3, "radar query seeds at least 3 active tasks");
+  const radarStartCounter = Number(s.counters.radar) || 0;
+  const radarFinishedBefore = Number(s.radar.finishedTaskCnt) || 0;
+  const radarPid1 = Number(radarTasks[0].PersistId);
+  const radarPid2 = Number(radarTasks[1].PersistId);
+  const radarPid3 = Number(radarTasks[2].PersistId);
+  const radarTid1 = Number(radarTasks[0].TaskId);
+  const radarTid2 = Number(radarTasks[1].TaskId);
+  // 指派任务节点 -> status 2（进行中）
+  r = call("CSAssignRadarTaskNode", { TaskPersistIds: [radarPid1] });
+  let radarAssignResp = find(r, "SCAssignRadarTaskNode");
+  assert(radarAssignResp && (radarAssignResp.obj.RadarData.RadarTasks || []).some(function (t) {
+    return Number(t.PersistId) === radarPid1 && Number(t.Status) === 2;
+  }), "radar assign node sets doing status");
+  // 标记进行中 / 按 persistId 标记完成
+  r = call("CSMarkRadarTaskAsDoing", { TaskId: radarTid2 });
+  const radarDoingPush = find(r, "SCQueryRadarInfo");
+  assert(radarDoingPush && (radarDoingPush.obj.RadarData.RadarTasks || []).some(function (t) {
+    return Number(t.TaskId) === radarTid2 && Number(t.Status) === 2;
+  }), "radar mark doing updates task status");
+  r = call("CSMarkRadarTaskAsFinishedByPid", { TaskPersistId: radarPid3 });
+  assert(find(r, "SCMarkRadarTaskAsFinishedByPid"), "radar mark finished by pid mapping");
+  // 完成的任务可领奖一次，并推进计数和等级/补新任务
+  r = call("CSTakeRadarTaskReward", { TaskPersistIds: [radarPid1] });
+  let radarClaim = first(r);
+  assert((radarClaim.Rewards || []).length > 0 && (radarClaim.SuccRewardTaskIds || []).indexOf(radarTid1) >= 0, "radar claim completed task grants rewards");
+  assert(Number(s.counters.radar) === radarStartCounter + 1 && Number(s.radar.finishedTaskCnt) === radarFinishedBefore + 1, "radar claim increments counters");
+  assert((radarClaim.RadarData.RadarTasks || []).every(function (t) { return Number(t.PersistId) !== radarPid1; }) && (radarClaim.RadarData.RadarTasks || []).length >= 3, "radar claim removes task and refills list");
+  r = call("CSTakeRadarTaskReward", { TaskPersistIds: [radarPid1] });
+  assert((first(r).Rewards || []).length === 0 && Number(s.counters.radar) === radarStartCounter + 1, "radar duplicate claim blocked");
+  // 未开始的任务不可直接领奖
+  r = call("CSQueryRadarInfo", {});
+  radarTasks = first(r).RadarData.RadarTasks || [];
+  const radarFresh = radarTasks.find(function (t) { return Number(t.Status) <= 1; });
+  assert(!!radarFresh, "radar query has an unfinished task after refill");
+  const radarFreshPid = Number(radarFresh.PersistId);
+  r = call("CSTakeRadarTaskReward", { TaskPersistIds: [radarFreshPid] });
+  assert((first(r).Rewards || []).length === 0, "radar claim unfinished task rejected");
+  // 能量完成 / 直接按 TaskId 完成
+  r = call("CSFinishRadarTaskByEnergy", { TaskPersistIds: [radarFreshPid] });
+  assert(find(r, "SCAssignRadarTaskNode") && (first(r).RadarData.RadarTasks || []).some(function (t) {
+    return Number(t.PersistId) === radarFreshPid && Number(t.Status) === 2;
+  }), "radar finish by energy marks task doing");
+  const radarDoneTask = (first(r).RadarData.RadarTasks || []).find(function (t) { return Number(t.PersistId) === radarFreshPid; });
+  r = call("CSMarkRadarTaskAsFinished", { TaskId: Number(radarDoneTask.TaskId) });
+  assert(find(r, "SCMarkRadarTaskAsFinished"), "radar mark finished mapping");
+  log("雷达：任务种子/指派/标记/领奖发奖与去重/能量完成");
+
+  // ================= 矿洞（真实网格/工具/每日免费/矿石领取）=================
+  r = call("CSMineOpenReq", {});
+  const mineOpen = first(r);
+  assert(find(r, "SCMineOpenResp") && Array.isArray(mineOpen.Items) && mineOpen.Items.length >= 60, "mine open returns real grid");
+  assert(Number(mineOpen.Deep) >= 1 && Number(mineOpen.DeepEnd) >= 20, "mine open depth bounds");
+  assert(Number(mineOpen.ToolFreeLeftMap["90001"]) === 2 && Number(mineOpen.Cd) > 0, "mine open tool free limit and recovery cd");
+  // 每日免费铁镐限 2 次
+  s.items["90001"] = 0;
+  r = call("CSMineFreeGetReq", { ItemId: 90001 });
+  assert(Number(first(r).GainNum) === 1 && Number(s.items["90001"]) === 1, "mine free get first grants tool");
+  r = call("CSMineFreeGetReq", { ItemId: 90001 });
+  assert(Number(first(r).GainNum) === 1 && Number(s.items["90001"]) === 2, "mine free get second grants tool");
+  r = call("CSMineFreeGetReq", { ItemId: 90001 });
+  assert(Number(first(r).GainNum) === 0 && Number(s.items["90001"]) === 2, "mine free get daily limit blocked");
+  r = call("CSMineFreeGetReq", { ItemId: 999999 });
+  assert(Number(first(r).GainNum) === 0, "mine free get invalid tool rejected");
+  r = call("CSMineCheckTieGaoReq", {});
+  assert(Number(first(r).Cd) > 0 && Number(first(r).TieGaoMax) > 0, "mine tiegao cd check");
+  // 越界挖矿不扣工具
+  r = call("CSMineDigReq", { X: 99, Y: 1, ItemId: 90001 });
+  assert((first(r).ChangedItems || []).length === 0 && Number(s.items["90001"]) === 2, "mine out-of-bounds dig rejected without consuming tool");
+  // 找到有 HP 的矿块，用铁镐挖穿
+  let mineTarget = null;
+  Object.keys(s.mine.blocks).forEach(function (k) {
+    const c = s.mine.blocks[k];
+    if (!mineTarget && c && Number(c.hp) > 0 && Number(c.x) < 6 && Number(c.y) < 20) mineTarget = c;
+  });
+  assert(!!mineTarget, "mine grid has diggable blocks");
+  const mineTx = Number(mineTarget.x) + 1;
+  const mineTy = Number(mineTarget.y) + 1;
+  const mineHp0 = Number(mineTarget.hp);
+  r = call("CSMineDigReq", { X: mineTx, Y: mineTy, ItemId: 90001 });
+  assert((first(r).ChangedItems || []).length >= 1 && Number(s.items["90001"]) === 1, "mine dig consumes tool and changes cell");
+  assert(Number(s.mine.blocks[(mineTx - 1) + "_" + (mineTy - 1)].hp) === Math.max(0, mineHp0 - 1), "mine dig reduces cell hp");
+  let mineDigGuard = 0;
+  while (Number(s.mine.blocks[(mineTx - 1) + "_" + (mineTy - 1)].hp) > 0 && mineDigGuard++ < 5) {
+    r = call("CSMineDigReq", { X: mineTx, Y: mineTy, ItemId: 90001 });
+    assert((first(r).ChangedItems || []).length >= 1, "mine dig continues until block depleted");
+  }
+  // 工具耗尽拒绝
+  s.items["90001"] = 0;
+  r = call("CSMineDigReq", { X: mineTx, Y: mineTy, ItemId: 90001 });
+  assert((first(r).ChangedItems || []).length === 0, "mine dig without tool rejected");
+  // 已挖空且带矿石的格子可领取一次
+  let oreCell = null;
+  Object.keys(s.mine.blocks).forEach(function (k) {
+    const c = s.mine.blocks[k];
+    if (!oreCell && c && Number(c.hp) <= 0 && Number(c.oreType) > 0) oreCell = c;
+  });
+  assert(!!oreCell, "mine grid has revealed ore cells");
+  const oreX = Number(oreCell.x) + 1;
+  const oreY = Number(oreCell.y) + 1;
+  r = call("CSMineGetItemReq", { X: oreX, Y: oreY });
+  assert(Number(first(r).Reward.ItemId) > 0 && Number(first(r).Reward.Count) > 0, "mine get item grants ore reward");
+  r = call("CSMineGetItemReq", { X: oreX, Y: oreY });
+  assert(Number(first(r).Reward.Count) === 0, "mine get item duplicate blocked");
+  log("矿洞：网格/每日免费工具限次/越界与缺工具拒绝/挖掘扣工具/矿石领取去重");
+
+  // ================= 每日新闻（地标小报）=================
+  r = call("CSDailyNewsDateListReq", { ServerId: 1 });
+  const newsDates = first(r).NewsDates || [];
+  assert(newsDates.length >= 2 && newsDates.every(function (d) { return Number(d) > 20000000; }), "daily news date list valid");
+  const newsDate = Number(newsDates[0]);
+  r = call("CSDailyNewsQueryReq", { NewsDate: newsDate, ServerId: 1 });
+  const newsReport = (first(r).Reports || []).find(function (x) { return Number(x.NewsDate) === newsDate; });
+  assert(newsReport && (newsReport.Items || []).length === 5, "daily news query returns 5 items for date");
+  assert(newsReport.Items.every(function (it) { return Number(it.NewsId) > 0 && Array.isArray(it.DisplayArgs); }), "daily news items carry config id and display args");
+  r = call("CSDailyNewsLikeReq", { NewsDate: newsDate, ItemIndex: 0, ServerId: 1, IsLike: true });
+  assert(Number(first(r).LikeCount) === 1 && Number(first(r).ItemIndex) === 0, "daily news like increments once");
+  r = call("CSDailyNewsLikeReq", { NewsDate: newsDate, ItemIndex: 0, ServerId: 1, IsLike: true });
+  assert(Number(first(r).LikeCount) === 1, "daily news duplicate like idempotent");
+  r = call("CSDailyNewsLikeReq", { NewsDate: newsDate, ItemIndex: 0, ServerId: 1, IsLike: false });
+  assert(Number(first(r).LikeCount) === 0, "daily news unlike decrements");
+  r = call("CSDailyNewsLikeReq", { NewsDate: 1, ItemIndex: 0, ServerId: 1, IsLike: true });
+  assert(Number(first(r).LikeCount) === 0, "daily news invalid date like ignored");
+  r = call("CSDailyNewsCurrentTop3Req", { ServerId: 1 });
+  assert(first(r).Report && (first(r).Report.Items || []).length === 5, "daily news current top3 returns report");
+  log("每日新闻：日期列表/按日查询 5 条真实小报/点赞幂等与取消/非法日期忽略/顶部小报");
+
+  // ================= 钓鱼（活动 345，act_type 70）=================
+  const fishUseItem = "1000008";
+  s.activities = s.activities || {};
+  delete s.activities["345"];
+  // 无鱼饵禁止抽鱼
+  s.items[fishUseItem] = 0;
+  r = call("CSFishingDrawReq", { ActivityId: 345, MapId: 1, Count: 2 });
+  assert(find(r, "SCFishingDrawResp") && (first(r).Fish || []).length === 0, "fishing draw without bait rejected");
+  assert(Number((s.activities["345"] && s.activities["345"].data && s.activities["345"].data.totalDrawCnt) || 0) === 0, "fishing failed draw keeps totalDrawCnt zero");
+  // 正常抽鱼扣鱼饵并记录图鉴
+  s.items[fishUseItem] = 10;
+  r = call("CSFishingDrawReq", { ActivityId: 345, MapId: 1, Count: 2 });
+  const fishResp = first(r);
+  assert((fishResp.Fish || []).length === 2 && Number(fishResp.ActivityId) === 345, "fishing draw returns two fish");
+  assert(fishResp.Fish.every(function (f) { return Number(f.FishId) > 0 && Number(f.Weight) > 0 && Array.isArray(f.Rewards); }), "fishing draw fish fields valid");
+  assert(Number(s.items[fishUseItem]) === 8, "fishing draw consumes one bait per cast");
+  assert(Number(s.activities["345"].data.totalDrawCnt) === 2, "fishing draw persists total count");
+  // 切换钓场
+  r = call("CSFishingMapChangeReq", { ActivityId: 345, MapId: 2 });
+  assert(find(r, "SCFishingMapChangeResp") && Number(first(r).MapId) === 2 && Number(s.activities["345"].data.mapId) === 2, "fishing map change persists");
+  // 图鉴奖励按钓到的鱼领取一次，重复与未知鱼拒绝
+  const caughtFishId = Number(fishResp.Fish[0].FishId);
+  r = call("CSFishingBookRewardReq", { ActivityId: 345, MapId: 1, FishId: caughtFishId, Type: 1 });
+  assert(find(r, "SCFishingBookRewardResp") && find(r, "SCItemListResp"), "fishing book reward first claim delivers items");
+  assert(!!(s.activities["345"].data.book[String(caughtFishId)] || {}).rewarded, "fishing book reward marks fish rewarded");
+  r = call("CSFishingBookRewardReq", { ActivityId: 345, MapId: 1, FishId: caughtFishId, Type: 1 });
+  assert(!find(r, "SCItemListResp"), "fishing book reward duplicate yields no item push");
+  r = call("CSFishingBookRewardReq", { ActivityId: 345, MapId: 1, FishId: 999999, Type: 1 });
+  assert(!find(r, "SCItemListResp"), "fishing book reward unknown fish rejected");
+  log("钓鱼：无鱼饵拒绝/抽鱼扣鱼饵与持久化/切图/图鉴奖励与去重");
+
   // ================= 覆盖审计 =================
   const kw = ["Climbing", "SMaze", "Maze", "XinMo", "Xutian", "Tiannan", "Jingwei", "JingWei", "Meteo", "MingXiao",
     "GoldenBoss", "HDBoss", "GveBoss", "MonsterBoss", "RegionWar", "BarrenZoneWar", "BattleField",
@@ -675,7 +850,12 @@ store.runWithSave(saveKey, function () {
     "CSTraningGroundAddCountReq", "CSGetTrainingGroundRewardReq",
     "CSFightInfoReq", "CSOpenFightReq", "CSFightListReq", "CSEndFightReq", "CSGetFightRewardReq", "CSFightHistroyReq",
     "CSGetBattleRecordReq", "CSGetBattleRecordReqV2",
-    "CSWatchBossStoryReq", "CSGetBossStageRewardReq", "CSTechnologyStageActiveReq"
+    "CSWatchBossStoryReq", "CSGetBossStageRewardReq", "CSTechnologyStageActiveReq",
+    "CSQueryRadarInfo", "CSAssignRadarTaskNode", "CSMarkRadarTaskAsDoing", "CSMarkRadarTaskAsFinished",
+    "CSMarkRadarTaskAsFinishedByPid", "CSFinishRadarTaskByEnergy", "CSTakeRadarTaskReward",
+    "CSMineOpenReq", "CSMineFreeGetReq", "CSMineCheckTieGaoReq", "CSMineDigReq", "CSMineGetItemReq",
+    "CSDailyNewsDateListReq", "CSDailyNewsQueryReq", "CSDailyNewsLikeReq", "CSDailyNewsCurrentTop3Req",
+    "CSFishingDrawReq", "CSFishingMapChangeReq", "CSFishingBookRewardReq"
   ];
   // CSMazeSetBattleFairysResp 是回包消息（CS 前缀特例），不作为客户端请求校验
   const targets = Array.from(new Set(Object.keys(proto.byName).filter(function (n) {

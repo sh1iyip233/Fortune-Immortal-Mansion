@@ -16,7 +16,14 @@
     "test:social-ext": "node test_social_ext.js",
     "test:activity-minigames": "node test_activity_minigames.js",
     "test:issue2": "node test_issue2.js",
-    "test:admin": "node test_admin_api.js"
+    "test:admin": "node test_admin_api.js",
+    "test:build_queue": "node test_build_queue.js",
+    "test:chapter_reward": "node test_chapter_reward.js",
+    "test:cross": "node test_cross.js",
+    "test:tutorial_74001": "node test_tutorial_74001.js",
+    "test:accounts": "node test_accounts.js",
+    "test:web_runtime": "node test_web_runtime.js",
+    "test:all": "node run_all_tests.js"
   },
   "keywords": [],
   "author": "",

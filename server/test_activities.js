@@ -164,9 +164,13 @@ async function main() {
   assert(Number(payCorona.obj.ErrCode) === 0, "corona gift recharge failed");
   const cDrawFree = await call("CSActCoronaDrawReq", { CfgId: 1080801, WheelId: 10001, IsFree: true, Count: 1 }, "SCActCoronaDrawResp");
   assert((cDrawFree.obj.Items || []).length > 0 && (cDrawFree.obj.SelectedPoolId || []).length === 1, "corona free draw failed");
-  assert(Number(cDrawFree.obj.WheelInfo.TotalDrawCount) >= 0 && cDrawFree.obj.WheelInfo.LeftItem, "corona wheel info missing");
+  const leftSum = function (w) {
+    return Object.keys((w && w.LeftItem) || {}).reduce(function (n, k) { return n + (Number(w.LeftItem[k]) || 0); }, 0);
+  };
+  assert(cDrawFree.obj.WheelInfo && Number(cDrawFree.obj.WheelInfo.WheelId) === 10001 && Number(cDrawFree.obj.WheelInfo.TotalDrawCount) === 1 && Object.keys(cDrawFree.obj.WheelInfo.LeftItem || {}).length === 9 && leftSum(cDrawFree.obj.WheelInfo) === 77, "corona wheel info after free draw should have TotalDrawCount=1 and 77 items left");
   const cDraw2 = await call("CSActCoronaDrawReq", { CfgId: 1080801, WheelId: 10001, IsFree: false, Count: 2 }, "SCActCoronaDrawResp");
   assert((cDraw2.obj.SelectedPoolId || []).length === 2, "corona paid 2x draw failed");
+  assert(Number(cDraw2.obj.WheelInfo.TotalDrawCount) === 3 && leftSum(cDraw2.obj.WheelInfo) === 75, "corona paid 2x draw should advance TotalDrawCount to 3 and leave 75 items");
   const cInfoPush = await pushed(cDraw2.cid, "SCNotifyActivityInfo");
   const cInfo = (cInfoPush.obj.Infos || []).find(function (x) { return Number(x.ActivityId) === 1080801; });
   assert(cInfo && cInfo.ActCoronaInfo && Number(cInfo.ActCoronaInfo.DailyScore) === 3, "corona daily score mismatch: " + (cInfo && cInfo.ActCoronaInfo && cInfo.ActCoronaInfo.DailyScore));
@@ -186,7 +190,9 @@ async function main() {
   const pInfo = (pPush.obj.Infos || []).find(function (x) { return Number(x.ActivityId) === 387; });
   assert(pInfo && pInfo.ActPyramidInfo && Number(pInfo.ActPyramidInfo.TotalDrawCount) === 2, "pyramid total draw count not persisted");
   const pSelect = await call("CSActPyramidSelectBigReward", { ActivityId: 387, BigRewardId: 1000225, DefaultBigRewardId: 1000225 }, "SCActPyramidSelectBigReward");
-  assert(pSelect.obj !== undefined, "pyramid select big reward failed");
+  const pSelectPush = await pushed(pSelect.cid, "SCNotifyActivityInfo");
+  const pSelectInfo = (pSelectPush.obj.Infos || []).find(function (x) { return Number(x.ActivityId) === 387; });
+  assert(pSelectInfo && pSelectInfo.ActPyramidInfo && Number(pSelectInfo.ActPyramidInfo.SelectBigRewardId) === 1000225 && Number(pSelectInfo.ActPyramidInfo.DefaultSelectBigRewardId) === 1000225, "pyramid big reward selection persisted in activity info");
   log("pyramid draw ok (2 results, big reward selected)");
 
   // ---- 4) Eggs (activity 1090501) ----
@@ -250,7 +256,9 @@ async function main() {
   const bpClaim = await call("CSGetBpActivityRewardReq", { BattlePassId: 7001 }, "SCGetBpActivityRewardResp");
   assert(Number(bpClaim.obj.RewardId) > 0 && (bpClaim.obj.Items || []).length > 0, "battle pass free reward not granted");
   const bpBuy = await call("CSActivityBattlePassBuyCounterReq", { ActivityId: 7001, Count: 1 }, "SCActivityBattlePassBuyCounterResp");
-  assert(bpBuy.obj !== undefined, "battle pass buy counter failed");
+  assert(Number(bpBuy.obj.ActivityId) === 7001, "battle pass buy counter should echo activity 7001");
+  const bpInfoPush = await pushed(bpBuy.cid, "SCNotifyActivityInfo");
+  assert((bpInfoPush.obj.Infos || []).some(function (x) { return Number(x.ActivityId) === 7001; }), "battle pass buy counter should push refreshed activity info");
   log("battle pass ok (free reward claimed)");
 
   console.log("\nALL ACTIVITY REGRESSION CHECKS PASSED");

@@ -7,6 +7,18 @@
  * Usage: node test_social_ext.js
  */
 
+// Batch D: 未显式传入 ZH_DATA_DIR 时自动隔离到系统临时目录，避免污染 server/data/。
+if (!process.env.ZH_DATA_DIR) {
+  const __isoFs = require("fs");
+  const __isoOs = require("os");
+  const __isoPath = require("path");
+  const __isoDir = __isoPath.join(__isoOs.tmpdir(), "zh-social-test-" + process.pid + "-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e6).toString(36));
+  process.env.ZH_DATA_DIR = __isoDir;
+  process.on("exit", function () {
+    try { __isoFs.rmSync(__isoDir, { recursive: true, force: true }); } catch (e) {}
+  });
+}
+
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
@@ -46,6 +58,7 @@ store.runWithSave(saveKey, function () {
   const called = new Set();
   function call(name, body) {
     called.add(name);
+    assert(handlers.isExplicit(name), name + " is not explicitly dispatched");
     const responses = handlers.handle(ctx, { name: name, body: body || {} });
     assert(Array.isArray(responses) && responses.length > 0, name + " returned no responses (explicit=" + handlers.isExplicit(name) + ")");
     responses.forEach(function (r) {
@@ -379,6 +392,19 @@ store.runWithSave(saveKey, function () {
     sb.player.realm = 11;
     s.slg.x = 3; s.slg.y = 4;
     sb.slg.x = 5; sb.slg.y = 6;
+    // 第三名角色丙：用于验证师父达到收徒上限后无法重复收徒。
+    const saveKeyC = "u_" + (userId + 2) + "_s_1";
+    const userIdC = userId + 2;
+    let sc = null;
+    store.runWithSave(saveKeyC, function () {
+      sc = store.loadSave(saveKeyC, { userId: userIdC, serverId: 1, roleId: userIdC, name: "交易测试丙" });
+      sc.player.realm = 11;
+      sc.slg.x = 7; sc.slg.y = 8;
+      store.save();
+    });
+    function asC(fn) {
+      return store.runWithSave(saveKeyC, function () { return fn(sc); });
+    }
     s.gears = (s.gears || []).filter(function (g) { return Number(g.uid) !== 90001 && Number(g.uid) !== 90002; });
     s.gears.push({ uid: 90001, cfgId: 888001, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
     s.gears.push({ uid: 90002, cfgId: 888002, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
@@ -388,6 +414,11 @@ store.runWithSave(saveKey, function () {
     let brFail = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "境界不足" }); });
     assert(!first(brFail).Info.RoleId && !(sb.shitu.sent || []).length, "shitu apply rejected below realm gate");
     sb.player.realm = 11;
+
+    // 甲尚未收徒时，丙向甲提交拜师申请（挂起，等待上限验证）
+    let cr = asC(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "丙求入门" }); });
+    assert(Number(first(cr).Info.RoleId) === userId, "shitu third role apply accepted before master is full");
+    assert(s.shitu.received.some(function (x) { return Number(x.roleId) === userIdC && Number(x.infoType) === 1; }), "shitu third role pending apply recorded on master");
 
     // 乙向甲拜师（同时向对端推送已收申请）
     pushes.length = 0;
@@ -440,7 +471,17 @@ store.runWithSave(saveKey, function () {
     let pageB = first(br2);
     assert(pageB.ShiFuInfo && Number(pageB.ShiFuInfo.RoleId) === userId && Number(pageB.ShiFuInfo.MainCityLv) === 15, "shitu page disciple shifu info");
 
-    // 无法重复收徒（已达到上限）
+    // 无法重复收徒（已达到上限）：tudi_maximum=1，甲已有乙，丙的挂起申请即使被接受也必须拒绝
+    assert((s.shitu.tudiIds || []).length === 1 && Number(s.shitu.tudiIds[0]) === userIdB, "shitu master at tudi maximum");
+    r = call("CSHandleShiTuReceivedApplyReq", { InfoType: 1, RoleId: userIdC, IsAccept: true });
+    assert(first(r).IsAccept === false, "shitu accept third tudi rejected at limit");
+    assert((s.shitu.tudiIds || []).length === 1 && Number(s.shitu.tudiIds[0]) === userIdB, "shitu master tudi list unchanged after over-limit accept");
+    assert(Number(sc.shitu.shifuId || 0) === 0, "shitu rejected third disciple not bound to master");
+    // 丙撤销后再申诉：达到上限时新申请也在发送入口被拒绝
+    asC(function () { return call("CSRevokeShiTuApplyReq", { InfoType: 1, RoleId: userId }); });
+    cr = asC(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "满员再拜" }); });
+    assert(!Number(first(cr).Info.RoleId) && !(sc.shitu.sent || []).some(function (x) { return Number(x.roleId) === userId; }), "shitu apply rejected when master tudi full");
+    assert((s.shitu.tudiIds || []).length === 1 && Number(s.shitu.tudiIds[0]) === userIdB, "shitu over-limit apply leaves master unchanged");
     // 师父灌顶（每日一次）
     r = call("CSShiFuGiveBuffReq", { RoleId: userIdB });
     let buff = first(r);
