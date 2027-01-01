@@ -15,7 +15,8 @@
     "test:guild": "node test_guild.js",
     "test:social-ext": "node test_social_ext.js",
     "test:activity-minigames": "node test_activity_minigames.js",
-    "test:issue2": "node test_issue2.js"
+    "test:issue2": "node test_issue2.js",
+    "test:admin": "node test_admin_api.js"
   },
   "keywords": [],
   "author": "",

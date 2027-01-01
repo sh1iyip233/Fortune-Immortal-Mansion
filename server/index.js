@@ -20,6 +20,12 @@ const accounts = require("./lib/accounts");
 const chat = require("./lib/chat");
 const paths = require("./lib/paths");
 
+const SERVER_STARTED_AT = Date.now();
+const ADMIN_DIST_DIR = process.env.ZH_ADMIN_DIST
+  ? path.resolve(process.env.ZH_ADMIN_DIST)
+  : path.join(paths.PROJECT_ROOT, "admin", "dist");
+let adminApi = null;
+
 // Request journal: set ZH_LOG=0 to disable. Every decoded request and every
 // emitted response is appended as one JSON line, so client UI coverage can be
 // audited from the real game rather than guessed.
@@ -134,8 +140,8 @@ function makeContext(socket) {
     journal: function (entry) {
       try { journal(entry); } catch (e) {}
     },
-    ws: socket,
-    session: socket.session,
+    ws: socket || null,
+    session: socket && socket.session ? socket.session : null,
     isRoleOnline: function (roleId) {
       const rid = Number(roleId) || 0;
       if (rid <= 0) return false;
@@ -400,6 +406,161 @@ function sendControlLogoff(sock, reason) {
   }
 }
 
+// ---- admin helpers: online list / kick / static hosting ----
+function getOnlinePlayers() {
+  const map = new Map();
+  clients.forEach(function (sock) {
+    if (!sock || sock.readyState !== 1 || !sock.session) return;
+    const sess = sock.session;
+    if (!sess.authed || !sess.saveKey) return;
+    const key = sess.saveKey;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = {
+        roleId: Number(sess.roleId) || 0,
+        userId: Number(sess.userId) || 0,
+        username: sess.username || "",
+        nickname: sess.nickname || "",
+        saveKey: sess.saveKey,
+        serverId: Number(sess.serverId) || 0,
+        sockets: 0
+      };
+      map.set(key, entry);
+    }
+    entry.sockets++;
+  });
+  return Array.from(map.values());
+}
+
+function kickRole(roleId, reason) {
+  const rid = Number(roleId) || 0;
+  let kicked = 0;
+  if (rid <= 0) return 0;
+  clients.forEach(function (sock) {
+    if (!sock || sock.readyState !== 1 || !sock.session) return;
+    const sess = sock.session;
+    if (sess.saveKey && Number(sess.roleId) === rid) {
+      kicked++;
+      sess.authed = false;
+      sess.token = "";
+      clearBoundSession(sess);
+      sendControlLogoff(sock, reason === undefined ? 2 : reason);
+    }
+  });
+  return kicked;
+}
+
+function kickUser(userId, reason) {
+  const uid = Number(userId) || 0;
+  let kicked = 0;
+  if (uid <= 0) return 0;
+  clients.forEach(function (sock) {
+    if (!sock || sock.readyState !== 1 || !sock.session) return;
+    const sess = sock.session;
+    if (Number(sess.userId) === uid) {
+      kicked++;
+      sess.authed = false;
+      sess.token = "";
+      clearBoundSession(sess);
+      sendControlLogoff(sock, reason === undefined ? 2 : reason);
+    }
+  });
+  return kicked;
+}
+
+const ADMIN_MIME = {
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".js": "application/javascript",
+  ".mjs": "application/javascript",
+  ".css": "text/css",
+  ".json": "application/json",
+  ".map": "application/json",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".txt": "text/plain",
+  ".xml": "application/xml",
+  ".wasm": "application/wasm",
+  ".mp3": "audio/mpeg",
+  ".mp4": "video/mp4"
+};
+
+function serveAdminStatic(req, res, pathname) {
+  const method = String(req.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+    return;
+  }
+  const distDir = path.resolve(ADMIN_DIST_DIR);
+  const indexFile = path.join(distDir, "index.html");
+  if (!fs.existsSync(indexFile)) {
+    sendJson(res, 404, { ok: false, error: "管理后台前端尚未构建（缺少 admin/dist/index.html）" });
+    return;
+  }
+  let rel = pathname === "/admin" ? "/" : pathname.slice("/admin".length);
+  if (!rel.startsWith("/")) rel = "/" + rel;
+  let decoded = rel;
+  try { decoded = decodeURIComponent(rel); } catch (e) { decoded = rel; }
+  const relNorm = decoded.replace(/\\/g, "/").replace(/^\/+/, "");
+  const segments = relNorm.split("/").filter(Boolean);
+  if (segments.indexOf("..") >= 0) {
+    sendJson(res, 404, { ok: false, error: "not found" });
+    return;
+  }
+  let filePath = null;
+  if (relNorm) {
+    const cand = path.resolve(distDir, relNorm);
+    const rootWithSep = distDir + path.sep;
+    if (cand === distDir || cand.startsWith(rootWithSep)) {
+      try {
+        if (fs.existsSync(cand) && fs.statSync(cand).isFile()) filePath = cand;
+      } catch (e) { /* fall through to SPA fallback */ }
+    }
+  }
+  // /admin, /admin/ and unknown client routes fall back to index.html.
+  if (!filePath) filePath = indexFile;
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = ADMIN_MIME[ext] || "application/octet-stream";
+  const withCharset = /^text\//.test(mime) || mime === "application/javascript" || mime === "application/json" || mime === "application/xml";
+  let content;
+  try {
+    content = fs.readFileSync(filePath);
+  } catch (e) {
+    sendJson(res, 500, { ok: false, error: "读取静态资源失败" });
+    return;
+  }
+  res.writeHead(200, {
+    "Content-Type": mime + (withCharset ? "; charset=utf-8" : ""),
+    "Content-Length": content.length,
+    "Cache-Control": path.basename(filePath) === "index.html" ? "no-cache" : "public, max-age=31536000, immutable"
+  });
+  if (method === "HEAD") res.end();
+  else res.end(content);
+}
+
+function initAdminApi() {
+  const createAdminApi = require("./lib/admin_api");
+  const pushCtx = makeContext(null);
+  adminApi = createAdminApi({
+    startedAt: SERVER_STARTED_AT,
+    adminDistDir: ADMIN_DIST_DIR,
+    getOnlinePlayers: getOnlinePlayers,
+    kickRole: kickRole,
+    kickUser: kickUser,
+    pushToRole: pushCtx.pushToRole,
+    pushToAll: pushCtx.pushToAll
+  });
+}
+
 function handleHttp(req, res) {
   const method = String(req.method || "GET").toUpperCase();
   let urlObj;
@@ -409,6 +570,20 @@ function handleHttp(req, res) {
     return;
   }
   const pathname = urlObj.pathname || "/";
+
+  if (pathname === "/api/admin" || pathname.startsWith("/api/admin/")) {
+    if (!adminApi) {
+      sendJson(res, 503, { ok: false, error: "管理后台接口尚未初始化" });
+      return;
+    }
+    adminApi.handle(req, res, urlObj);
+    return;
+  }
+
+  if (pathname === "/admin" || pathname.startsWith("/admin/")) {
+    serveAdminStatic(req, res, pathname);
+    return;
+  }
 
   if (!pathname.startsWith("/api/")) {
     res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
@@ -443,6 +618,13 @@ function handleHttp(req, res) {
     }
     readJsonBody(req, function (err, body) {
       if (err) return sendJson(res, err.status || 400, { ok: false, error: err.error || "请求格式错误" });
+      if (adminApi && typeof adminApi.checkLoginBan === "function") {
+        const ban = adminApi.checkLoginBan(body && body.username);
+        if (ban && ban.banned) {
+          sendJson(res, 403, { ok: false, error: "账号已被封禁" + (ban.reason ? "：" + ban.reason : "") });
+          return;
+        }
+      }
       const r = accounts.login(body);
       sendJson(res, r.status, r.body);
     });
@@ -491,12 +673,15 @@ function handleHttp(req, res) {
   sendJson(res, 404, { ok: false, error: "not found" });
 }
 
+initAdminApi();
+
 const httpServer = http.createServer(handleHttp);
 httpServer.listen(PORT, HOST, function () {
   console.log("==============================================");
   console.log(" 造化仙府 多账号服务端已启动");
   console.log(" 监听: ws://" + HOST + ":" + PORT + "/ws");
   console.log(" HTTP API: http://" + HOST + ":" + PORT + "/api/auth/*");
+  console.log(" 管理后台: http://" + HOST + ":" + PORT + "/admin  (API: /api/admin/*)");
   console.log(" 存档目录: " + store.SAVES_DIR);
   console.log(" 数据目录: " + paths.DATA_DIR);
   console.log(" 日志目录: " + paths.LOG_DIR);
@@ -779,9 +964,19 @@ wss.on("connection", function (socket, request) {
         responses = handlers.handle(ctx, { name: name, body: body, msgId: frame.msgId, cSerialId: frame.cSerialId });
       }
     } catch (e) {
-      ctx.log("处理异常 " + name + ": " + e.message);
-      journal({ dir: "s2c", req: name, error: e.message });
-      return;
+      const errMsg = (e && e.message) ? e.message : String(e);
+      ctx.log("处理异常 " + name + ": " + errMsg);
+      console.error("[" + ts() + "] 处理异常 " + name + " (msgId=" + frame.msgId + ", cserial=" + frame.cSerialId + "): " + errMsg);
+      if (e && e.stack) console.error("[" + ts() + "] " + e.stack);
+      journal({ dir: "s2c", req: name, error: errMsg });
+      const fallbackName = typeof handlers.resolveResponseName === "function"
+        ? handlers.resolveResponseName(name)
+        : null;
+      if (fallbackName) {
+        responses = [{ name: fallbackName, obj: {} }];
+      } else {
+        return;
+      }
     }
 
     journal({
