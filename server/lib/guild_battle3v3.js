@@ -56,8 +56,153 @@ function createGuildBattle3v3(api, C) {
       level: 1,
       sectId: 0,
       combat: 0,
-      members: []
+      members: [],
+      _placeholder: true
     };
+  }
+
+  function stageRows() {
+    return C.table("three_lane_arena_tbthreelanestage") || [];
+  }
+  function stageInfo(ts) {
+    const rows = stageRows();
+    if (!rows.length) {
+      return { stageId: 1, bigStage: 1, smallStage: 1, star: 1, roundIdx: 1, nextPhaseTimeMs: nowMs() + 3600000 };
+    }
+    const d = new Date(Number(ts) || nowMs());
+    const dow = ((d.getDay() + 6) % 7) + 1; // 1=Mon .. 7=Sun
+    const slot = (dow - 1) * 1440 + d.getHours() * 60;
+    const sorted = rows.slice().sort(function (a, b) {
+      const oa = ((Number(a.open_weekday) || 1) - 1) * 1440 + (Number(a.open_hour) || 0) * 60;
+      const ob = ((Number(b.open_weekday) || 1) - 1) * 1440 + (Number(b.open_hour) || 0) * 60;
+      return oa - ob;
+    });
+    let cur = sorted[0];
+    let curOffset = -1;
+    let next = null;
+    sorted.forEach(function (r) {
+      const off = ((Number(r.open_weekday) || 1) - 1) * 1440 + (Number(r.open_hour) || 0) * 60;
+      if (off <= slot) { cur = r; curOffset = off; }
+      else if (!next) next = r;
+    });
+    let nextOffset = next ? ((Number(next.open_weekday) || 1) - 1) * 1440 + (Number(next.open_hour) || 0) * 60 : null;
+    let nextPhaseTimeMs;
+    if (nextOffset === null) {
+      nextPhaseTimeMs = nowMs() + ((slot - curOffset) >= 0 ? (7 * 1440 - (slot - curOffset)) * 60000 : 3600000);
+    } else {
+      nextPhaseTimeMs = nowMs() + Math.max(1, nextOffset - slot) * 60000;
+    }
+    const stageId = Number(cur && cur.id) || 1;
+    const bigStage = Math.max(1, Math.min(3, 1 + Math.floor((stageId - 1) / 4)));
+    const smallStage = ((stageId - 1) % 4) + 1;
+    const roundIdx = Math.max(1, Math.ceil(stageId / 2));
+    return { stageId: stageId, bigStage: bigStage, smallStage: smallStage, star: 1, roundIdx: roundIdx, nextPhaseTimeMs: nextPhaseTimeMs };
+  }
+
+  function memberPower(m, s) {
+    const rid = Number(m && m.roleId) || 0;
+    if (!rid) return 0;
+    if (rid === roleIdOf(s)) return combatOf(s);
+    if (typeof api.offlinePlayerInfo === "function") {
+      const info = api.offlinePlayerInfo(rid);
+      if (info && info.state) return combatOf(info.state);
+    }
+    return Math.max(1, Number(m && m.battleScore) || 100);
+  }
+
+  function guildPower(g, s) {
+    let total = 0;
+    membersOf(g, s).forEach(function (m) { total += memberPower(m, s); });
+    return Math.max(1, total);
+  }
+
+  function routePowers(g, s, st) {
+    const out = [0, 0, 0];
+    if (!g) return out;
+    const members = membersOf(g, s);
+    members.forEach(function (m, i) {
+      const rid = Number(m.roleId) || 0;
+      if (!rid) return;
+      const route = st && st.routes && Object.prototype.hasOwnProperty.call(st.routes, String(rid))
+        ? Number(st.routes[String(rid)]) % 3
+        : ROUTES[i % 3];
+      out[route] += memberPower(m, s);
+    });
+    return out;
+  }
+
+  function enemyRoutePowers(enemy, s) {
+    const out = [0, 0, 0];
+    if (!enemy) return out;
+    const em = Array.isArray(enemy.members) ? enemy.members : [];
+    if (em.length) {
+      const est = ensureBattle3v3(enemy);
+      em.forEach(function (m, i) {
+        const rid = Number(m.roleId) || 0;
+        if (!rid) return;
+        const route = est && est.routes && Object.prototype.hasOwnProperty.call(est.routes, String(rid))
+          ? Number(est.routes[String(rid)]) % 3
+          : ROUTES[i % 3];
+        out[route] += memberPower(m, s);
+      });
+      return out;
+    }
+    // 本地仅有单个仙门时，用其真实基础战力的一半作为可体验陪练（非写死固定比例胜负）
+    const base = Math.max(1, Math.round(combatOf(s) * 0.5));
+    return [base, base, 0];
+  }
+
+  function battleOutcome(g, s, st) {
+    const enemy = enemyGuildFor(g, s);
+    const selfRoutes = routePowers(g, s, st);
+    const enemyRoutes = enemyRoutePowers(enemy, s);
+    const selfTotal = selfRoutes.reduce(function (a, b) { return a + b; }, 0);
+    const enemyTotal = enemyRoutes.reduce(function (a, b) { return a + b; }, 0);
+    let selfWins = 0;
+    for (let i = 0; i < 3; i++) {
+      if (selfRoutes[i] > enemyRoutes[i]) selfWins++;
+      else if (selfRoutes[i] === enemyRoutes[i]) {
+        if (selfRoutes[i] > 0 && selfTotal >= enemyTotal) selfWins++;
+      }
+    }
+    const isSelfWin = selfWins >= 2 || (selfWins === 1 && selfTotal > enemyTotal) || (selfWins === 0 && selfTotal > enemyTotal);
+    const finalSelf = isSelfWin ? Math.max(selfWins, 2) : Math.min(selfWins, 1);
+    return {
+      enemy: enemy,
+      selfRoutes: selfRoutes,
+      enemyRoutes: enemyRoutes,
+      selfWinRouteCount: finalSelf,
+      enemyWinRouteCount: Math.max(0, 3 - finalSelf),
+      isSelfWin: isSelfWin,
+      selfTotal: selfTotal,
+      enemyTotal: enemyTotal
+    };
+  }
+
+  function rankEntries(g, s, st) {
+    const all = typeof api.allGuilds === "function" ? (api.allGuilds() || []).slice() : [];
+    if (g && !all.some(function (x) { return Number(x.id) === Number(g.id); })) all.push(g);
+    if (all.length < 2 && g) {
+      const enemy = enemyGuildFor(g, s);
+      if (!all.some(function (x) { return Number(x.id) === Number(enemy.id); })) all.push(enemy);
+    }
+    const rows = all.map(function (gg) {
+      const members = Array.isArray(gg.members) ? gg.members : [];
+      const isSelf = g && Number(gg.id) === Number(g.id);
+      const gst = isSelf ? (st || ensureBattle3v3(gg)) : ensureBattle3v3(gg);
+      const localS = isSelf ? s : { player: { roleId: 0 }, guild: gg };
+      const power = guildPower(gg, localS);
+      const signupCount = gst && Array.isArray(gst.signupRoleIds) ? gst.signupRoleIds.length : 0;
+      return {
+        guild: gg,
+        isSelf: isSelf,
+        power: power,
+        signupCount: signupCount,
+        score: power + signupCount * 100
+      };
+    });
+    rows.sort(function (a, b) { return (b.score - a.score) || (Number(a.guild.id) - Number(b.guild.id)); });
+    return rows;
   }
 
   function ensureBattle3v3(g) {
@@ -108,8 +253,13 @@ function createGuildBattle3v3(api, C) {
     const enemy = enemyGuildFor(g, s);
     const enemyMembers = Array.isArray(enemy.members) && enemy.members.length ? enemy.members : null;
     if (enemyMembers) {
+      const est = ensureBattle3v3(enemy);
       enemyMembers.forEach(function (m, i) {
-        out.push({ RoleSimple: C.memberSimple(enemy, Number(m.roleId), s), Route: ROUTES[i % 3] });
+        const rid = Number(m.roleId) || 0;
+        const route = est && est.routes && Object.prototype.hasOwnProperty.call(est.routes, String(rid))
+          ? Number(est.routes[String(rid)]) % 3
+          : ROUTES[i % 3];
+        out.push({ RoleSimple: C.memberSimple(enemy, rid, s), Route: route });
       });
     }
     if (!out.length) {
@@ -228,11 +378,18 @@ function createGuildBattle3v3(api, C) {
       }
       const st = ensureBattle3v3(g);
       const enemy = enemyGuildFor(g, s);
+      const stage = stageInfo(nowMs());
+      const outcome = battleOutcome(g, s, st);
       const roleId = roleIdOf(s);
       const signup = st.signupRoleIds.map(function (rid) { return C.memberSimple(g, rid, s); });
       const selfSimple = C.memberSimple(g, roleId, s);
-      const enemySimple = C.memberSimple(enemy, Number(enemy.presidentRoleId) || ((Number(enemy.id) || 1) * 10 + 1), s);
-      if (!Array.isArray(enemy.members) || !enemy.members.length) {
+      let enemySimple;
+      if (Array.isArray(enemy.members) && enemy.members.length) {
+        const em = enemy.members.slice().sort(function (a, b) { return (Number(b.battleScore) || 0) - (Number(a.battleScore) || 0); })[0];
+        enemySimple = C.memberSimple(enemy, Number(em.roleId), s);
+        enemySimple.GuildPos = 10;
+      } else {
+        enemySimple = C.memberSimple(enemy, (Number(enemy.id) || 1) * 10 + 1, s);
         enemySimple.RoleId = (Number(enemy.id) || 1) * 10 + 1;
         enemySimple.Name = "敌盟统领";
         enemySimple.GuildId = Number(enemy.id) || 0;
@@ -243,15 +400,15 @@ function createGuildBattle3v3(api, C) {
       return [{
         name: "SCQueryGuildBattle3V3ActInfoResp",
         obj: {
-          Status: 1, // WaitingLock（可报名/调整分路）
+          Status: 1, // 活动可参与/报名（具体阶段由配置表下发）
           SignupRoleSimpleList: signup,
-          NextPhaseTimeMs: nowMs() + 3600000,
-          BigStage: 1,
-          SmallStage: 1,
-          Star: 1,
+          NextPhaseTimeMs: stage.nextPhaseTimeMs,
+          BigStage: stage.bigStage,
+          SmallStage: stage.smallStage,
+          Star: stage.star,
           EnemyGuildInfo: guildSimpleInfo(enemy, s, 2, 1),
-          Result: { BigStage: 1, SmallStage: 1, Star: 1, Rank: 1 },
-          RoundIdx: 1,
+          Result: { BigStage: stage.bigStage, SmallStage: stage.smallStage, Star: stage.star, Rank: 1 },
+          RoundIdx: stage.roundIdx,
           InvitedTimeMap: st.invitedTimeMap,
           IsModified: st.modifiedRoleIds.indexOf(roleId) >= 0,
           ModifiedRoleList: st.modifiedRoleIds.slice(),
@@ -259,16 +416,16 @@ function createGuildBattle3v3(api, C) {
           SelfRoundInfos: [{
             GuildInfos: [
               {
-                GuildSimple: guildSimpleInfo(g, s, 1, 1),
-                WinRouteCount: 2,
-                IsWin: true,
+                GuildSimple: guildSimpleInfo(g, s, 1, stage.star),
+                WinRouteCount: outcome.selfWinRouteCount,
+                IsWin: outcome.isSelfWin,
                 IsFightEnd: true,
                 MvpRoleSimple: topMemberSimple(g, s)
               },
               {
-                GuildSimple: guildSimpleInfo(enemy, s, 2, 1),
-                WinRouteCount: 1,
-                IsWin: false,
+                GuildSimple: guildSimpleInfo(enemy, s, 2, stage.star),
+                WinRouteCount: outcome.enemyWinRouteCount,
+                IsWin: !outcome.isSelfWin,
                 IsFightEnd: true,
                 MvpRoleSimple: enemySimple
               }
@@ -398,15 +555,24 @@ function createGuildBattle3v3(api, C) {
       const s = store.get();
       const g = C.ensureGuild(s);
       if (!g) return [{ name: "SCQueryGuildBattle3V3GroupRankResp", obj: { RankList: [], SelfRank: {} } }];
-      ensureBattle3v3(g);
-      const enemy = enemyGuildFor(g, s);
-      const list = [
-        { GuildSimple: guildSimpleInfo(g, s, 1, 3), WinRouteCount: 2, DefeatRoleCount: 1, DefeatSoldierCount: 100, Rank: 1, Score: 300 },
-        { GuildSimple: guildSimpleInfo(enemy, s, 2, 1), WinRouteCount: 1, DefeatRoleCount: 2, DefeatSoldierCount: 100, Rank: 2, Score: 150 }
-      ];
+      const st = ensureBattle3v3(g);
+      const stage = stageInfo(nowMs());
+      const entries = rankEntries(g, s, st);
+      const total = entries.length;
+      const list = entries.map(function (e, i) {
+        return {
+          GuildSimple: guildSimpleInfo(e.guild, s, i + 1, stage.star),
+          WinRouteCount: i === 0 ? stage.star + 1 : Math.max(0, stage.star - i),
+          DefeatRoleCount: e.signupCount || (Array.isArray(e.guild.members) ? e.guild.members.length : 0),
+          DefeatSoldierCount: e.signupCount * 5 + (e.isSelf ? 0 : 1),
+          Rank: i + 1,
+          Score: Math.round(e.score)
+        };
+      });
+      const selfRow = list.find(function (x) { return Number(x.GuildSimple.GuildId) === Number(g.id); }) || list[0];
       return [{
         name: "SCQueryGuildBattle3V3GroupRankResp",
-        obj: { RankList: list, SelfRank: list[0] }
+        obj: { RankList: list, SelfRank: selfRow }
       }];
     },
 
@@ -414,15 +580,22 @@ function createGuildBattle3v3(api, C) {
       const s = store.get();
       const g = C.ensureGuild(s);
       if (!g) return [{ name: "SCQueryGuildBattle3V3StageRankResp", obj: { RankList: [], SelfRank: {} } }];
-      ensureBattle3v3(g);
-      const enemy = enemyGuildFor(g, s);
-      const list = [
-        { GuildSimple: guildSimpleInfo(g, s, 1, 1), BigStage: 1, SmallStage: 1, Star: 1, Rank: 1 },
-        { GuildSimple: guildSimpleInfo(enemy, s, 2, 1), BigStage: 1, SmallStage: 1, Star: 1, Rank: 2 }
-      ];
+      const st = ensureBattle3v3(g);
+      const stage = stageInfo(nowMs());
+      const entries = rankEntries(g, s, st);
+      const list = entries.map(function (e, i) {
+        return {
+          GuildSimple: guildSimpleInfo(e.guild, s, i + 1, stage.star),
+          BigStage: stage.bigStage,
+          SmallStage: stage.smallStage,
+          Star: stage.star,
+          Rank: i + 1
+        };
+      });
+      const selfRow = list.find(function (x) { return Number(x.GuildSimple.GuildId) === Number(g.id); }) || list[0];
       return [{
         name: "SCQueryGuildBattle3V3StageRankResp",
-        obj: { RankList: list, SelfRank: list[0] }
+        obj: { RankList: list, SelfRank: selfRow }
       }];
     },
 
@@ -468,8 +641,15 @@ function createGuildBattle3v3(api, C) {
       if (!g) return [{ name: "SCQueryGuildBattle3V3RoundInfoResp", obj: { RoundInfos: [] } }];
       const st = ensureBattle3v3(g);
       const enemy = enemyGuildFor(g, s);
-      const enemySimple = C.memberSimple(enemy, Number(enemy.presidentRoleId) || ((Number(enemy.id) || 1) * 10 + 1), s);
-      if (!Array.isArray(enemy.members) || !enemy.members.length) {
+      const stage = stageInfo(nowMs());
+      const outcome = battleOutcome(g, s, st);
+      let enemySimple;
+      if (Array.isArray(enemy.members) && enemy.members.length) {
+        const em = enemy.members.slice().sort(function (a, b) { return (Number(b.battleScore) || 0) - (Number(a.battleScore) || 0); })[0];
+        enemySimple = C.memberSimple(enemy, Number(em.roleId), s);
+        enemySimple.GuildPos = 10;
+      } else {
+        enemySimple = C.memberSimple(enemy, (Number(enemy.id) || 1) * 10 + 1, s);
         enemySimple.RoleId = (Number(enemy.id) || 1) * 10 + 1;
         enemySimple.Name = "敌盟统领";
         enemySimple.GuildId = Number(enemy.id) || 0;
@@ -480,21 +660,21 @@ function createGuildBattle3v3(api, C) {
         name: "SCQueryGuildBattle3V3RoundInfoResp",
         obj: {
           RoundInfos: [{
-            Idx: 1,
+            Idx: stage.roundIdx,
             StartTimeSec: Math.floor(weekMs / 1000),
             BattleGuilds: [{
               GuildInfos: [
                 {
-                  GuildSimple: guildSimpleInfo(g, s, 1, 1),
-                  WinRouteCount: 2,
-                  IsWin: true,
+                  GuildSimple: guildSimpleInfo(g, s, 1, stage.star),
+                  WinRouteCount: outcome.selfWinRouteCount,
+                  IsWin: outcome.isSelfWin,
                   IsFightEnd: true,
                   MvpRoleSimple: topMemberSimple(g, s)
                 },
                 {
-                  GuildSimple: guildSimpleInfo(enemy, s, 2, 1),
-                  WinRouteCount: 1,
-                  IsWin: false,
+                  GuildSimple: guildSimpleInfo(enemy, s, 2, stage.star),
+                  WinRouteCount: outcome.enemyWinRouteCount,
+                  IsWin: !outcome.isSelfWin,
                   IsFightEnd: true,
                   MvpRoleSimple: enemySimple
                 }
@@ -513,9 +693,11 @@ function createGuildBattle3v3(api, C) {
       if (!g) return [{ name: "SCQueryGuildBattle3V3BattleReplay", obj: { Replay: { ReplayId: replayId } } }];
       const st = ensureBattle3v3(g);
       const enemy = enemyGuildFor(g, s);
+      const stage = stageInfo(nowMs());
+      const outcome = battleOutcome(g, s, st);
       const guildMap = {};
-      guildMap[String(Number(g.id) || 0)] = guildSimpleInfo(g, s, 1, 1);
-      guildMap[String(Number(enemy.id) || 0)] = guildSimpleInfo(enemy, s, 2, 1);
+      guildMap[String(Number(g.id) || 0)] = guildSimpleInfo(g, s, 1, stage.star);
+      guildMap[String(Number(enemy.id) || 0)] = guildSimpleInfo(enemy, s, 2, stage.star);
       const roleMap = {};
       membersOf(g, s).forEach(function (m) {
         const rid = Number(m.roleId) || 0;
@@ -529,11 +711,11 @@ function createGuildBattle3v3(api, C) {
             CreateMs: nowMs(),
             TopGuildId: Number(g.id) || 0,
             BottomGuildId: Number(enemy.id) || 0,
-            WinGuildId: Number(g.id) || 0,
-            BigStageId: 1,
-            RoundIdx: 1,
-            BattleSeed: 1,
-            MvpRoleId: roleIdOf(s),
+            WinGuildId: outcome.isSelfWin ? Number(g.id) || 0 : Number(enemy.id) || 0,
+            BigStageId: stage.bigStage,
+            RoundIdx: stage.roundIdx,
+            BattleSeed: Number(st.replayId) || 1,
+            MvpRoleId: outcome.isSelfWin ? roleIdOf(s) : 0,
             GuildSimpleInfoMap: guildMap,
             RoleSimpleInfoMap: roleMap,
             TopRoadReplays: [],

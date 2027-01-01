@@ -35,27 +35,79 @@ function createPveHandlers(api) {
     }
   });
 
-  function loginPushes() {
-    const out = [];
+  function safePush(out, source, builder) {
     try {
-      const s = api.store.get();
-      if (s) {
-        const st = C.stateFor(s, "lingqi", function () {
-          return { unlocked: [], gained: 100, used: 0, lingqiPoint: 100, lastTick: Math.floor(Date.now() / 1000), effectMap: {} };
-        });
-        out.push({
-          name: "SCZongMenLingQiInfo",
+      const frame = builder();
+      if (frame && frame.name) out.push(frame);
+    } catch (e) {
+      console.warn("[pve_handlers] loginPushes " + source + " failed:", e && e.message);
+    }
+  }
+
+  // 登录/重连状态推送：接受 (s, ctx)，s 为空时回退到当前存档。
+  function loginPushes(s, ctx) {
+    const out = [];
+    let state = s;
+    if (!state || typeof state !== "object" || !state.player) {
+      try { state = api.store && typeof api.store.get === "function" ? api.store.get() : null; } catch (e) { state = null; }
+    }
+    if (!state) return out;
+    safePush(out, "lingqi", function () {
+      const st = C.stateFor(state, "lingqi", function () {
+        return { unlocked: [], gained: 100, used: 0, lingqiPoint: 100, lastTick: Math.floor(Date.now() / 1000), effectMap: {} };
+      });
+      return {
+        name: "SCZongMenLingQiInfo",
+        obj: {
+          UnLockBookIds: (st.unlocked || []).map(Number),
+          GainedBookPoints: Number(st.gained) || 0,
+          UsedBookPoints: Number(st.used) || 0,
+          EffectMap: st.effectMap || {},
+          LastTickTimeStampSecond: Number(st.lastTick) || Math.floor(Date.now() / 1000),
+          CurrentLingQiPoint: Number(st.lingqiPoint) || 0
+        }
+      };
+    });
+    if (state.pve && state.pve.climbing && typeof state.pve.climbing === "object") {
+      safePush(out, "climbing", function () {
+        const cst = state.pve.climbing;
+        return {
+          name: "SCClimbingInfoResp",
           obj: {
-            UnLockBookIds: (st.unlocked || []).map(Number),
-            GainedBookPoints: Number(st.gained) || 0,
-            UsedBookPoints: Number(st.used) || 0,
-            EffectMap: st.effectMap || {},
-            LastTickTimeStampSecond: Number(st.lastTick) || Math.floor(Date.now() / 1000),
-            CurrentLingQiPoint: Number(st.lingqiPoint) || 0
+            ClimbingInfo: {
+              level: Number(cst.level) || 10001,
+              rewardedChapter: (cst.rewardedChapter || []).map(Number),
+              rewardedMilestone: (cst.rewardedMilestone || []).map(Number),
+              rewardedPersonalMilestone: (cst.rewardedPersonalMilestone || []).map(Number)
+            }
           }
-        });
-      }
-    } catch (e) {}
+        };
+      });
+    }
+    if (state.pve && state.pve.tiannan && state.pve.tiannan.activities) {
+      safePush(out, "tiannan", function () {
+        const acts = state.pve.tiannan.activities;
+        const key = Object.keys(acts)[0];
+        const st = key ? acts[key] : null;
+        if (!st || typeof st !== "object") return null;
+        return {
+          name: "SCTiannanInfoResp",
+          obj: {
+            Info: {
+              ActivityId: Number(st.activityId) || 1,
+              Level: Number(st.level) || 1,
+              Exp: Number(st.exp) || 0,
+              TicketCount: Number(st.ticketCount) || 0,
+              NextRecoverTime: Math.floor((Number(st.nextRecoverTime) || 0) / 1000),
+              Sequence: Number(st.sequence) || 1,
+              CurrentEvent: st.currentEvent || undefined,
+              CanCatchUp: !!st.canCatchUp,
+              JourneyCount: Number(st.journeyCount) || 0
+            }
+          }
+        };
+      });
+    }
     return out;
   }
 

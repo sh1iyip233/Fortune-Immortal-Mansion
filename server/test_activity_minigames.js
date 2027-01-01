@@ -12,6 +12,7 @@ const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
 const fs = require("fs");
 const world = require("./lib/world_state");
+const cifuModule = require("./lib/activity_cifu");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -135,7 +136,30 @@ store.runWithSave(saveKey, function () {
   info = pushInfo(r, 360);
   assert(Number(info.MTreeActInfo.MTreeList[0].CfgId) === 10002 && Number(info.MTreeActInfo.MTreeList[0].LastTreeCfgId) === 10002, "lastCfgId not cleared/aligned on non-switch commit");
   assert(Number(info.MTreeActInfo.MTreeList[0].Progress) === 1, "money tree progress should be 1 after post-switch commit");
-  log("元宝树：提交扣道具/聚宝盆积分/每日奖励/历史已读/10次切树与lastCfgId清理");
+
+  // 聚宝盆进度池：接入 tbtreeset.base_pool / base_reward / pool_reward_item / reward_increase。
+  const mtState = s.activities["360"].data.moneyTree;
+  mtState.poolProgress = 2960;
+  mtState.poolClaimed = [];
+  const mtItemBefore = Number(s.items["1000020"]) || 0;
+  r = withRandom([0], function () { return call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 2 }); });
+  resp = find(r, "SCActMoneyTreeCommitResp").obj;
+  assert(mtState.poolProgress === 3000 && mtState.poolClaimed.indexOf(3000) >= 0, "money tree pool progress threshold reached");
+  assert((resp.Items || []).some(function (it) { return Number(it.ItemId) === 1000020 && Number(it.ItemNum) === 500; }), "money tree pool base_reward granted");
+  assert(Number(s.items["1000020"]) === mtItemBefore - 20 + 500, "money tree pool reward added to inventory: got " + s.items["1000020"]);
+
+  // 累计天数：跨日后 cumulativeDay 递增，day1-7 每日奖励按累计天数行生效。
+  mtState.moneyTreeDayKey = "2000-01-01";
+  mtState.dayKey = "2000-01-01";
+  mtState.cumulativeDay = 1;
+  mtState.dailyScore = 0;
+  mtState.dailyScoreRewardTaken = 0;
+  r = withRandom([0], function () { return call("CSActMoneyTreeCommitReq", { ActivityId: 360, Type: 1 }); });
+  assert(Number(mtState.cumulativeDay) === 2 && Number(mtState.dailyScore) === 20, "money tree cumulative day advances on new calendar day");
+  mtState.dailyScore = 100;
+  r = call("CSActTakeMoneyTreeDailyRewardReq", { ActivityId: 360 });
+  assert((first(r).Items || []).length > 0 && Number(mtState.dailyScoreRewardTaken) === 100, "money tree day2 daily reward granted via cumulative day row");
+  log("元宝树：提交扣道具/聚宝盆积分与进度池奖励/每日奖励/历史已读/10次切树与lastCfgId清理/累计天数day1-7");
 
   // ================= 2) 赐福/福袋（活动 1080501，act_type 90）=================
   s.items["2"] = 5000;
@@ -181,7 +205,27 @@ store.runWithSave(saveKey, function () {
   s.activities["1080501"].data.ciFu.fuDaiConfigId = 1;
   r = call("CSActivityCiFuCancelFuDaiReq", { ConfigId: 1080501 });
   assert(Number(pushInfo(r, 1080501).CiFuInfo.FuDaiConfigId) === 0, "cifu lucky bag not cleared after cancel");
-  log("赐福：免费/付费抽奖、赐福槽购买取消、福袋购买取消、进度档位奖励");
+
+  // 多连抽多个福袋：首个进入槽位，后续福袋自动折算奖励并汇总返回，不再覆盖丢失。
+  s.items["2"] = 5000;
+  s.activities["1080501"].data.ciFu.fuDaiConfigId = 0;
+  // 1080501 luckydraw_weight=[1,10] 命中率 0.1；固定 Math.random=0 连续命中 lucky 1。
+  r = withRandom([0, 0, 0, 0, 0, 0], function () {
+    return call("CSActivityCiFuLotteryReq", { ConfigId: 1080501, IsFree: false, LotteryCount: 2 });
+  });
+  resp = first(r);
+  const luckyCounts = {};
+  (resp.Items || []).forEach(function (it) {
+    luckyCounts[Number(it.ItemId)] = (luckyCounts[Number(it.ItemId)] || 0) + Number(it.ItemNum || 0);
+  });
+  assert(Number(s.activities["1080501"].data.ciFu.fuDaiConfigId) === 1, "cifu multi-draw keeps first lucky bag in slot");
+  assert(Number(luckyCounts[1001001] || 0) === 1, "cifu multi-draw extra lucky bag reward aggregated, got " + JSON.stringify(luckyCounts));
+  // 排行表基础查询：按活动 rank_id 返回 7 档区间奖励。
+  const rankRows = cifuModule.rankRows(1080501);
+  assert(Array.isArray(rankRows) && rankRows.length === 7, "cifu rank rows loaded from table");
+  assert(Number(rankRows[0].interval[0]) === 1 && Number(rankRows[rankRows.length - 1].interval[1]) === 100, "cifu rank intervals sorted");
+  assert(Array.isArray(cifuModule.rankRows(999999)) && cifuModule.rankRows(999999).length === 0, "cifu rank rows unknown activity empty");
+  log("赐福：免费/付费抽奖、多连抽福袋汇总、排行表查询、赐福槽购买取消、福袋购买取消、进度档位奖励");
 
   // ================= 3) 活动开箱/造化莲台（活动 106031，act_type 61）=================
   s.items["122"] = 10;
@@ -310,7 +354,22 @@ store.runWithSave(saveKey, function () {
   (openResp.RewardItems || []).forEach(function (it) { openMap[Number(it.ItemId)] = (openMap[Number(it.ItemId)] || 0) + Number(it.ItemNum); });
   assert(Number(s.items["1001007"]) === 1, "bomb treasure use did not consume item");
   assert(openMap[80007] === 1 && openMap[2102] === 1 && openMap[1000229] === 3, "bomb treasure 1001007 reward mismatch: " + JSON.stringify(openResp.RewardItems));
-  log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成/魂匣开启");
+  // treasure_group 权重随机：命中宝藏时按 [1001007,10,1001008,1] 权重选取。
+  s.items["1001006"] = 100;
+  r = withRandom([0, 0.95], function () {
+    return call("CSActBombBlockV2Req", { ActivityId: 1092301, Pos: 3, Quick: false });
+  });
+  resp = first(r);
+  const grpGrid = resp.RoundResult && resp.RoundResult[0] && resp.RoundResult[0].Grids && resp.RoundResult[0].Grids[0];
+  assert(grpGrid && Number(grpGrid.Item.ItemId) === 1001008, "bomb treasure_group weighted pick selects 1001008: " + JSON.stringify(grpGrid));
+  // 满盘棋盘不应被查询/推送静默清空。
+  s.activities["1092301"].data.bomb.board = [];
+  for (let p = 1; p <= 36; p++) {
+    s.activities["1092301"].data.bomb.board.push({ Pos: p, Item: { ItemId: 60, ItemNum: 1 }, IsBigReward: false });
+  }
+  call("CSActBombCombineChestReq", { ActivityId: 1092301, ItemId: 123456, ItemCount: 3 });
+  assert(s.activities["1092301"].data.bomb.board.length === 36, "bomb full board not cleared by query/push");
+  log("炸弹：点击扣道具/重复点击拒绝/连锁揭格/36格结算/自动开新盘/进度奖励/宝箱合成/魂匣开启/treasure_group权重/满盘不误清");
 
   // ================= 5) 大富翁（活动 107011，act_type 63）=================
   s.items["990033"] = 100;
@@ -709,6 +768,15 @@ store.runWithSave(saveKey, function () {
   assert(Number(first(r).Item.ItemId) === 0 && Number(s.items["990016"]) === 100, "block allowed click before start");
   r = call("CSActivityBlockStartReq", { ActivityId: 91001 });
   assert(pushInfo(r, 91001).BlockInfo.Start === true, "block start not persisted");
+  // 按配置权重布格：生成 15 格权重洗牌布局，点格按布局发奖。
+  const blkState = s.activities["91001"].data.block;
+  const blkLayout = blkState.layout;
+  assert(Array.isArray(blkLayout) && blkLayout.length === 15, "block layout generated with configured rewards");
+  assert(blkLayout.every(function (x) { return Number(x.itemId) > 0 && Number(x.itemNum) > 0; }), "block layout cells valid");
+  // 回合进行中禁止更换大奖。
+  r = call("CSActivityBlockSetBigRewardReq", { ActivityId: 91001, LevelReward: 71, DefaultLevelReward: false });
+  info = pushInfo(r, 91001);
+  assert(Number(info.BlockInfo.LevelReward) === 63, "block rejects changing big reward mid-round");
   // 未揭出大奖前不能进入下一层。
   r = call("CSActivityBlockNextLevelReq", { ActivityId: 91001 });
   assert(Number(pushInfo(r, 91001).BlockInfo.CurrentLevel) === 1, "block advanced level before big reward revealed");
@@ -721,17 +789,31 @@ store.runWithSave(saveKey, function () {
   assert(info.BlockInfo.BlockItems.length === 1 && info.BlockInfo.StoreItems.length === 1 && Number(info.BlockInfo.ConsumedItemCount) === 1, "block state after big tile mismatch");
   r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 2 });
   resp = first(r);
-  assert(resp.IsBigReward === false && Number(resp.Item.ItemId) === 64 && Number(resp.Item.ItemNum) === 2, "block normal tile reward mismatch");
+  assert(resp.IsBigReward === false && Number(resp.Item.ItemId) === Number(blkLayout[0].itemId) && Number(resp.Item.ItemNum) === Number(blkLayout[0].itemNum), "block normal tile reward follows weighted layout");
   r = call("CSActivityBlockBlockReq", { ActivityId: 91001, Pos: 2 });
   assert(Number(first(r).Item.ItemId) === 0 && Number(s.items["990016"]) === 98, "block allowed clicking same tile twice");
   // 领取 StoreItems 并清空。
+  const preStoreInv = JSON.parse(JSON.stringify(s.items));
   r = call("CSActivityBlockGetStoreReward1Req", { ActivityId: 91001 });
-  assert((first(r).Items || []).length === 2, "block store claim items mismatch");
-  assert(Number(s.items["63"]) === blockBefore63 + 80 && Number(s.items["64"]) === blockBefore64 + 2, "block store rewards not added to inventory");
+  const storeClaimed = first(r).Items || [];
+  assert(storeClaimed.length >= 1 && storeClaimed.length <= 2, "block store claim items mismatch: " + JSON.stringify(storeClaimed));
+  storeClaimed.forEach(function (it) {
+    const id = String(Number(it.ItemId));
+    assert((Number(s.items[id]) || 0) === (Number(preStoreInv[id]) || 0) + Number(it.ItemNum), "block store reward item not added: " + id);
+  });
   info = pushInfo(r, 91001);
-  assert(info.BlockInfo.StoreItems.length === 0 && info.BlockInfo.RewardedItems.length === 2, "block store not cleared after claim");
+  assert(info.BlockInfo.StoreItems.length === 0 && info.BlockInfo.RewardedItems.length === storeClaimed.length, "block store not cleared after claim");
   r = call("CSActivityBlockGetStoreReward1Req", { ActivityId: 91001 });
   assert((first(r).Items || []).length === 0, "block store claimed twice");
+  // 接入 act_block_tbact_block.activity_task：同步任务并推送/展示已领任务。
+  const blkTaskIds = [910101, 910102, 910103, 910104, 910105, 910106];
+  assert(blkTaskIds.every(function (tid) { return s.tasks.some(function (t) { return Number(t.taskId) === tid; }); }), "block activity_task synced into tasks");
+  const blkTask101 = s.tasks.find(function (t) { return Number(t.taskId) === 910101; });
+  assert(blkTask101 && Number(blkTask101.status) === 1, "block activity task 910101 progressed by condition");
+  blkTask101.status = 2;
+  r = call("CSActivityBlockGetStoreReward1Req", { ActivityId: 91001 });
+  info = pushInfo(r, 91001);
+  assert(Array.isArray(info.RewardedTaskIds) && info.RewardedTaskIds.map(Number).indexOf(910101) >= 0, "block activity RewardedTaskIds exposed in activity info");
   // 进入下一层并推进到第 5 层领取进度奖励。
   r = call("CSActivityBlockNextLevelReq", { ActivityId: 91001 });
   info = pushInfo(r, 91001);
@@ -747,7 +829,7 @@ store.runWithSave(saveKey, function () {
   assert((first(r).Items || []).length > 0, "block goal progress reward 5 not granted");
   r = call("CSGetActivityRewardReq", { ActivityId: 91001, RewardId: 5 });
   assert((first(r).Items || []).length === 0, "block goal progress reward granted twice");
-  log("方块：自选大奖、开始/点格扣道具/重复拒绝、商店奖励领取、下一层推进、进度档位奖励");
+  log("方块：自选大奖、权重洗牌布格、回合中禁换大奖、开始/点格扣道具/重复拒绝、商店奖励领取、activity_task同步、下一层推进、进度档位奖励");
 
   // ================= 8) 云游（CSActivityYunYouFinishReq）=================
   r = call("CSActivityYunYouFinishReq", { payload: JSON.stringify({ step: 1, from: "test" }) });

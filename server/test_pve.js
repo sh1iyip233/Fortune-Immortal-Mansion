@@ -540,14 +540,147 @@ store.runWithSave(saveKey, function () {
   assert(s.pve.autoHunting.active === false, "auto hunting stopped");
   log("宗门灵气/自动挂机/自动讨伐");
 
+  // ================= 训练场 / 斗法台 / 剧情与关卡奖励 / 科技阶段 =================
+  // 训练场：未解锁时拒绝增加次数
+  const before2Tg = Number(s.items["2"]) || 0;
+  r = call("CSTraningGroundAddCountReq", { AddCount: 1 });
+  assert(Number(first(r).Drops.UniqueId) === 0 && Number(s.items["2"]) === before2Tg, "training ground locked rejects add count");
+  // 解锁训练场（building 31001）后可消耗灵玉增加次数并生成待领掉落
+  s.buildings = s.buildings || [];
+  if (!s.buildings.some(function (b) { return Number(b.id) === 31001; })) {
+    s.buildings.push({ id: 31001, level: 2, lastCollect: Date.now(), upgradeEnd: 0, clickCount: 0, order: s.buildings.length, fairys: [], apprentices: [], modules: {} });
+  }
+  const tgBefore2 = Number(s.items["2"]) || 0;
+  r = call("CSTraningGroundAddCountReq", { AddCount: 1 });
+  let tg = first(r);
+  assert(tg.Info && tg.Info.SystemOpen === true && Number(tg.Info.Level) === 2 && Number(tg.Info.CurrentCount) >= 1, "training ground add count updates info");
+  assert(Number(s.items["2"]) === tgBefore2 - 10, "training ground add count consumes lingyu");
+  assert(tg.Drops && Number(tg.Drops.UniqueId) > 0 && Array.isArray(tg.Drops.Rewards) && tg.Drops.Rewards.length > 0, "training ground add count produces drop reward");
+  const tgDropId = Number(tg.Drops.UniqueId);
+  const tgFirstItem = tg.Drops.Rewards[0];
+  const beforeTgInv = Number(s.items[String(tgFirstItem.ItemId)]) || 0;
+  r = call("CSGetTrainingGroundRewardReq", { UniqueId: tgDropId });
+  assert((first(r).Items || []).length > 0, "training ground reward claim grants items");
+  assert(Number(s.items[String(tgFirstItem.ItemId)]) === beforeTgInv + Number(tgFirstItem.ItemNum), "training ground reward added to inventory");
+  r = call("CSGetTrainingGroundRewardReq", { UniqueId: tgDropId });
+  assert((first(r).Items || []).length === 0, "training ground reward claim deduped");
+  r = call("CSTraningGroundAddCountReq", { AddCount: 0 });
+  assert(Number(first(r).Drops.UniqueId) === 0, "training ground invalid add count rejected");
+  const tgCountBefore = Number(s.trainingGround && s.trainingGround.count) || 0;
+  const saved2ForTg = Number(s.items["2"]) || 0;
+  s.items["2"] = 0;
+  r = call("CSTraningGroundAddCountReq", { AddCount: 1 });
+  assert(Number(first(r).Drops.UniqueId) === 0 && Number(first(r).Info.CurrentCount) === tgCountBefore, "training ground insufficient lingyu rejected");
+  s.items["2"] = saved2ForTg;
+
+  // 斗法台：准备第二个真实角色作为对手
+  const saveKeyB = "u_" + (userId + 1) + "_s_1";
+  const userIdB = userId + 1;
+  let sbFight = null;
+  store.runWithSave(saveKeyB, function () {
+    sbFight = store.loadSave(saveKeyB, { userId: userIdB, serverId: 1, roleId: userIdB, name: "斗法对手" });
+    sbFight.arena = { score: 1200, rank: 1, attacks: 5, wins: 0 };
+    sbFight.player.realm = 15;
+    store.save();
+  });
+  s.arena = { score: 1000, rank: 2, attacks: 5, wins: 0 };
+  s.fight = undefined;
+  s.items["20"] = 3;
+  r = call("CSFightInfoReq", { RoleId: userId });
+  assert(Number(first(r).RoleId) === userId && Number(first(r).FightInfo.CurScore) === 1000, "fight info returns current score");
+  assert((first(r).RankList || []).length >= 2, "fight info rank list includes real roles");
+  r = call("CSOpenFightReq", { RoleId: userId });
+  assert(Number(first(r).FightInfo.CurScore) === 1000 && (first(r).RankList || []).length >= 2, "open fight returns info and ranks");
+  r = call("CSFightListReq", { RoleId: userId, IsRefresh: true });
+  let fightOps = first(r).FightListRoleInfo || [];
+  assert(fightOps.some(function (o) { return Number(o.RoleSimple.RoleId) === userIdB && Number(o.CurScore) === 1200; }), "fight list includes opponent with score");
+  // 非法目标/自己 -> 拒绝且不扣斗法令
+  const ticketBeforeInvalid = Number(s.items["20"]);
+  r = call("CSEndFightReq", { RoleId: userId, TargetId: userId, Result: 1 });
+  assert(Number(first(r).Result) === 0 && Number(s.items["20"]) === ticketBeforeInvalid, "end fight rejects self target");
+  // 正常胜利：扣斗法令、加分、写历史与战报
+  const counterBefore = Number(s.counters.arenaBattles) || 0;
+  r = call("CSEndFightReq", { RoleId: userId, TargetId: userIdB, Result: 1 });
+  let endResp = first(r);
+  assert(Number(endResp.Result) === 1 && Number(endResp.TargetId) === userIdB, "end fight win accepted");
+  assert(Number(s.arena.score) === 1010, "end fight win adds score");
+  assert(Number(s.items["20"]) === ticketBeforeInvalid - 1, "end fight consumes challenge ticket");
+  assert(Number(s.counters.arenaBattles) === counterBefore + 1, "end fight increments arenaBattles");
+  assert(typeof endResp.BattleReportUrl === "string" && endResp.BattleReportUrl.length > 0, "end fight returns battle report url");
+  const fightReportId = endResp.BattleReportUrl;
+  // 未重新开启直接再次提交 -> 拒绝（防重放）
+  r = call("CSEndFightReq", { RoleId: userId, TargetId: userIdB, Result: 1 });
+  assert(Number(first(r).Result) === 0 && Number(s.arena.score) === 1010, "end fight replay rejected without open");
+  // 失败分支扣分
+  r = call("CSOpenFightReq", { RoleId: userId });
+  r = call("CSEndFightReq", { RoleId: userId, TargetId: userIdB, Result: 2 });
+  assert(Number(first(r).Result) === 2 && Number(s.arena.score) === 1005, "end fight lose deducts score");
+  // 斗法令不足 -> 拒绝
+  s.items["20"] = 0;
+  r = call("CSOpenFightReq", { RoleId: userId });
+  r = call("CSEndFightReq", { RoleId: userId, TargetId: userIdB, Result: 1 });
+  assert(Number(first(r).Result) === 0 && Number(s.arena.score) === 1005, "end fight rejects without challenge ticket");
+  s.items["20"] = 3;
+  // 历史
+  r = call("CSFightHistroyReq", { RoleId: userId, Cnt: 10 });
+  assert((first(r).Records || []).length >= 2 && Number(first(r).Records[0].TargetInfo.RoleId) === userIdB, "fight history records");
+  // 奖励领取（配置 gvg_doufa_stage_reward 1 档，要求挑战次数 >= 1）
+  const before700 = Number(s.items["700"]) || 0;
+  r = call("CSGetFightRewardReq", { RoleId: userId, RewardId: 1 });
+  assert(Number(s.items["700"]) === before700 + 1, "fight reward granted by config");
+  r = call("CSGetFightRewardReq", { RoleId: userId, RewardId: 1 });
+  assert(Number(s.items["700"]) === before700 + 1, "fight reward deduped");
+  r = call("CSGetFightRewardReq", { RoleId: userId, RewardId: 999999 });
+  assert(Number(s.items["700"]) === before700 + 1, "fight reward invalid id rejected");
+  // 战斗录像读取 V1 / V2
+  r = call("CSGetBattleRecordReq", { RoleId: userId, RecordId: fightReportId });
+  let recBuf = first(r).RecordData;
+  assert(recBuf && recBuf.length > 0, "battle record v1 returns data");
+  assert(JSON.parse(recBuf.toString("utf8")).type === "fight", "battle record v1 payload decodes");
+  r = call("CSGetBattleRecordReqV2", { RoleId: userId, MultiRecordIds: [fightReportId, "missing-record"] });
+  assert((first(r).MultiRecordIds || []).length === 2 && (first(r).MultiRecordDatas || []).length === 2, "battle record v2 returns parallel data");
+  assert(first(r).MultiRecordDatas[0].length > 0 && first(r).MultiRecordDatas[1].length === 0, "battle record v2 missing record empty buffer");
+
+  // 关卡剧情 /  Boss 通关奖励
+  s.battle = Object.assign(s.battle || { open: true, stage: 1002, pass: 1001 }, { open: true, stage: 1002, pass: 1001 });
+  r = call("CSWatchBossStoryReq", { StageId: 1001 });
+  assert((first(r).BattleStageInfo.BossStory || []).indexOf(1001) >= 0, "watch boss story records stage");
+  r = call("CSWatchBossStoryReq", { StageId: 999999 });
+  assert((first(r).BattleStageInfo.BossStory || []).indexOf(999999) < 0, "watch boss story rejects invalid stage");
+  r = call("CSGetBossStageRewardReq", { StageId: 1002 });
+  assert((first(r).Rewards || []).length === 0, "boss stage reward rejects unpassed stage");
+  const beforeBoss57 = Number(s.items["57"]) || 0;
+  r = call("CSGetBossStageRewardReq", { StageId: 1001 });
+  assert((first(r).Rewards || []).length > 0, "boss stage reward grants passed stage");
+  assert(Number(s.items["57"]) === beforeBoss57 + 25, "boss stage reward added to inventory");
+  assert((first(r).BattleStageInfo.RewardedBossStageId || []).indexOf(1001) >= 0, "boss stage reward recorded");
+  r = call("CSGetBossStageRewardReq", { StageId: 1001 });
+  assert((first(r).Rewards || []).length === 0, "boss stage reward deduped");
+
+  // 科技阶段激活
+  r = call("CSTechnologyStageActiveReq", { RoleId: userId, CfgStageId: 1 });
+  assert(Number(first(r).Technology.CfgStageId) === 1 && first(r).Technology.IsActive === true, "technology stage active");
+  assert(s.technology && s.technology.stages && s.technology.stages["1"] && s.technology.stages["1"].isActive === true, "technology stage persisted");
+  r = call("CSTechnologyStageActiveReq", { RoleId: userId, CfgStageId: 999999 });
+  assert(first(r).Technology.IsActive === false, "technology invalid stage rejected");
+  r = call("CSTechnologyStageActiveReq", { RoleId: userIdB, CfgStageId: 1 });
+  assert(first(r).Technology.IsActive === false, "technology other role rejected");
+  log("训练场/斗法台/剧情与关卡奖励/科技阶段：扣费、冷却与重放拒绝、录像与去重");
+
   // ================= 覆盖审计 =================
   const kw = ["Climbing", "SMaze", "Maze", "XinMo", "Xutian", "Tiannan", "Jingwei", "JingWei", "Meteo", "MingXiao",
     "GoldenBoss", "HDBoss", "GveBoss", "MonsterBoss", "RegionWar", "BarrenZoneWar", "BattleField",
     "ZongMenLingQi", "AutoHunting", "AutoSearchKill"];
+  const extraTargets = [
+    "CSTraningGroundAddCountReq", "CSGetTrainingGroundRewardReq",
+    "CSFightInfoReq", "CSOpenFightReq", "CSFightListReq", "CSEndFightReq", "CSGetFightRewardReq", "CSFightHistroyReq",
+    "CSGetBattleRecordReq", "CSGetBattleRecordReqV2",
+    "CSWatchBossStoryReq", "CSGetBossStageRewardReq", "CSTechnologyStageActiveReq"
+  ];
   // CSMazeSetBattleFairysResp 是回包消息（CS 前缀特例），不作为客户端请求校验
-  const targets = Object.keys(proto.byName).filter(function (n) {
+  const targets = Array.from(new Set(Object.keys(proto.byName).filter(function (n) {
     return n.startsWith("CS") && n !== "CSMazeSetBattleFairysResp" && kw.some(function (k) { return n.indexOf(k) >= 0; });
-  });
+  }).concat(extraTargets)));
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
   const untested = targets.filter(function (n) { return !called.has(n); });

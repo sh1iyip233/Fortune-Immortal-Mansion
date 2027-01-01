@@ -1,8 +1,12 @@
 "use strict";
 /*
  * 物品交换（CSItemExchangeListReq / CSItemExchangeReq）。
- * 交换配方来自官方 compensate_tbexchange（old_item -> transform_item），
+ * 兑换配方来自官方 compensate_tbexchange（old_item -> transform_item），
  * 玩家兑换记录保存在 s.itemExchange。
+ *
+ * RoleId 为自己时执行单向配方兑换；RoleId 为其他真实角色时执行双端原子交换：
+ * 发起方按 old_item 支付并获得 transform_item，对端按 transform_item 支付并
+ * 获得 old_item，双方库存不足或对端不存在时整体拒绝且不改动任何一方存档。
  */
 
 module.exports = function createExchangeHandlers(api, C) {
@@ -47,6 +51,27 @@ module.exports = function createExchangeHandlers(api, C) {
       .sort(function (a, b) { return num(b.CreateUpdateTime) - num(a.CreateUpdateTime); });
   }
 
+  function hasAll(s, items, mult) {
+    return (items || []).every(function (it) {
+      return C.itemCount(s, it.ItemId) >= it.ItemNum * mult;
+    });
+  }
+
+  function addItemAmount(s, itemId, amount) {
+    if (num(itemId) > 0 && num(amount) > 0) C.addItemRaw(s, itemId, amount);
+  }
+
+  function bumpRecord(st, exchangeId, cnt, now) {
+    const prev = st[String(exchangeId)] || { itemExchangeId: exchangeId, createUpdateTime: 0, num: 0 };
+    const rec = {
+      itemExchangeId: exchangeId,
+      createUpdateTime: now,
+      num: num(prev.num) + cnt
+    };
+    st[String(exchangeId)] = rec;
+    return rec;
+  }
+
   return {
     handlers: {
       CSItemExchangeListReq: function (ctx, body) {
@@ -80,39 +105,78 @@ module.exports = function createExchangeHandlers(api, C) {
         };
         const row = recipeById(exchangeId);
         if (!row || !(cnt > 0) || cnt > 9999) return fail();
-        if (requestedId !== selfId) {
-          // 允许查询/操作自己的兑换；对其他角色仅校验其存在。
-          const entry = C.findRoleEntry(requestedId);
-          if (!entry) return fail();
-        }
         const cost = recipeCost(row);
         const gain = recipeGain(row);
         if (!cost.length || !gain.length) return fail();
-        for (let i = 0; i < cost.length; i++) {
-          if (C.itemCount(s, cost[i].ItemId) < cost[i].ItemNum * cnt) return fail();
+
+        if (requestedId === selfId) {
+          // 自己兑换：按配方扣 old_item 并发 transform_item。
+          if (!hasAll(s, cost, cnt)) return fail();
+          cost.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum * cnt); });
+          const granted = [];
+          gain.forEach(function (it) {
+            const amount = it.ItemNum * cnt;
+            addItemAmount(s, it.ItemId, amount);
+            granted.push({ ItemId: it.ItemId, ItemNum: amount });
+          });
+          const now = Date.now();
+          const rec = bumpRecord(st, exchangeId, cnt, now);
+          C.save(s);
+          const out = [C.build("SCItemExchangeResp", {
+            RoleId: requestedId,
+            ItemExchangeId: exchangeId,
+            Cnt: cnt,
+            ItemExchange: recordObj(rec)
+          })];
+          C.pushItems(s, out);
+          return out;
         }
-        cost.forEach(function (it) {
-          C.consumeItem(s, it.ItemId, it.ItemNum * cnt);
-        });
-        const granted = [];
-        gain.forEach(function (it) {
-          const amount = it.ItemNum * cnt;
-          C.addItemRaw(s, it.ItemId, amount);
-          granted.push({ ItemId: it.ItemId, ItemNum: amount });
-        });
+
+        // 双端交换：校验对端角色真实存在且双方库存均满足。
+        const entry = C.findRoleEntry(requestedId);
+        const targetSt = entry && entry.state ? entry.state : null;
+        if (!targetSt || requestedId === selfId) return fail();
+        if (!hasAll(s, cost, cnt)) return fail();
+        if (!hasAll(targetSt, gain, cnt)) return fail();
+
+        // 预检查通过后原子修改：先扣发起方，再通过 mutateRole 修改对端；
+        // 对端写入失败则回滚本地并拒绝。
+        const selfRecordBefore = JSON.parse(JSON.stringify(prev));
+        cost.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum * cnt); });
+        gain.forEach(function (it) { addItemAmount(s, it.ItemId, it.ItemNum * cnt); });
         const now = Date.now();
-        const rec = {
-          itemExchangeId: exchangeId,
-          createUpdateTime: now,
-          num: num(prev.num) + cnt
-        };
-        st[String(exchangeId)] = rec;
+        const selfRec = bumpRecord(st, exchangeId, cnt, now);
+
+        const targetOk = C.mutateRole(requestedId, function (ts) {
+          const tst = exchangeState(ts);
+          gain.forEach(function (it) {
+            C.consumeItem(ts, it.ItemId, it.ItemNum * cnt);
+          });
+          cost.forEach(function (it) {
+            addItemAmount(ts, it.ItemId, it.ItemNum * cnt);
+          });
+          bumpRecord(tst, exchangeId, cnt, now);
+        });
+
+        if (!targetOk) {
+          // 回滚发起方库存与记录。
+          gain.forEach(function (it) {
+            C.consumeItem(s, it.ItemId, it.ItemNum * cnt);
+          });
+          cost.forEach(function (it) {
+            addItemAmount(s, it.ItemId, it.ItemNum * cnt);
+          });
+          if (num(selfRecordBefore.num) > 0) st[String(exchangeId)] = selfRecordBefore;
+          else delete st[String(exchangeId)];
+          return fail();
+        }
+
         C.save(s);
         const out = [C.build("SCItemExchangeResp", {
           RoleId: requestedId,
           ItemExchangeId: exchangeId,
           Cnt: cnt,
-          ItemExchange: recordObj(rec)
+          ItemExchange: recordObj(selfRec)
         })];
         C.pushItems(s, out);
         return out;

@@ -37,6 +37,17 @@ function createGuildCelebration(api, C) {
     return row ? Number(row.reward) || 0 : 0;
   }
 
+  function festDurationSec() {
+    const rows = table("guild_fest_tbguildfestactivity");
+    let maxHours = 0;
+    (rows || []).forEach(function (r) {
+      const t = Number(r && r.time) || 0;
+      if (t > maxHours) maxHours = t;
+    });
+    if (!(maxHours > 0)) maxHours = Math.max(1, Number(cval("guildFestCelebrateTime", 96)) || 96);
+    return maxHours * C.HOUR_SEC;
+  }
+
   function ensureCelebration(g) {
     if (!g) return null;
     if (!g.celebration || typeof g.celebration !== "object") g.celebration = {};
@@ -49,7 +60,7 @@ function createGuildCelebration(api, C) {
       c.startTimeSec = now - review - 3600;
     }
     if (!Number(c.endTimeSec) || Number(c.endTimeSec) <= Number(c.startTimeSec)) {
-      c.endTimeSec = Number(c.startTimeSec) + review + 96 * C.HOUR_SEC;
+      c.endTimeSec = Number(c.startTimeSec) + review + festDurationSec();
     }
     if (now >= Number(c.endTimeSec)) {
       // Start a fresh window while preserving accumulated progress.

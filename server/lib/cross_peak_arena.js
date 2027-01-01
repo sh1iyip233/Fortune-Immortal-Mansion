@@ -53,6 +53,7 @@ function createPeakArena(api, C) {
     let changed = false;
     if (!cfgs[key] || typeof cfgs[key] !== "object") { cfgs[key] = {}; changed = true; }
     const cfg = cfgs[key];
+    if (C.num(cfg.id) !== C.num(key)) { cfg.id = C.num(key); changed = true; }
     if (!cfg.registered || typeof cfg.registered !== "object") { cfg.registered = {}; changed = true; }
     if (!cfg.claims || typeof cfg.claims !== "object") { cfg.claims = {}; changed = true; }
     if (!cfg.battleCries || typeof cfg.battleCries !== "object") { cfg.battleCries = {}; changed = true; }
@@ -63,6 +64,8 @@ function createPeakArena(api, C) {
     if (!g.wagers || typeof g.wagers !== "object") { g.wagers = {}; changed = true; }
     if (!Array.isArray(g.history)) { g.history = []; changed = true; }
     if (!g.current || typeof g.current !== "object") { g.current = null; changed = true; }
+    if (!g.settlements || typeof g.settlements !== "object") { g.settlements = {}; changed = true; }
+    if (!g.pendingRewards || typeof g.pendingRewards !== "object") { g.pendingRewards = {}; changed = true; }
     if (!cfg.stage || typeof cfg.stage !== "object") { cfg.stage = { StageType: 1000, Round: 1, Group: 1 }; changed = true; }
     if (!cfg.seededHistory) {
       cfg.seededHistory = true;
@@ -257,6 +260,7 @@ function createPeakArena(api, C) {
       opp.loseCount = C.num(opp.loseCount, 0) + (win ? 1 : 0);
       opp.killScore = C.num(opp.killScore, 0) + Math.floor(oppCombat / 2);
     }
+    if (typeof settleIfRoundChanged === "function") settleIfRoundChanged(cfg, cfgId);
     C.saveWorld();
   }
 
@@ -266,7 +270,183 @@ function createPeakArena(api, C) {
     return st.StageType + ":" + st.Round + ":" + st.Group;
   }
 
+  function guessOddsFor(cfg, roundInfo, winnerRoleId, totalPool, winnerPool) {
+    const stCfg = stageRowFor(roundInfo && roundInfo.StageType) || {};
+    const cfgRow = C.table("gvg_doufa_tbgvgdoufa").find(function (r) { return C.num(r.id) === C.num(cfg && cfg.id); }) || null;
+    const rows = [stCfg, cfgRow, roundInfo || {}];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (!row) continue;
+      for (let k = 0; k < 3; k++) {
+        const field = ["guess_odds", "odds", "win_rate"][k];
+        const v = C.num(row[field], 0);
+        if (v > 0) return v;
+      }
+    }
+    if (winnerPool > 0 && totalPool > winnerPool) {
+      return Math.max(2, Math.min(10, Math.floor(totalPool / winnerPool)));
+    }
+    return 2;
+  }
+
+  function findDecidedWinnerFromRecords(cfg, cur) {
+    if (!cur || !Array.isArray(cur.fighterIds) || cur.fighterIds.length < 2) return 0;
+    const ids = cur.fighterIds.map(C.num).filter(function (n) { return n > 0; });
+    for (let i = 0; i < ids.length; i++) {
+      const fid = ids[i];
+      const recs = Array.isArray(cfg.records[String(fid)]) ? cfg.records[String(fid)] : [];
+      const hit = recs.filter(function (r) {
+        return C.num(r.StageType) === C.num(cur.StageType) && C.num(r.Round) === C.num(cur.Round);
+      }).slice(-1)[0];
+      if (!hit) continue;
+      const rs = Array.isArray(hit.RoleSimple) ? hit.RoleSimple : [];
+      const selfId = C.num((rs[0] || {}).RoleId, fid) || fid;
+      const oppId = C.num((rs[1] || {}).RoleId);
+      if (!(oppId > 0) || oppId === selfId || ids.indexOf(oppId) < 0) continue;
+      const row = (Array.isArray(hit.Records) ? hit.Records : [])[0] || {};
+      if (C.num(row.Win) === 1) return selfId;
+      if (C.num(row.Lose) === 1) return oppId;
+    }
+    return 0;
+  }
+
+  function pickWinnerByRanking(cfg, cur) {
+    const ids = (cur && Array.isArray(cur.fighterIds) ? cur.fighterIds : []).map(C.num).filter(function (n) { return n > 0; });
+    if (!ids.length) return 0;
+    const ranked = ranking(cfg);
+    const entries = ids.map(function (fid) {
+      return ranked.find(function (x) { return x.roleId === fid; }) || { roleId: fid, WinCount: 0, KillScore: 0, Combat: 1, Rank: 9999 };
+    });
+    entries.sort(function (a, b) {
+      return (b.WinCount - a.WinCount) || (b.KillScore - a.KillScore) || (b.Combat - a.Combat) || (a.roleId - b.roleId);
+    });
+    return C.num(entries[0] && entries[0].roleId) || ids[0];
+  }
+
+  function settleGuessRound(cfg, cfgId, opts) {
+    const g = cfg.guesses;
+    const cur = g.current;
+    if (!cur || typeof cur !== "object") return null;
+    const key = cur.roundKey || roundKeyOf(cur);
+    if (!g.settlements || typeof g.settlements !== "object") g.settlements = {};
+    if (cur.resolved && g.settlements[key]) return g.settlements[key];
+    const fids = (Array.isArray(cur.fighterIds) ? cur.fighterIds : []).map(C.num).filter(function (n) { return n > 0; });
+    if (fids.length < 2) return null;
+    const forced = C.num(opts && opts.forceWinnerRoleId);
+    let winner = fids.indexOf(forced) >= 0 ? forced : findDecidedWinnerFromRecords(cfg, cur);
+    if (!(winner > 0)) winner = pickWinnerByRanking(cfg, cur);
+    if (!(winner > 0)) return null;
+    const bets = (g.betsByRound && g.betsByRound[key]) || {};
+    let totalPool = 0;
+    Object.keys(bets).forEach(function (k) { totalPool += C.num(bets[k]); });
+    const winnerPool = C.num(bets[String(winner)]);
+    const odds = guessOddsFor(cfg, cur, winner, totalPool, winnerPool);
+    const payouts = {};
+    Object.keys(g.wagers || {}).forEach(function (ridStr) {
+      const rec = g.wagers[ridStr] && g.wagers[ridStr][key];
+      const stake = rec ? C.num(rec[String(winner)]) : 0;
+      if (stake > 0) payouts[ridStr] = Math.max(1, Math.floor(stake * odds));
+    });
+    const now = C.nowMs();
+    const settlement = {
+      roundKey: key,
+      StageType: C.num(cur.StageType, 1000) || 1000,
+      Round: C.num(cur.Round, 1) || 1,
+      Group: C.num(cur.Group, 1) || 1,
+      fighterIds: fids,
+      winnerRoleId: winner,
+      odds: odds,
+      totalPool: totalPool,
+      winnerPool: winnerPool,
+      payouts: payouts,
+      credited: {},
+      resolvedAtMs: now
+    };
+    g.settlements[key] = settlement;
+    if (!g.pendingRewards || typeof g.pendingRewards !== "object") g.pendingRewards = {};
+    Object.keys(payouts).forEach(function (ridStr) {
+      if (!g.pendingRewards[ridStr] || typeof g.pendingRewards[ridStr] !== "object") g.pendingRewards[ridStr] = {};
+      if (!g.pendingRewards[ridStr][key]) {
+        g.pendingRewards[ridStr][key] = {
+          roundKey: key,
+          amount: payouts[ridStr],
+          itemId: BET_ITEM_ID,
+          odds: odds,
+          credited: false
+        };
+      }
+    });
+    cur.resolved = true;
+    cur.winnerRoleId = winner;
+    cur.resolvedAtMs = now;
+    cur.odds = odds;
+    if (!Array.isArray(g.history)) g.history = [];
+    const histRec = {
+      roundKey: key,
+      StageType: settlement.StageType,
+      Round: settlement.Round,
+      Group: settlement.Group,
+      fighterIds: fids,
+      winnerRoleId: winner,
+      endedAtMs: now,
+      resolved: true,
+      odds: odds,
+      totalBets: totalPool,
+      winnerBets: winnerPool
+    };
+    const idx = g.history.findIndex(function (h) { return h && h.roundKey === key; });
+    if (idx >= 0) g.history[idx] = Object.assign({}, g.history[idx], histRec);
+    else g.history.unshift(histRec);
+    if (g.history.length > 100) g.history = g.history.slice(0, 100);
+    C.saveWorld();
+    return settlement;
+  }
+
+  function settleIfRoundChanged(cfg, cfgId) {
+    const g = cfg.guesses;
+    const cur = g && g.current;
+    if (!cur || typeof cur !== "object") return null;
+    const st = currentStage(cfg);
+    const key = roundKeyOf(st);
+    if (cur.roundKey && cur.roundKey !== key && !cur.resolved) {
+      return settleGuessRound(cfg, cfgId, {});
+    }
+    return null;
+  }
+
+  function flushPendingGuessRewards(cfg, s) {
+    const g = cfg.guesses;
+    if (!g || !g.pendingRewards || typeof g.pendingRewards !== "object") return [];
+    const rid = String(C.roleIdOf(s));
+    const map = g.pendingRewards[rid];
+    if (!map || typeof map !== "object") return [];
+    const granted = [];
+    let changed = false;
+    Object.keys(map).forEach(function (key) {
+      const p = map[key];
+      if (!p || p.credited) return;
+      const amount = C.num(p.amount);
+      if (!(amount > 0)) { p.credited = true; changed = true; return; }
+      const itemId = C.num(p.itemId, BET_ITEM_ID) || BET_ITEM_ID;
+      C.grantItems(s, [{ ItemId: itemId, ItemNum: amount }]).forEach(function (it) { granted.push(it); });
+      p.credited = true;
+      p.creditedAtMs = C.nowMs();
+      const st = g.settlements && g.settlements[key];
+      if (st) {
+        st.credited = st.credited || {};
+        st.credited[rid] = amount;
+      }
+      changed = true;
+    });
+    if (changed) {
+      C.saveWorld();
+      if (granted.length) C.save(s);
+    }
+    return granted;
+  }
+
   function ensureCurrentGuess(cfg, s) {
+    if (typeof settleIfRoundChanged === "function") settleIfRoundChanged(cfg, cfg.id);
     const st = currentStage(cfg);
     const key = roundKeyOf(st);
     const g = cfg.guesses;
@@ -330,13 +510,22 @@ function createPeakArena(api, C) {
       }
       const selfBet = selfBetsOn(cfg, rid, key, fid);
       const isWinner = resolved && C.num(roundInfo.winnerRoleId) === C.num(fid);
+      const settlement = g.settlements && g.settlements[key];
+      let winnings = 0;
+      if (isWinner && selfBet > 0) {
+        if (settlement && settlement.payouts && settlement.payouts[String(rid)] !== undefined) {
+          winnings = C.num(settlement.payouts[String(rid)]);
+        } else {
+          winnings = selfBet * Math.max(2, C.num(settlement && settlement.odds, 2));
+        }
+      }
       return {
         RoleSimple: simple,
         SwissRoundRank: entry ? entry.Rank : 0,
         Bets: totalBetsOn(cfg, key, fid),
         WinCount: entry ? entry.WinCount : 0,
         SelfBets: selfBet,
-        Winnings: isWinner ? selfBet * 2 : 0
+        Winnings: winnings
       };
     });
     return {
@@ -769,26 +958,38 @@ function createPeakArena(api, C) {
       const s = store.get();
       const cfgId = cfgIdOf(body);
       const cfg = ensureCfg(cfgId);
+      const cur = ensureCurrentGuess(cfg, s);
+      const settleNow = !!(body && (body.Next || body.Settle));
+      if (settleNow && cur && !cur.resolved) {
+        settleGuessRound(cfg, cfgId, { forceWinnerRoleId: C.num(body && body.WinnerRoleId) });
+      }
       const info = currentGuessInfo(cfg, s);
-      return [C.buildResponse("SCPeakArenaQueryGuessInfoResp", {
+      const granted = flushPendingGuessRewards(cfg, s);
+      const out = [C.buildResponse("SCPeakArenaQueryGuessInfoResp", {
         CfgId: cfgId,
         GuessInfo: info
       })];
+      if (granted.length) C.pushItems(s, out);
+      return out;
     },
 
     CSPeakArenaQueryAllGuessInfoReq: function (ctx, body) {
       const s = store.get();
       const cfgId = cfgIdOf(body);
       const cfg = ensureCfg(cfgId);
+      settleIfRoundChanged(cfg, cfgId);
       const current = currentGuessInfo(cfg, s);
       const history = (cfg.guesses.history || []).map(function (rec) {
         return historyGuessInfoFor(cfg, s, rec);
       });
-      return [C.buildResponse("SCPeakArenaQueryAllGuessInfoResp", {
+      const granted = flushPendingGuessRewards(cfg, s);
+      const out = [C.buildResponse("SCPeakArenaQueryAllGuessInfoResp", {
         CfgId: cfgId,
         CurrentGuessInfos: [current],
         HistoryGuessInfos: history
       })];
+      if (granted.length) C.pushItems(s, out);
+      return out;
     },
 
     CSPeakArenaBettingReq: function (ctx, body) {
@@ -801,7 +1002,7 @@ function createPeakArena(api, C) {
       const key = cur.roundKey;
       const fighterIds = cur.fighterIds || [];
       let placed = false;
-      if (target > 0 && bets > 0 && fighterIds.indexOf(target) >= 0) {
+      if (!cur.resolved && target > 0 && bets > 0 && fighterIds.indexOf(target) >= 0) {
         if (C.consumeItem(s, BET_ITEM_ID, bets)) {
           const betMap = cfg.guesses.betsByRound[key] || (cfg.guesses.betsByRound[key] = {});
           betMap[String(target)] = C.num(betMap[String(target)], 0) + bets;
@@ -813,12 +1014,13 @@ function createPeakArena(api, C) {
           placed = true;
         }
       }
+      const granted = flushPendingGuessRewards(cfg, s);
       const out = [C.buildResponse("SCPeakArenaBettingResp", {
         CfgId: cfgId,
         GuessInfo: currentGuessInfo(cfg, s)
       })];
-      // 仅在真实扣费并记录下注成功后推送背包，扣费失败/非法目标不推背包
-      if (placed) C.pushItems(s, out);
+      // 仅在真实扣费并记录下注成功或已结算派奖到账后推送背包
+      if (placed || granted.length) C.pushItems(s, out);
       return out;
     },
 
@@ -832,7 +1034,7 @@ function createPeakArena(api, C) {
       const key = cur.roundKey;
       const wagers = cfg.guesses.wagers[String(rid)];
       const rec = wagers && wagers[key];
-      const back = rec ? C.num(rec[String(target)]) : 0;
+      const back = (!cur.resolved && rec) ? C.num(rec[String(target)]) : 0;
       if (back > 0) {
         delete rec[String(target)];
         const betMap = cfg.guesses.betsByRound[key] || {};
@@ -841,11 +1043,12 @@ function createPeakArena(api, C) {
         C.saveWorld();
         C.save(s);
       }
+      const granted = flushPendingGuessRewards(cfg, s);
       const out = [C.buildResponse("SCPeakArenaCancelBettingResp", {
         CfgId: cfgId,
         GuessInfo: currentGuessInfo(cfg, s)
       })];
-      if (back > 0) C.pushItems(s, out);
+      if (back > 0 || granted.length) C.pushItems(s, out);
       return out;
     },
 
@@ -853,12 +1056,12 @@ function createPeakArena(api, C) {
       const s = store.get();
       const cfgId = cfgIdOf(body);
       const cfg = ensureCfg(cfgId);
+      settleIfRoundChanged(cfg, cfgId);
       const minRank = Math.max(1, C.num(body && body.MinRank, 1) || 1);
       const count = Math.max(1, Math.min(200, C.num(body && body.Count, 50) || 50));
       const rid = C.roleIdOf(s);
       const ranked = ranking(cfg);
       const wagers = cfg.guesses.wagers || {};
-      const key = roundKeyOf(currentStage(cfg));
       const betTotals = {};
       Object.keys(wagers).forEach(function (roleIdStr) {
         const roleWagers = wagers[roleIdStr] || {};
@@ -903,18 +1106,55 @@ function createPeakArena(api, C) {
       const selfRow = rows.find(function (x) { return C.num(x.RoleSimple && x.RoleSimple.RoleId) === rid; }) || {
         RoleSimple: C.roleSimple(s), WinCount: 0, Bets: C.num(betTotals[String(rid)]), Rank: rows.length + 1, LikeCnt: 0
       };
-      return [C.buildResponse("SCPeakArenaGetGuessRankListResp", {
+      const granted = flushPendingGuessRewards(cfg, s);
+      const out = [C.buildResponse("SCPeakArenaGetGuessRankListResp", {
         CfgId: cfgId,
         MinRank: minRank,
         Count: count,
         Infos: rows.slice(minRank - 1, minRank - 1 + count),
         SelfRank: selfRow
       })];
+      if (granted.length) C.pushItems(s, out);
+      return out;
     }
   };
 
+  function loginPushes(s) {
+    const out = [];
+    try {
+      const cfgId = defaultCfgId();
+      const cfg = ensureCfg(cfgId);
+      const rid = C.roleIdOf(s);
+      const winServerId = winningServerId();
+      const claims = claimState(cfg, rid);
+      out.push(C.buildResponse("SCGvgDouFaPeakArenaQueryRewardResp", {
+        CfgId: cfgId,
+        RewardStates: rewardStates(cfgId, rid, cfg),
+        WinServerReward: !!claims.winServer,
+        WinServerId: winServerId
+      }));
+      const cur = ensureCurrentGuess(cfg, s);
+      out.push(C.buildResponse("SCPeakArenaQueryGuessInfoResp", {
+        CfgId: cfgId,
+        GuessInfo: guessInfoFor(cfg, s, cur.fighterIds, cur, !!cur.resolved)
+      }));
+    } catch (e) {
+      console.warn("[cross_peak_arena] loginPushes failed:", e && e.message ? e.message : e);
+    }
+    return out;
+  }
+
   return {
     handlers: handlers,
+    loginPushes: loginPushes,
+    settleGuessRound: function (cfgId, opts) {
+      const id = C.num(cfgId) || defaultCfgId();
+      return settleGuessRound(ensureCfg(id), id, opts || {});
+    },
+    flushPendingGuessRewards: function (s, cfgId) {
+      const id = C.num(cfgId) || defaultCfgId();
+      return flushPendingGuessRewards(ensureCfg(id), s);
+    },
     responseNames: {
       CSGvgDouFaPeakArenaRegisterReq: "SCGvgDouFaPeakArenaReigisterResp",
       CSGvgDouFaPeakArenaGetSwissRoundRankReq: "SCGvgDouFaPeakArenaGetSiwssRoundRankResp"

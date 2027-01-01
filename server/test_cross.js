@@ -14,6 +14,8 @@ const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
 const world = require("./lib/world_state");
 const paths = require("./lib/paths");
+const config = require("./lib/config");
+const createCrossHandlers = require("./lib/cross_handlers");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -886,6 +888,494 @@ store.runWithSave(saveKey, function () {
   assert(r[0].name === "SCNewRbPointLimitInfoResp" && Number(first(r).CurrentVal) === 0, "CSNewRbPointLimitInfoReq defaults CurrentVal to 0");
   log("新建领地周点数上限查询（CSNewRbPointLimitInfoReq -> SCNewRbPointLimitInfoResp.CurrentVal）");
 
+  // ================= Batch B：S2 资源田占领创建完整闭环 =================
+  function callKey(key, name, body) {
+    return store.runWithSave(key, function () { return call(name, body); });
+  }
+  function topUp(key, extra) {
+    store.runWithSave(key, function () {
+      const st = store.peekSave(key);
+      st.items = Object.assign({}, st.items || {}, extra || {});
+      store.save();
+    });
+  }
+  function readGuildsDisk() {
+    try { return JSON.parse(fs.readFileSync(paths.GUILDS_PATH, "utf8")); } catch (e) { return { guilds: {} }; }
+  }
+
+  world.data().s2.occupy = {};
+  world.data().s2.notices = {};
+  world.saveNow();
+  const s2KeyA = "u_" + (971000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const s2KeyB = "u_" + (972000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accS2A = makePlainAccount(s2KeyA, 1, "灵田甲");
+  const accS2B = makePlainAccount(s2KeyB, 1, "灵田乙");
+  topUp(s2KeyA, { "15": 5000, "2": 100000 });
+  topUp(s2KeyB, { "15": 5000 });
+
+  r = accS2A.call("CSS2GetNearestResourceZoneReq", {});
+  let s2Nodes = (accS2A.state().slg.nodes || []).filter(function (n) { return Number(n.type) === 53; });
+  assert(s2Nodes.length >= 1, "S2 map nodes seeded for march");
+  const s2Node = s2Nodes.find(function (n) { return Number(n.cfgId) === 2001; }) || s2Nodes[0];
+  r = accS2A.call("CSArmySetout", { SetoutType: 1, NodeType: 53, X: Number(s2Node.x), Y: Number(s2Node.y) });
+  assert(accS2A.state().slg.armies.length === 1 && Number(accS2A.state().slg.armies[0].nodeType) === 53, "S2 march army dispatched");
+  store.runWithSave(s2KeyA, function () {
+    accS2A.state().slg.armies[0].arriveAt = Date.now() - 1;
+    handlers.tick();
+  });
+  let s2Occ = Object.values(world.data().s2.occupy).filter(function (e) { return Number(e.ownerRoleId) === accS2A.roleId; });
+  assert(s2Occ.length === 1 && Number(s2Occ[0].state) === 1, "S2 march arrival creates occupying entry in world state");
+  const s2Pid = Number(s2Occ[0].persistId);
+  assert(Number(s2Occ[0].occupyStartMs) > 0 && Number(s2Occ[0].occupyEndMs) > Number(s2Occ[0].occupyStartMs), "S2 occupy timer initialized");
+  assert(s2Occ[0].firstRewardGranted === true && Number(accS2A.state().items["181"] || 0) >= 40, "S2 first occupy reward granted from config");
+  const diskS2 = readWorldDisk();
+  assert(diskS2.s2 && diskS2.s2.occupy && diskS2.s2.occupy[String(s2Pid)] && Number(diskS2.s2.occupy[String(s2Pid)].state) === 1, "S2 occupy persisted to world_state.json");
+
+  // 占领倒计时结束 -> state 2 + 推送 + 产出收取
+  world.data().s2.occupy[String(s2Pid)].occupyEndMs = Date.now() - 1;
+  r = accS2A.call("CSS2ResourceOverviewReq", {});
+  assert(find(r, "SCS2OccupyResTakenNtf") !== undefined, "occupy completion notifies SCS2OccupyResTakenNtf");
+  let s2OwnEntry = world.data().s2.occupy[String(s2Pid)];
+  assert(s2OwnEntry && Number(s2OwnEntry.state) === 2 && Number(s2OwnEntry.occupySuccessTimeMs) > 0, "S2 occupy transitions to occupied state");
+  s2OwnEntry.lastCollectMs = Date.now() - 3600 * 1000;
+  const s2ItemBefore = Number(accS2A.state().items["181"] || 0);
+  r = accS2A.call("CSS2ResourceOverviewReq", {});
+  const s2ItemAfter = Number(accS2A.state().items["181"] || 0);
+  assert(find(r, "SCItemListResp") !== undefined && s2ItemAfter - s2ItemBefore >= 40, "S2 produce collected on overview from hourly config rate");
+
+  // 非法配置创建占领被拒绝
+  r = accS2A.call("CSResourceZoneAttackInfoReq", { Action: "occupy", CfgId: 999999 });
+  assert(!find(r, "SCS2OccupyResTakenNtf") && Object.keys(world.data().s2.occupy).length === 1, "invalid S2 field cfg rejected");
+
+  // 升级 -> 2001(1级) 升至 2005(2级)
+  r = accS2A.call("CSResourceZoneAttackInfoReq", { Action: "upgrade", NodeId: s2Pid });
+  assert(!find(r, "SCError") && Number(world.data().s2.occupy[String(s2Pid)].cfgId) === 2005 && Number(world.data().s2.occupy[String(s2Pid)].level) === 2, "S2 field upgraded to next level config");
+  // 驻守：非法目标拒绝，合法目标写入
+  r = accS2A.call("CSResourceZoneAttackInfoReq", { Action: "garrison", NodeId: s2Pid, TargetRoleId: 987654321 });
+  assert(find(r, "SCError") !== undefined && (world.data().s2.occupy[String(s2Pid)].garrisonRoleIds || []).length === 0, "garrison nonexistent role rejected");
+  r = accS2A.call("CSResourceZoneAttackInfoReq", { Action: "garrison", NodeId: s2Pid, TargetRoleId: accS2B.roleId });
+  assert(!find(r, "SCError") && world.data().s2.occupy[String(s2Pid)].garrisonRoleIds.indexOf(accS2B.roleId) >= 0, "garrison real role succeeded");
+  // 转移：非拥有者拒绝；拥有者转移给真实角色生效并落盘
+  r = accS2B.call("CSResourceZoneAttackInfoReq", { Action: "transfer", NodeId: s2Pid, TargetRoleId: accS2B.roleId });
+  assert(find(r, "SCError") !== undefined && Number(world.data().s2.occupy[String(s2Pid)].ownerRoleId) === accS2A.roleId, "non-owner cannot transfer S2 field");
+  r = accS2A.call("CSResourceZoneAttackInfoReq", { Action: "transfer", NodeId: s2Pid, TargetRoleId: accS2B.roleId });
+  assert(!find(r, "SCError") && Number(world.data().s2.occupy[String(s2Pid)].ownerRoleId) === accS2B.roleId, "owner transfers S2 field to real role");
+  const diskS2Transfer = readWorldDisk();
+  assert(Number(diskS2Transfer.s2.occupy[String(s2Pid)].ownerRoleId) === accS2B.roleId, "S2 transfer persisted to world_state.json");
+  r = accS2B.call("CSS2ResourceOverviewReq", {});
+  assert(first(r).OccupyResList.some(function (x) { return Number(x.PersistId) === s2Pid && Number(x.CfgId) === 2005; }), "new owner overview shows transferred field");
+  // 拥有上限负向：给 accS2B 塞满 10 块后再占领超限
+  const s2SeedMax = 971500000 + (accS2B.roleId % 1000);
+  for (let i = 0; i < 9; i++) {
+    world.data().s2.occupy[String(s2SeedMax + i)] = {
+      persistId: s2SeedMax + i, cfgId: 2002, ownerRoleId: accS2B.roleId, serverId: 1, state: 2,
+      pos: { X: 1300 + i, Y: 900 + i, Vwid: 1 }, occupyStartMs: Date.now() - 10000, occupySuccessTimeMs: Date.now() - 5000,
+      lastCollectMs: Date.now(), lastAbandonStartTimeMs: 0, abandonSuccessTimeMs: 0, garrisonRoleIds: []
+    };
+  }
+  world.saveNow();
+  r = accS2B.call("CSResourceZoneAttackInfoReq", { Action: "occupy", CfgId: 2003 });
+  assert(!find(r, "SCS2OccupyResTakenNtf"), "S2 occupy limit exceeded rejected");
+  // 清理超限种子后放弃 -> state 3 -> 到期删除
+  for (let i = 0; i < 9; i++) delete world.data().s2.occupy[String(s2SeedMax + i)];
+  world.saveNow();
+  r = accS2B.call("CSS2OccupyResAbandonReq", { NodeId: s2Pid });
+  assert(Number(world.data().s2.occupy[String(s2Pid)].state) === 3, "S2 abandon starts from valid owner");
+  world.data().s2.occupy[String(s2Pid)].abandonSuccessTimeMs = Date.now() - 1;
+  r = accS2B.call("CSS2ResourceOverviewReq", {});
+  assert(!world.data().s2.occupy[String(s2Pid)], "S2 abandoned field removed after countdown");
+  log("S2 资源田占领创建/升级/驻守/产出收取/转移/放弃闭环");
+
+  // ================= Batch B：真实迁服与安全退盟 =================
+  const s1LeadKey = "u_" + (973000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const s1MigKey = "u_" + (974000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const s2PresKey = "u_" + (975000000 + Math.floor(Math.random() * 1000000)) + "_s_2";
+  const accGuildLead = makePlainAccount(s1LeadKey, 1, "迁服掌门");
+  const accMigrator = makePlainAccount(s1MigKey, 1, "迁服弟子");
+  const accS2Pres = makePlainAccount(s2PresKey, 2, "服二天尊");
+  // 提升战力确保领导地位
+  store.runWithSave(s1LeadKey, function () {
+    const st = accGuildLead.state();
+    const boost = Date.now() + 100000;
+    st.player.level = boost; st.player.realm = 33;
+    st.fairies = [{ cfgId: 81000, level: boost, star: 99, realm: 33 }];
+    st.items = Object.assign({}, st.items, { "2": 1000000, "3": 1000000 });
+    store.save();
+  });
+  store.runWithSave(s2PresKey, function () {
+    const st = accS2Pres.state();
+    const boost = Date.now() + 200000;
+    st.player.level = boost; st.player.realm = 33;
+    st.fairies = [{ cfgId: 81000, level: boost, star: 99, realm: 33 }];
+    st.items = Object.assign({}, st.items, { "2": 1000000, "71008": 50, "71009": 50, "71010": 50 });
+    store.save();
+  });
+  topUp(s1MigKey, { "71008": 50, "71009": 50, "71010": 50, "88888": 7 });
+  r = accS2Pres.call("CSSeasonServerTransferMainInfoReq", {});
+  assert(findServer(first(r), 2).President.RoleId === accS2Pres.roleId, "server 2 president resolved");
+  r = accS2Pres.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: true, JulingZhenLvLimit: 0, PowerLimit: 0 });
+  assert(findServer(first(r), 2).AutoApprove === true, "server 2 auto approve enabled by president");
+
+  r = accGuildLead.call("CSCreateGuildReq", { GuildName: "迁服测试盟" });
+  const migGuildId = Number(first(r).NewGuildId);
+  assert(migGuildId > 0, "guild created for migration test");
+  r = accMigrator.call("CSGuildApplyJoinReq", { GuildId: migGuildId });
+  r = accGuildLead.call("CSGuildHandleApplyPlayerReq", { Target: accMigrator.roleId, IsAccept: true });
+  assert(accMigrator.state().guild && Number(accMigrator.state().guild.id) === migGuildId, "migrator joined guild before migration");
+  let guildMembersBefore = (accGuildLead.state().guild.members || []).map(function (m) { return Number(m.roleId); });
+  assert(guildMembersBefore.indexOf(accMigrator.roleId) >= 0, "guild members include migrator before migrate");
+
+  r = accMigrator.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 2 });
+  assert(findListEntry(first(r).ApplyList, 2).ApplyStatus === 2, "auto-approved apply to server 2 -> joining");
+  const migItemsBefore = JSON.stringify(Object.assign({}, accMigrator.state().items || {}));
+  const migItemsBeforeObj = JSON.parse(migItemsBefore);
+  const migCostSum = function (obj) {
+    return (Number(obj["71008"]) || 0) + (Number(obj["71009"]) || 0) + (Number(obj["71010"]) || 0);
+  };
+  const migCostBefore = migCostSum(migItemsBeforeObj);
+  r = accMigrator.call("CSSeaonServerTransferConfirmReq", { TargetServerId: 2 });
+  assert(r[0].name === "SCSeaonServerTransferConfirmResp", "confirm migration succeeds");
+  const migState = accMigrator.state();
+  assert(Number(migState.player.serverId) === 2, "player.serverId updated to target server after migration");
+  assert(migState.guild === null, "migrator leaves original guild safely");
+  const guildMembersAfter = (accGuildLead.state().guild.members || []).map(function (m) { return Number(m.roleId); });
+  assert(guildMembersAfter.indexOf(accMigrator.roleId) < 0 && guildMembersAfter.indexOf(accGuildLead.roleId) >= 0, "guild member list synced without ghost member");
+  const guildsDiskAfterMig = readGuildsDisk();
+  const diskGuild = guildsDiskAfterMig.guilds && guildsDiskAfterMig.guilds[String(migGuildId)];
+  assert(diskGuild && (diskGuild.members || []).every(function (m) { return Number(m.roleId) !== accMigrator.roleId; }), "guilds.json synced without ghost member");
+  const migDisk = JSON.parse(fs.readFileSync(path.join(paths.SAVES_DIR, s1MigKey + ".json"), "utf8"));
+  assert(Number(migDisk.player.serverId) === 2 && migDisk.player.name === "迁服弟子", "reloaded save has migrated serverId and intact player data");
+  assert(Number(migDisk.items["88888"]) === 7, "migrated save keeps non-migration items intact");
+  const migCostConsumed = migCostBefore - migCostSum(migDisk.items || {});
+  assert(migCostConsumed >= 1 && migCostConsumed <= 2, "migration cost consumed from saved items");
+  assert(migItemsBefore !== JSON.stringify(Object.assign({}, migState.items || {})), "migration mutated saved item bookkeeping");
+  const trWorld = world.data().transfer;
+  assert(trWorld.history && trWorld.history.some(function (h) { return Number(h.roleId) === accMigrator.roleId && Number(h.fromServerId) === 1 && Number(h.toServerId) === 2; }), "migration history recorded in world state");
+  assert(trWorld.cooldowns && trWorld.cooldowns[String(accMigrator.roleId)] && Number(trWorld.cooldowns[String(accMigrator.roleId)].untilMs) > Date.now(), "migration cooldown recorded in world state");
+  const diskMigWorld = readWorldDisk();
+  assert(diskMigWorld.transfer.history.some(function (h) { return Number(h.roleId) === accMigrator.roleId; }), "migration history persisted to world_state.json");
+  // 迁服后视角切到目标服
+  r = accMigrator.call("CSSeasonServerTransferMainInfoReq", {});
+  assert(first(r).HasTransfered === true, "post-migration main info marks transferred");
+  assert(findListEntry(first(accMigrator.call("CSSeasonServerTransferListNormalReq", {})).ApplyList, 1).ServerId === 1, "post-migration normal list target is original server 1");
+  // 冷却期负向校验
+  const cooldownAccKey = "u_" + (976000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accCooldown = makePlainAccount(cooldownAccKey, 1, "冷却道友");
+  world.data().transfer.cooldowns[String(accCooldown.roleId)] = { untilMs: Date.now() + 60000, fromServerId: 1, toServerId: 2 };
+  world.saveNow();
+  r = accCooldown.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 2 });
+  assert(r[0].name === "SCError" && (Number(r[0].obj.ErrCode) === 10 || Number(r[0].obj.ErrCode) === 3), "cooldown blocks transfer apply");
+  delete world.data().transfer.cooldowns[String(accCooldown.roleId)];
+  log("真实迁服：更新serverId/安全退盟/同步成员列表/历史与冷却/重读存档不丢档");
+
+  // ================= Batch B：巅峰赛竞猜结算与派奖 =================
+  store.runWithSave(saveKey, function () {
+    s.items = Object.assign({}, s.items || {}, { "131": 1000 });
+    store.save();
+  });
+  const BCFG = 500003;
+  r = accA.call("CSGvgDouFaPeakArenaRegisterReq", { CfgId: BCFG, Query: false });
+  assert(Number(first(r).CurrentRank) > 0, "peak arena register on settlement cfg");
+  r = accA.call("CSPeakArenaQueryGuessInfoReq", { CfgId: BCFG, Next: false });
+  const bGuess = first(r).GuessInfo;
+  assert(bGuess && bGuess.Battle && bGuess.Battle.length === 2, "guess battle ready for settlement cfg");
+  const bTarget = Number(bGuess.Battle[0].RoleSimple.RoleId);
+  const bOther = Number(bGuess.Battle[1].RoleSimple.RoleId);
+  // 负向：余额不足时不得记录下注且不推背包
+  store.runWithSave(saveKey, function () { s.items["131"] = 3; store.save(); });
+  r = accA.call("CSPeakArenaBettingReq", { CfgId: BCFG, RoleID: bTarget, Bets: 10 });
+  assert(!find(r, "SCItemListResp") && Number(accA.state().items["131"]) === 3, "insufficient tokens bet rejected without item push");
+  const bAfterFailRow = first(r).GuessInfo.Battle.find(function (x) { return Number(x.RoleSimple.RoleId) === bTarget; });
+  assert(Number(bAfterFailRow.SelfBets) === 0, "insufficient tokens bet not recorded");
+  store.runWithSave(saveKey, function () { s.items["131"] = 100; store.save(); });
+  r = accA.call("CSPeakArenaBettingReq", { CfgId: BCFG, RoleID: bTarget, Bets: 10 });
+  assert(find(r, "SCItemListResp") !== undefined && Number(accA.state().items["131"]) === 90, "valid bet deducts tokens and pushes bag");
+  r = accA.call("CSPeakArenaQueryGuessInfoReq", { CfgId: BCFG, Next: true, WinnerRoleId: bTarget });
+  const settledBattle = first(r).GuessInfo.Battle.find(function (x) { return Number(x.RoleSimple.RoleId) === bTarget; });
+  assert(settledBattle && Number(settledBattle.Winnings) === 20, "settlement computes payout by odds (10*2=20)");
+  assert(find(r, "SCItemListResp") !== undefined && Number(accA.state().items["131"]) === 110, "settlement prizes distributed to bag (90+20=110)");
+  const bCfgState = world.data().peakArena.cfgs[String(BCFG)].guesses;
+  const bKey = Object.keys(bCfgState.settlements)[0];
+  assert(bCfgState.settlements[bKey].payouts[String(userId)] === 20, "settlement payout persisted in world state");
+  assert(bCfgState.history.some(function (h) { return h.roundKey === bKey && Number(h.winnerRoleId) === bTarget && h.resolved === true; }), "settlement recorded in guess history");
+  // 幂等：重复结算/重复领取不重复发奖
+  r = accA.call("CSPeakArenaQueryGuessInfoReq", { CfgId: BCFG, Next: true, WinnerRoleId: bTarget });
+  assert(!find(r, "SCItemListResp") && Number(accA.state().items["131"]) === 110, "repeat settlement does not double pay");
+  r = accA.call("CSPeakArenaQueryAllGuessInfoReq", { CfgId: BCFG });
+  assert(first(r).HistoryGuessInfos.length >= 2 && !find(r, "SCItemListResp"), "settled history visible without duplicate payout");
+  // 已结算后禁止继续下注/撤销
+  r = accA.call("CSPeakArenaBettingReq", { CfgId: BCFG, RoleID: bTarget, Bets: 5 });
+  assert(!find(r, "SCItemListResp") && Number(accA.state().items["131"]) === 110, "betting after settlement rejected");
+  r = accA.call("CSPeakArenaCancelBettingReq", { CfgId: BCFG, RoleID: bTarget });
+  assert(!find(r, "SCItemListResp") && Number(accA.state().items["131"]) === 110, "cancel bet after settlement rejected");
+  // 押错负向：结算后无派奖
+  const BCFG2 = 500004;
+  r = accA.call("CSGvgDouFaPeakArenaRegisterReq", { CfgId: BCFG2, Query: false });
+  r = accA.call("CSPeakArenaQueryGuessInfoReq", { CfgId: BCFG2, Next: false });
+  const b2 = first(r).GuessInfo.Battle;
+  const losePick = Number(b2[0].RoleSimple.RoleId);
+  const winPick = Number(b2[1].RoleSimple.RoleId);
+  const tokensBeforeLose = Number(accA.state().items["131"]);
+  r = accA.call("CSPeakArenaBettingReq", { CfgId: BCFG2, RoleID: losePick, Bets: 7 });
+  assert(Number(accA.state().items["131"]) === tokensBeforeLose - 7, "losing side bet deducted");
+  r = accA.call("CSPeakArenaQueryGuessInfoReq", { CfgId: BCFG2, Next: true, WinnerRoleId: winPick });
+  assert(!find(r, "SCItemListResp") && Number(accA.state().items["131"]) === tokensBeforeLose - 7, "losing bet settled with no payout");
+  const b2Settlements = world.data().peakArena.cfgs[String(BCFG2)].guesses.settlements;
+  const b2Key = Object.keys(b2Settlements)[0];
+  assert(!b2Settlements[b2Key].payouts[String(userId)], "losing bet has no payout entry");
+  log("巅峰赛竞猜结算：胜负派奖/赔率/防重复领奖/历史/负向校验");
+
+  // ================= Batch B：飞升大厅全链路 =================
+  store.runWithSave(saveKey, function () {
+    s.items = Object.assign({}, s.items || {}, { "167": 10000, "2": 1000000 });
+    store.save();
+  });
+  const fsJoinKey = "u_" + (977000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accFsJoin = makePlainAccount(fsJoinKey, 1, "飞升队友");
+  topUp(fsJoinKey, { "167": 5000, "2": 5000 });
+
+  r = accA.call("CSFeishengInfoReq", {});
+  let fsUser = first(r).UserInfo;
+  assert(fsUser && Number(fsUser.Level) === 1 && Number(fsUser.DailyFreeCount) >= 1, "feisheng initial user info valid (level not polluted by zero upgrade_exp)");
+  r = accA.call("CSFeishengSelectDiscipleReq", { DiscipleId: 9999 });
+  assert(Number(first(r).Error) > 0, "invalid feisheng disciple rejected");
+  r = accA.call("CSFeishengSelectDiscipleReq", { DiscipleId: 2 });
+  assert(Number(first(r).Error) === 0, "feisheng disciple selected");
+  const freeBefore = Number(fsUser.DailyFreeCount);
+  r = accA.call("CSFeishengMatchReq", { StageId: 2 });
+  assert(Number(first(r).Error) > 0 && Number(first(accA.call("CSFeishengInfoReq", {})).UserInfo.DailyFreeCount) === freeBefore, "locked feisheng stage rejected without consuming free count");
+  r = accA.call("CSFeishengMatchReq", { StageId: 1 });
+  let fsRoom = first(r).RoomInfo;
+  assert(Number(first(r).Error) === 0 && fsRoom && fsRoom.RoomId > 0 && fsRoom.Players.length === 2, "feisheng match creates room with mirror opponent");
+  assert(Number(first(accA.call("CSFeishengInfoReq", {})).UserInfo.DailyFreeCount) === freeBefore - 1, "feisheng match consumes daily free count");
+  r = accA.call("CSFeishengPlayCardsReq", { CardUids: [1, 2] });
+  assert(Number(first(r).Error) === 0, "feisheng play cards accepted");
+  r = accA.call("CSFeishengPlayCardsReq", { CardUids: [9999] });
+  assert(Number(first(r).Error) > 0, "feisheng invalid card uid rejected");
+  r = accA.call("CSFeishengPlayCardsReq", { CardUids: [1] });
+  assert(Number(first(r).Error) > 0, "feisheng duplicate card uid rejected");
+  r = accA.call("CSFeishengRoomOperateReq", { Ready: { Value: true } });
+  assert(Number(first(r).Error) === 0, "feisheng ready toggled");
+  r = accA.call("CSFeishengRoomOperateReq", { Start: {} });
+  assert(Number(first(r).Error) === 0 && find(r, "SCNotifyFeishengResult") !== undefined, "feisheng room start simulates race and pushes result");
+  const fsResult = find(r, "SCNotifyFeishengResult").obj;
+  assert(Number(fsResult.FinalRank) >= 1 && fsResult.Rewards.length > 0 && Number(fsResult.AddExp) > 0, "feisheng race result has rank/rewards/exp");
+  assert(find(r, "SCItemListResp") !== undefined, "feisheng race rewards pushed to bag");
+  r = accA.call("CSFeishengReconnectReq1", {});
+  assert(first(r).InRoom === true && first(r).RoomInfo && Number(first(r).RoomInfo.Status) === 7 && first(r).Snapshot, "feisheng reconnect returns room and battle snapshot");
+  r = accA.call("CSFeishengShareRoomReq", {});
+  assert(r[0].name === "SCFeishengShareRoomResp", "feisheng share room response");
+  r = accA.call("CSFeishengSendEmojiReq", { EmojiId: 1 });
+  assert(Number(first(r).Error) === 0 && find(r, "SCNotifyFeishengEmoji") !== undefined, "feisheng send emoji accepted and notified");
+  r = accA.call("CSFeishengSendEmojiReq", { EmojiId: 2 });
+  assert(Number(first(r).Error) > 0, "feisheng emoji cooldown enforced");
+  r = accA.call("CSFeishengRoomOperateReq", { Exit: {} });
+  assert(Number(first(r).Error) === 0, "feisheng exit room");
+  // 等级礼包与每日福利（配置驱动 + 去重）
+  store.runWithSave(saveKey, function () {
+    const st = s.cross.feisheng;
+    st.exp = 250;
+    store.save();
+  });
+  r = accA.call("CSFeishengInfoReq", {});
+  assert(Number(first(r).UserInfo.Level) === 5, "feisheng level derived from exp thresholds");
+  r = accA.call("CSFeishengGetRewardReqV2", { Type: 0 });
+  assert(Number(first(r).Error) === 0 && first(r).Items.length > 0 && find(r, "SCItemListResp") !== undefined, "feisheng level gift claimed from config");
+  const fsRewarded = first(accA.call("CSFeishengInfoReq", {})).UserInfo.RewardedLevels;
+  assert(fsRewarded.indexOf(5) >= 0, "feisheng reward level recorded");
+  r = accA.call("CSFeishengGetRewardReqV2", { Type: 0 });
+  assert(Number(first(r).Error) > 0 && first(r).Items.length === 0, "feisheng duplicate level gift rejected");
+  r = accA.call("CSFeishengGetRewardReqV2", { Type: 1 });
+  assert(Number(first(r).Error) === 0 && first(r).Items.some(function (it) { return Number(it.ItemId) === 167 && Number(it.ItemNum) === 20; }), "feisheng daily welfare claimed");
+  r = accA.call("CSFeishengGetRewardReqV2", { Type: 1 });
+  assert(Number(first(r).Error) > 0 && first(r).Items.length === 0, "feisheng duplicate welfare rejected");
+  r = accA.call("CSFeishengGetRewardReqV2", { Type: 99 });
+  assert(Number(first(r).Error) > 0 && first(r).Items.length === 0, "feisheng invalid reward type rejected");
+  // 自建房：加入/越权开局/踢人/离开/重连
+  r = accA.call("CSFeishengCreateRoomReq", { StageId: 1 });
+  let fsCustom = first(r).RoomInfo;
+  assert(Number(first(r).Error) === 0 && fsCustom && fsCustom.RoomType === 1 && fsCustom.RoomCode, "feisheng custom room created");
+  r = accFsJoin.call("CSFeishengJoinRoomReq", { RoomCode: "000000" });
+  assert(Number(first(r).Error) > 0, "feisheng invalid room code rejected");
+  r = accFsJoin.call("CSFeishengJoinRoomReq", { RoomCode: fsCustom.RoomCode });
+  assert(Number(first(r).Error) === 0 && first(r).RoomInfo.Players.length === 2, "feisheng second player joined room");
+  r = accFsJoin.call("CSFeishengRoomOperateReq", { Start: {} });
+  assert(Number(first(r).Error) > 0, "feisheng non-owner cannot start room");
+  r = accA.call("CSFeishengRoomOperateReq", { Kick: { TargetRoleId: accFsJoin.roleId } });
+  assert(Number(first(r).Error) === 0, "feisheng owner kicks member");
+  r = accFsJoin.call("CSFeishengReconnectReq1", {});
+  assert(first(r).InRoom === false, "feisheng kicked member reconnect returns not in room");
+  r = accFsJoin.call("CSFeishengJoinRoomReq", { RoomCode: fsCustom.RoomCode });
+  assert(Number(first(r).Error) === 0, "feisheng member rejoins custom room");
+  r = accA.call("CSFeishengRoomOperateReq", { Start: {} });
+  assert(Number(first(r).Error) === 0 && find(r, "SCNotifyFeishengResult") !== undefined, "feisheng custom room starts race");
+  r = accFsJoin.call("CSFeishengInfoReq", {});
+  assert(accFsJoin.state().cross.feisheng.finished && Object.keys(accFsJoin.state().cross.feisheng.finished).length >= 1, "feisheng second player receives room result on next info");
+  r = accA.call("CSFeishengRoomOperateReq", { Exit: {} });
+  r = accA.call("CSFeishengExitLobbyReq", {});
+  assert(r[0].name === "SCFeishengExitLobbyResp", "feisheng exit lobby response");
+  // 匹配中退出与心跳
+  r = accA.call("CSFeishengMatchReq", { StageId: 1 });
+  assert(Number(first(r).Error) === 0, "feisheng second match created");
+  r = accA.call("CSFeishengLeaveMatchReq1", { StageId: 1 });
+  assert(Number(first(r).Error) === 0, "feisheng leave match succeeds");
+  r = accA.call("CSFeishengReconnectReq1", {});
+  assert(first(r).InRoom === false, "feisheng after leave match not in room");
+  r = accA.call("CSFeishengLobbyHeartbeatReq", {});
+  assert(r[0].name === "SCFeishengLobbyHeartbeatResp", "feisheng lobby heartbeat response");
+  r = accA.call("CSPlayerFeiSheng", {});
+  assert(r[0].name === "SCError" && Number(first(r).ErrCode) === 0 && accA.state().cross.feisheng.playerAscended === true, "player feisheng marks state");
+  log("飞升大厅：信息/匹配/房间/出牌/开赛/奖励/重连/踢人/心跳/退出");
+
+  // ================= Batch B：赛季悟道推演 =================
+  const ddKeyB = "u_" + (978000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accDD2 = makePlainAccount(ddKeyB, 1, "推演乙");
+  r = accA.call("CSSeasonDaoDeductionInfoReq", {});
+  let ddInfo = first(r);
+  assert(Number(ddInfo.Vwid) === 1 && Number(ddInfo.BookStartTimeSec) < Number(ddInfo.BookEndTimeSec) && Array.isArray(ddInfo.Infos), "dao deduction info has window and list");
+  r = accA.call("CSSeasonDaoDeductionCheckPositionReq", { Position: { X: 120, Y: 80 } });
+  assert(Number(first(r).Position.X) === 120 && Number(first(r).Position.Y) === 80, "dao deduction check position valid");
+  r = accA.call("CSSeasonDaoDeductionCheckPositionReq", { Position: { X: -5, Y: 99999 } });
+  assert(Number(first(r).Position.X) === 0 && Number(first(r).Position.Y) === 0, "dao deduction check position invalid clamped/rejected");
+  const ddNowSec = Math.floor(Date.now() / 1000);
+  r = accA.call("CSSeasonDaoDeductionBookReq", { DaoId: 1, StartTimeSec: ddNowSec, Position: { X: 120, Y: 80 } });
+  let ddBookInfo = first(r).Info;
+  assert(ddBookInfo && Number(ddBookInfo.VenueNodeId) > 0 && Number(ddBookInfo.DaoId) === 1 && Number(ddBookInfo.HostInfo.RoleId) === userId, "dao deduction book creates node");
+  assert(find(r, "SCSeasonDaoDeductionChangedNtf") !== undefined, "dao deduction book pushes changed ntf");
+  const ddNodeId = Number(ddBookInfo.VenueNodeId);
+  r = accA.call("CSSeasonDaoDeductionBookReq", { DaoId: 2, StartTimeSec: ddNowSec, Position: { X: 88, Y: 66 } });
+  assert(first(r).Info && Number(first(r).Info.VenueNodeId) === ddNodeId, "dao deduction same host idempotently returns existing node");
+  r = accDD2.call("CSSeasonDaoDeductionBookReq", { DaoId: 1, StartTimeSec: ddNowSec, Position: { X: 120, Y: 80 } });
+  assert(!first(r).Info || !Number(first(r).Info.VenueNodeId), "dao deduction overlapping position rejected");
+  r = accA.call("CSSeasonDaoDeductionBookReq", { DaoId: 99, StartTimeSec: ddNowSec, Position: { X: 10, Y: 10 } });
+  assert(!first(r).Info || !Number(first(r).Info.VenueNodeId), "dao deduction invalid DaoId rejected");
+  const ddItemsBefore = Number(accA.state().items["2"] || 0);
+  r = accA.call("CSSeasonDaoDeductionEnlightenReq", { VenueNodeId: ddNodeId });
+  ddBookInfo = first(r).Info;
+  assert(ddBookInfo && Number(ddBookInfo.TotalCompletedCount) === 1, "dao deduction enlighten increments completed count");
+  assert(find(r, "SCSeasonDaoDeductionRewardNtf") !== undefined && find(r, "SCItemListResp") !== undefined, "dao deduction enlighten grants reward and pushes bag");
+  assert(Number(accA.state().items["2"] || 0) > ddItemsBefore, "dao deduction reward items credited");
+  r = accA.call("CSSeasonDaoDeductionEnlightenReq", { VenueNodeId: ddNodeId });
+  assert(Number(first(r).Info.TotalCompletedCount) === 1 && !find(r, "SCSeasonDaoDeductionRewardNtf"), "dao deduction enlighten cooldown dedupe");
+  r = accA.call("CSSeasonDaoDeductionPlatformInfoReq", { NodeId: ddNodeId });
+  assert(first(r).Members.length === 1 && Number(first(r).Members[0].RoleInfo.RoleId) === userId && first(r).Members[0].IsMeditating === true, "dao deduction platform info returns members");
+  r = accA.call("CSSeasonDaoDeductionInfoReq", {});
+  ddInfo = first(r);
+  assert((ddInfo.Infos || []).some(function (n) { return Number(n.VenueNodeId) === ddNodeId; }), "dao deduction info lists booked node");
+  assert(Number(ddInfo.MyCompletedCounts[String(ddNodeId)]) === 1, "dao deduction info returns personal completed count");
+  r = accA.call("CSSeasonDaoDeductionCancelReq", { VenueNodeId: ddNodeId });
+  assert(first(r).Info && Number(first(r).Info.VenueNodeId) === ddNodeId && find(r, "SCSeasonDaoDeductionChangedNtf") !== undefined, "dao deduction cancel returns info and changed ntf");
+  r = accA.call("CSSeasonDaoDeductionCancelReq", { VenueNodeId: ddNodeId });
+  assert(!first(r).Info || !Number(first(r).Info.VenueNodeId), "dao deduction cancel nonexistent node returns empty");
+  r = accA.call("CSSeasonDaoDeductionInfoReq", {});
+  assert(!(first(r).Infos || []).some(function (n) { return Number(n.VenueNodeId) === ddNodeId; }), "dao deduction cancelled node removed from info");
+  log("赛季悟道推演：信息/坐标校验/预约/顿悟奖励与冷却/平台成员/取消");
+
+  // ================= Batch B：魔灾核心协议 =================
+  const mzNoGuildKey = "u_" + (979000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accMZNoGuild = makePlainAccount(mzNoGuildKey, 1, "无盟魔修");
+  const mzMemberKey = "u_" + (980000000 + Math.floor(Math.random() * 1000000)) + "_s_1";
+  const accMZMember = makePlainAccount(mzMemberKey, 1, "魔灾成员");
+  r = accGuildLead.call("CSGvgMoZaiInfoReq", {});
+  assert(Number(first(r).Id) > 0 && Number(first(r).StartTime) > 0, "mozai info id/start time");
+  r = accGuildLead.call("CSGvgMoZaiRoleSelfInfoQueryReq", {});
+  assert(first(r).CurHardLevel >= 1 && Array.isArray(first(r).GainedRewardIds) && Array.isArray(first(r).CleanedSeqIds), "mozai self info initial");
+  r = accGuildLead.call("CSGvgMoZaiNestChooseLevelReq", { Level: 1 });
+  assert(find(r, "SCGvgMoZaiRoleSelfInfoNtf") && Number(find(r, "SCGvgMoZaiRoleSelfInfoNtf").obj.CurHardLevel) === 1, "mozai choose level 1 succeeds");
+  r = accGuildLead.call("CSGvgMoZaiNestChooseLevelReq", { Level: 2 });
+  assert(find(r, "SCError") !== undefined && Number(find(r, "SCGvgMoZaiRoleSelfInfoNtf").obj.CurHardLevel) === 1, "mozai lock chosen level cannot change");
+  r = accGuildLead.call("CSGvgMoZaiNestTryRefreshReq", { MonsterSeqId: 1 });
+  assert(Number(first(r).PosX) > 0 && Number(first(r).PosY) > 0, "mozai nest try refresh returns position");
+  r = accGuildLead.call("CSGvgMoZaiNestTryRefreshReq", { MonsterSeqId: 9999 });
+  assert(Number(first(r).PosX) === 0 && Number(first(r).PosY) === 0, "mozai invalid monster seq rejected");
+  r = accGuildLead.call("CSGvgMoZaiNestClaimRewardReq", { RewardId: 1 });
+  assert(Number(first(r).RewardId) === 1 && find(r, "SCItemListResp") !== undefined, "mozai nest claim reward 1 succeeds");
+  assert(first(r).PassedLevel >= 1 || Number(accGuildLead.state().cross.mozai.passedLevel) >= 1, "mozai nest claim advances personal passed level");
+  r = accGuildLead.call("CSGvgMoZaiNestClaimRewardReq", { RewardId: 1 });
+  assert(Number(first(r).RewardId) === 0 && !find(r, "SCItemListResp"), "mozai duplicate nest reward rejected");
+  r = accGuildLead.call("CSGvgMoZaiNestClaimRewardReq", { RewardId: 9999 });
+  assert(Number(first(r).RewardId) === 0 && !find(r, "SCItemListResp"), "mozai invalid nest reward rejected");
+  r = accGuildLead.call("CSGvgMoZaiBossPreConditionInfoQueryReq", {});
+  const mzFinishMap = first(r).RoleFinishInfoMap || {};
+  assert(mzFinishMap["1"] && mzFinishMap["1"].RoleInfoList.some(function (x) { return Number(x.RoleInfo.RoleId) === accGuildLead.roleId; }), "mozai boss precondition query lists role finish");
+  r = accGuildLead.call("CSGvgMoZaiGuildInfoQueryReq", {});
+  let mzGuildInfo = first(r);
+  assert(Number(mzGuildInfo.FinishedNum) >= 1 && Number(mzGuildInfo.BossMatchCondRoleCount["1"]) >= 1, "mozai guild info aggregates member finish");
+  r = accGuildLead.call("CSGvgMoZaiBossSpawnReq", { BossLevel: 1 });
+  const mzSpawnPosX = Number(first(r).PosX);
+  const mzSpawnPosY = Number(first(r).PosY);
+  assert(mzSpawnPosX > 0 && mzSpawnPosY > 0 && find(r, "SCGvgMoZaiGuildInfoNtf") !== undefined && find(r, "SCGvgMozaiGuildLeftBloodNtf") !== undefined, "mozai boss spawn success with guild notifies");
+  mzGuildInfo = find(r, "SCGvgMoZaiGuildInfoNtf").obj;
+  assert(mzGuildInfo.OpenedBossLevels.indexOf(1) >= 0 && mzGuildInfo.SpawnedPosX.indexOf(mzSpawnPosX) >= 0 && Number(mzGuildInfo.HideTimeMs) > Date.now(), "mozai guild info reflects spawned boss");
+  r = accGuildLead.call("CSGvgMoZaiBossSpawnReq", { BossLevel: 1 });
+  const mzDupGuildInfo = find(r, "SCGvgMoZaiGuildInfoNtf") && find(r, "SCGvgMoZaiGuildInfoNtf").obj;
+  assert(Number(first(r).PosX) === mzSpawnPosX && mzDupGuildInfo && mzDupGuildInfo.SpawnedPosX.length === 1, "mozai duplicate same-level boss spawn idempotent");
+  r = accGuildLead.call("CSGvgMoZaiBossSpawnReq", { BossLevel: 3 });
+  assert(Number(first(r).PosX) === 0 && find(r, "SCError") !== undefined, "mozai boss spawn precondition unmet rejected");
+  r = accMZMember.call("CSGuildApplyJoinReq", { GuildId: migGuildId });
+  r = accGuildLead.call("CSGuildHandleApplyPlayerReq", { Target: accMZMember.roleId, IsAccept: true });
+  assert(accMZMember.state().guild && Number(accMZMember.state().guild.id) === migGuildId, "mozai member joined guild");
+  r = accMZMember.call("CSGvgMoZaiBossSpawnReq", { BossLevel: 1 });
+  assert(Number(first(r).PosX) === 0 && find(r, "SCError") !== undefined, "mozai non-manager guild member cannot spawn boss");
+  r = accMZNoGuild.call("CSGvgMoZaiGuildInfoQueryReq", {});
+  assert(Array.isArray(first(r).OpenedBossLevels) && first(r).OpenedBossLevels.length === 0 && Number(first(r).LeftBloodPercent) === 100, "mozai no-guild info returns empty defaults");
+  r = accMZNoGuild.call("CSGvgMoZaiBossSpawnReq", { BossLevel: 1 });
+  assert(Number(first(r).PosX) === 0 && find(r, "SCError") !== undefined, "mozai spawn without guild rejected");
+  log("魔灾核心：信息/个人进度/选难度/刷新/领奖/仙门开启/前置条件/权限");
+
+  // ================= Batch B：cross_handlers.loginPushes =================
+  function crossRealRoleEntries() {
+    const out = [];
+    store.listSaveKeys().forEach(function (key) {
+      const st = store.peekSave(key);
+      if (!st || !st.player) return;
+      const rid = Number(st.player.roleId) || 0;
+      if (!rid) return;
+      out.push({ key: key, state: st, roleId: rid, name: st.player.name || "", serverId: Number(st.player.serverId) || 1, combat: 1000 });
+    });
+    return out;
+  }
+  const crossTest = createCrossHandlers({
+    store: store,
+    config: config,
+    world: world,
+    addItem: function (st, id, n) { st.items[String(id)] = (Number(st.items[String(id)]) || 0) + n; },
+    consumeItems: function (st, id, n) {
+      const have = Number(st.items[String(id)]) || 0;
+      if (have < n) return false;
+      if (have - n > 0) st.items[String(id)] = have - n; else delete st.items[String(id)];
+      return true;
+    },
+    itemListPush: function (st) {
+      return { name: "SCItemListResp", obj: { RoleId: st.player.roleId, ItemList: Object.keys(st.items || {}).map(function (k) { return { ItemId: Number(k), ItemNum: Number(st.items[k]) }; }) } };
+    },
+    playerCombatScore: function (st) { return Math.max(1, Number(st && st.player && st.player.level) || 1); },
+    realRoleEntries: crossRealRoleEntries,
+    realRoleById: function (rid) { return crossRealRoleEntries().find(function (x) { return x.roleId === Number(rid); }) || null; },
+    serverTotals: function () {
+      const roles = crossRealRoleEntries();
+      const byServer = {};
+      [1, 2].forEach(function (sid) {
+        const list = roles.filter(function (x) { return x.serverId === sid; }).sort(function (a, b) { return b.combat - a.combat; });
+        byServer[sid] = { serverId: sid, roles: list, guilds: [], topRole: list[0] || null, topGuild: null, totalScore: list.reduce(function (a, x) { return a + x.combat; }, 0), championCount: list.length };
+      });
+      return { roles: roles, guilds: [], byServer: byServer };
+    }
+  });
+  const lpFrames = crossTest.loginPushes(accA.state(), ctx);
+  assert(Array.isArray(lpFrames) && lpFrames.length >= 10, "cross_handlers.loginPushes returns frames");
+  const lpNames = lpFrames.map(function (f) { return f.name; });
+  ["SCPeakArenaQueryGuessInfoResp", "SCGvgDouFaPeakArenaQueryRewardResp", "SCSeasonServerTransferMainInfoResp",
+    "SCS2ResourceOverviewResp", "SCFinalSeasonPreActInfoResp", "SCFinalSeasonColdResistInfoResp",
+    "SCSeasonDaoDeductionInfoResp", "SCFeishengInfoResp", "SCGvgMoZaiInfoResp", "SCGvgMoZaiRoleSelfInfoNtf"
+  ].forEach(function (n) { assert(lpNames.indexOf(n) >= 0, "loginPushes missing " + n); });
+  lpFrames.forEach(function (f) {
+    const buf = proto.encodeMessage(f.name, f.obj || {});
+    const back = proto.decodeMessage(f.name, buf);
+    assert(back && typeof back === "object", "loginPushes frame encodes: " + f.name);
+  });
+  log("cross_handlers.loginPushes 推送跨服赛季/转服/巅峰赛/飞升/推演/魔灾状态");
+
   // ================= 覆盖审计 =================
   const targets = Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
@@ -896,11 +1386,29 @@ store.runWithSave(saveKey, function () {
       /^CSFinalSeason/.test(n) ||
       /ThroneBoss|HdBossDefender|CapturePointGarrison|FetchGvGBubbleInfo/.test(n);
   });
-  const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
+  const targetsB = [
+    "CSResourceZoneAttackInfoReq",
+    "CSFeishengInfoReq", "CSFeishengMatchReq", "CSFeishengLeaveMatchReq1", "CSFeishengCreateRoomReq",
+    "CSFeishengJoinRoomReq", "CSFeishengRoomOperateReq", "CSFeishengSelectDiscipleReq", "CSFeishengPlayCardsReq",
+    "CSFeishengGetRewardReqV2", "CSFeishengExitLobbyReq", "CSPlayerFeiSheng", "CSFeishengReconnectReq1",
+    "CSFeishengLobbyHeartbeatReq", "CSFeishengSendEmojiReq", "CSFeishengShareRoomReq",
+    "CSSeasonDaoDeductionInfoReq", "CSSeasonDaoDeductionCheckPositionReq", "CSSeasonDaoDeductionBookReq",
+    "CSSeasonDaoDeductionCancelReq", "CSSeasonDaoDeductionEnlightenReq", "CSSeasonDaoDeductionPlatformInfoReq",
+    "CSGvgMoZaiInfoReq", "CSGvgMoZaiRoleSelfInfoQueryReq", "CSGvgMoZaiGuildInfoQueryReq",
+    "CSGvgMoZaiNestChooseLevelReq", "CSGvgMoZaiNestTryRefreshReq", "CSGvgMoZaiNestClaimRewardReq",
+    "CSGvgMoZaiBossSpawnReq", "CSGvgMoZaiBossPreConditionInfoQueryReq"
+  ];
+  const allTargets = Array.from(new Set(targets.concat(targetsB)));
+  const missing = allTargets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
-  const untested = targets.filter(function (n) { return !called.has(n); });
+  const noRespMap = allTargets.filter(function (n) {
+    const rn = handlers.resolveResponseName(n);
+    return !rn || proto.idByName(rn) === null;
+  });
+  assert(noRespMap.length === 0, "target protocols without valid response mapping: " + noRespMap.join(","));
+  const untested = allTargets.filter(function (n) { return !called.has(n); });
   assert(untested.length === 0, "untested target protocols: " + untested.join(","));
-  console.log("  [ok] 巅峰赛/竞猜目标协议 " + targets.length + " 条均显式派发且已覆盖");
+  console.log("  [ok] 巅峰赛/竞猜 + Batch B 目标协议 " + allTargets.length + " 条均显式派发、有合法回包映射且已覆盖");
 
   console.log("\nALL CROSS CHECKS PASSED (" + saveKey + ")");
 });

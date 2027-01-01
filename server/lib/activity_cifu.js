@@ -16,6 +16,22 @@
 
 const ACTIVITY_TYPE = 90;
 const SLOT_COUNT = 4;
+const rawConfig = require("./config");
+
+function rankRowsFromConfig(activityId) {
+  const ancestors = rawConfig.rawTable("act_ancestor_tbancestor") || [];
+  const row = ancestors.find(function (r) { return Number(r && r.id) === Number(activityId); });
+  if (!row) return [];
+  const rankId = Number(row.rank_id) || 0;
+  if (!(rankId > 0)) return [];
+  const rows = rawConfig.rawTable("act_ancestor_tbancestorrank") || [];
+  return rows.filter(function (r) { return Number(r && r.rank_id) === rankId; })
+    .sort(function (a, b) {
+      const ai = Array.isArray(a.interval) ? Number(a.interval[0]) || 0 : 0;
+      const bi = Array.isArray(b.interval) ? Number(b.interval[0]) || 0 : 0;
+      return ai - bi;
+    });
+}
 
 function createCiFu(api, C) {
   function ancestorRow(activityId) {
@@ -40,6 +56,11 @@ function createCiFu(api, C) {
     return C.raw("act_ancestor_tbancestorluckydraw").find(function (r) {
       return Number(r.luckydraw_id) === Number(id);
     }) || null;
+  }
+
+  // 排行表基础查询：按活动配置的 rank_id 返回区间与名次奖励。
+  function rankRows(activityId) {
+    return rankRowsFromConfig(activityId);
   }
 
   function ciFuState(s, activityId) {
@@ -197,6 +218,7 @@ function createCiFu(api, C) {
       }
       const scoreGroup = Array.isArray(row.score_group) ? row.score_group.map(Number) : [0, 0];
       let newlyFuDai = 0;
+      const luckyHits = [];
       for (let i = 0; i < count; i++) {
         const box = pickBoxConfig(row);
         if (!box) continue;
@@ -208,8 +230,16 @@ function createCiFu(api, C) {
         slotMap[String(slot + 1)] = boxCfgId;
         const lucky = rollLuckyBag(row);
         if (lucky > 0) {
-          newlyFuDai = lucky;
-          t.st.fuDaiConfigId = lucky;
+          luckyHits.push(lucky);
+          if (!Number(t.st.fuDaiConfigId)) {
+            t.st.fuDaiConfigId = lucky;
+            newlyFuDai = lucky;
+          } else {
+            // 多连抽第二次及以后的福袋自动折算为奖励发放，不再覆盖丢失。
+            const extraLucky = luckyById(lucky);
+            const extraItems = luckyRewardItems(extraLucky);
+            if (extraItems.length) C.grantItems(s, extraItems, items);
+          }
         }
         t.st.score = (Number(t.st.score) || 0) + (isFree ? (scoreGroup[1] || 0) : (scoreGroup[0] || 0));
       }
@@ -334,6 +364,7 @@ function createCiFu(api, C) {
     progressExtra: progressExtra,
     reward: reward,
     grantIdsFor: grantIdsFor,
+    rankRows: rankRows,
     responseNames: {
       CSActivityCiFuCancelCiFuReq: "SCActivityCifuCancelCiFuResp",
       CSActivityCifuBuyFuDaiReq: "SCActivityCiFuBuyFuDaiResp",
@@ -345,3 +376,4 @@ function createCiFu(api, C) {
 }
 
 module.exports = createCiFu;
+module.exports.rankRows = rankRowsFromConfig;

@@ -66,7 +66,8 @@ module.exports = function createAuctionHandlers(api, C) {
     const e = raw;
     const cfgId = num(e.CfgId !== undefined ? e.CfgId : e.cfgId);
     const uniqueId = num(e.UniqueId !== undefined ? e.UniqueId : e.uniqueId);
-    if (!(cfgId > 0) && !(uniqueId > 0)) return null;
+    // 必须携带唯一实体 ID 与合法配置 ID，禁止 UniqueId=0 重复挂单。
+    if (!(cfgId > 0) || !(uniqueId > 0)) return null;
     const slots = Array.isArray(e.GvgTreasureSlots) ? e.GvgTreasureSlots.map(function (slot) {
       const s = slot || {};
       const attrs = {};
@@ -151,16 +152,96 @@ module.exports = function createAuctionHandlers(api, C) {
     C.saveWorld();
   }
 
-  function creditSeller(sellerRoleId, price) {
+  function mailSettleSeller(sellerRoleId, price, order) {
+    const att = {};
+    Object.keys(price || {}).forEach(function (k) {
+      const id = num(k);
+      const n = num(price[k]);
+      if (id > 0 && n > 0) att[String(id)] = n;
+    });
+    if (!Object.keys(att).length) return false;
+    return C.mutateRole(sellerRoleId, function (st) {
+      if (!Array.isArray(st.mails)) st.mails = [];
+      let maxUid = 0;
+      st.mails.forEach(function (m) { maxUid = Math.max(maxUid, num(m && m.mailUid)); });
+      const now = Date.now();
+      st.mails.push({
+        mailUid: maxUid + 1,
+        mailId: 0,
+        channel: 1,
+        mailType: 1,
+        senderId: 0,
+        senderName: "拍卖行",
+        readStatus: 0,
+        attachStatus: 0,
+        delStatus: 0,
+        title: "寄售成交结款",
+        content: "您的寄售订单 #" + num(order && order.orderId) + " 已成交，货款随信送达。",
+        attachments: att,
+        createTime: now,
+        expireTime: now + 30 * 86400 * 1000
+      });
+    });
+  }
+
+  function creditSeller(sellerRoleId, price, order) {
     const ok = C.mutateRole(sellerRoleId, function (st) {
       creditPrice(st, price);
     });
-    if (!ok) {
-      const st = bidState();
-      const key = String(num(sellerRoleId));
-      if (!Array.isArray(st.pendingCredit[key])) st.pendingCredit[key] = [];
-      st.pendingCredit[key].push({ price: price, ts: Date.now() });
+    if (ok) return;
+    const mailed = mailSettleSeller(sellerRoleId, price, order);
+    if (mailed) return;
+    const st = bidState();
+    const key = String(num(sellerRoleId));
+    if (!Array.isArray(st.pendingCredit[key])) st.pendingCredit[key] = [];
+    st.pendingCredit[key].push({ price: price, ts: Date.now() });
+  }
+
+  function hasActiveUnique(st, uniqueId) {
+    return Object.keys(st.orders).some(function (k) {
+      const o = st.orders[k];
+      return isActive(o) && num(o.entity && o.entity.UniqueId) === num(uniqueId);
+    });
+  }
+
+  function takeEscrowEntity(s, entity) {
+    const cfgId = num(entity && entity.CfgId);
+    const uid = num(entity && entity.UniqueId);
+    if (!(cfgId > 0) || !(uid > 0)) return false;
+    let ownedMeta = false;
+    if (s.gvgTreasureEntities && typeof s.gvgTreasureEntities === "object") {
+      const owned = s.gvgTreasureEntities[String(uid)];
+      if (owned && num(owned.CfgId) === cfgId) {
+        delete s.gvgTreasureEntities[String(uid)];
+        ownedMeta = true;
+      }
     }
+    if (ownedMeta) {
+      if (C.itemCount(s, cfgId) > 0) C.consumeItem(s, cfgId, 1);
+      return true;
+    }
+    if (C.itemCount(s, cfgId) < 1) return false;
+    return C.consumeItem(s, cfgId, 1);
+  }
+
+  function deliverEntity(s, entity) {
+    if (!entity) return;
+    const cfgId = num(entity.CfgId);
+    const uid = num(entity.UniqueId);
+    if (!(cfgId > 0) || !(uid > 0)) return;
+    C.addItemRaw(s, cfgId, 1);
+    if (!s.gvgTreasureEntities || typeof s.gvgTreasureEntities !== "object") s.gvgTreasureEntities = {};
+    s.gvgTreasureEntities[String(uid)] = {
+      UniqueId: uid,
+      CfgId: cfgId,
+      SellMs: num(entity.SellMs),
+      GvgTreasureSlots: Array.isArray(entity.GvgTreasureSlots) ? entity.GvgTreasureSlots : [],
+      Score: num(entity.Score),
+      BidEnityStatus: 0,
+      IsPutOn: false,
+      Cp: num(entity.Cp),
+      LockStatus: !!entity.LockStatus
+    };
   }
 
   function findOrder(orderId) {
@@ -193,14 +274,14 @@ module.exports = function createAuctionHandlers(api, C) {
         }
         const st = bidState();
         const sellerId = C.roleIdOf(s);
-        // Do not allow the same unique treasure to be listed twice concurrently.
-        const dup = Object.keys(st.orders).some(function (k) {
-          const o = st.orders[k];
-          return isActive(o) && num(o.sellerRoleId) === sellerId &&
-            num(o.entity && o.entity.UniqueId) > 0 &&
-            num(o.entity.UniqueId) === num(entity.UniqueId);
-        });
-        if (dup) return [C.build("SCBidPlaceOrder", { PlacedBidItem: {} })];
+        // 全局唯一实体 ID 不可重复挂单（包含其它卖家的在售订单）。
+        if (hasActiveUnique(st, entity.UniqueId)) {
+          return [C.build("SCBidPlaceOrder", { PlacedBidItem: {} })];
+        }
+        // 真实托管：校验卖家库存并扣除 1 件对应物品（保留 UniqueId/词条属性）。
+        if (!takeEscrowEntity(s, entity)) {
+          return [C.build("SCBidPlaceOrder", { PlacedBidItem: {} })];
+        }
         const orderId = num(st.nextOrderId);
         st.nextOrderId = orderId + 1;
         const order = {
@@ -237,6 +318,8 @@ module.exports = function createAuctionHandlers(api, C) {
         if (order.entity) {
           order.entity.BidEnityStatus = 0;
           order.entity.IsPutOn = false;
+          // 取消挂单退还托管的唯一物品与词条属性。
+          deliverEntity(s, order.entity);
         }
         if (s.bid && Array.isArray(s.bid.listedOrderIds)) {
           s.bid.listedOrderIds = s.bid.listedOrderIds.filter(function (id) { return num(id) !== orderId; });
@@ -269,11 +352,14 @@ module.exports = function createAuctionHandlers(api, C) {
           order.entity.IsPutOn = false;
         }
         const cfgId = num(order.entity && order.entity.CfgId);
-        if (cfgId > 0) C.addItemRaw(s, cfgId, 1);
+        if (cfgId > 0) {
+          // 交付保留 UniqueId/词条属性的完整实体，而不是只发无属性白板道具。
+          deliverEntity(s, order.entity);
+        }
         if (!s.bid || typeof s.bid !== "object") s.bid = {};
         if (!Array.isArray(s.bid.boughtOrderIds)) s.bid.boughtOrderIds = [];
         if (s.bid.boughtOrderIds.indexOf(orderId) < 0) s.bid.boughtOrderIds.push(orderId);
-        creditSeller(order.sellerRoleId, price);
+        creditSeller(order.sellerRoleId, price, order);
         C.save(s);
         C.saveWorld();
         const out = [C.build("SCBidBuyOrder", { BuyedBidItem: bidItemObj(order) })];

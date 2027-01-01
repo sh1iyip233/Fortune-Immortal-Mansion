@@ -45,17 +45,54 @@ function createMoneyTree(api, C) {
     const rows = C.raw("act_fortune_tree_tbdailyreward").filter(function (r) {
       return Number(r.activity_id) === Number(activityId);
     });
-    return rows.find(function (r) { return Number(r.day) === Number(day); }) || rows[0] || null;
+    const target = Math.max(1, Math.min(7, Number(day) || 1));
+    return rows.find(function (r) { return Number(r.day) === target; }) ||
+      rows.find(function (r) { return Number(r.day) === 1; }) ||
+      rows[0] || null;
+  }
+
+  function maxDayOf(activityId) {
+    const rows = C.raw("act_fortune_tree_tbdailyreward").filter(function (r) {
+      return Number(r.activity_id) === Number(activityId);
+    });
+    let max = 1;
+    rows.forEach(function (r) { max = Math.max(max, Number(r.day) || 1); });
+    return Math.max(1, Math.min(7, max));
+  }
+
+  function treeProgressCap(set) {
+    if (set && Number(set.progress_max) > 0) return Math.max(1, Number(set.progress_max));
+    if (set && Array.isArray(set.progress_pool) && set.progress_pool.length) {
+      // progress_pool 的第二项为配置的进度上限（若有）；否则回落到客户端进度条 10。
+      const num = Number(set.progress_pool[1]);
+      if (num > 0) return Math.max(1, Math.min(10, Math.floor(num)));
+    }
+    return TREE_PROGRESS_MAX;
+  }
+
+  function poolThresholds(set) {
+    const out = [];
+    const base = set ? Number(set.base_pool) || 0 : 0;
+    if (base > 0) out.push(base);
+    const list = set && Array.isArray(set.progress_pool) ? set.progress_pool : [];
+    list.forEach(function (v) {
+      const n = Number(v) || 0;
+      if (n > 0 && out.indexOf(n) < 0) out.push(n);
+    });
+    out.sort(function (a, b) { return a - b; });
+    return out;
   }
 
   function treeState(s, activityId) {
     const ctx = C.stateOf(s, activityId);
     const st = C.ensureObj(ctx.d, "moneyTree");
     const rows = typeRows(activityId);
+    let dirty = false;
     if (!Number(st.cfgId)) {
       st.cfgId = rows.length ? Number(rows[0].tree_id) : 0;
       st.progress = 0;
       st.lastCfgId = 0;
+      dirty = true;
     }
     if (!Number.isFinite(Number(st.progress))) st.progress = 0;
     if (!Number.isFinite(Number(st.lastCfgId))) st.lastCfgId = 0;
@@ -63,12 +100,24 @@ function createMoneyTree(api, C) {
     if (!Number.isFinite(Number(st.dailyScoreRewardTaken))) st.dailyScoreRewardTaken = 0;
     if (!Number.isFinite(Number(st.drawItemUsedCnt))) st.drawItemUsedCnt = 0;
     if (!Number.isFinite(Number(st.bowlScore))) st.bowlScore = 0;
+    if (!Number.isFinite(Number(st.poolProgress))) st.poolProgress = 0;
+    if (!Number.isFinite(Number(st.cumulativeDay))) st.cumulativeDay = 1;
+    if (!Array.isArray(st.poolClaimed)) st.poolClaimed = [];
     if (!Array.isArray(st.rewardHistory)) st.rewardHistory = [];
     if (!st.rewardHistoryRead || typeof st.rewardHistoryRead !== "object") st.rewardHistoryRead = {};
     if (!st.rewardHistoryUnRead || typeof st.rewardHistoryUnRead !== "object") st.rewardHistoryUnRead = {};
-    // Server currently publishes every activity with BeginTime = now - 1 day,
-    // so the client's GetCurrentDay always resolves to day 1.
-    C.rollDaily(st, ["dailyScore", "dailyScoreRewardTaken"], "dayKey");
+    // 累计参与天数：随日历天递增（day1-7 每日奖励按累计天数生效）。
+    const todayKey = C.todayKey();
+    if (st.moneyTreeDayKey && st.moneyTreeDayKey !== todayKey) {
+      st.cumulativeDay = Math.min(maxDayOf(activityId), (Number(st.cumulativeDay) || 1) + 1);
+      dirty = true;
+    }
+    if (st.moneyTreeDayKey !== todayKey) {
+      st.moneyTreeDayKey = todayKey;
+      dirty = true;
+    }
+    if (C.rollDaily(st, ["dailyScore", "dailyScoreRewardTaken"], "dayKey")) dirty = true;
+    if (dirty) api.store.save();
     return { ast: ctx.ast, d: ctx.d, st: st, rows: rows, set: setRow(activityId) };
   }
 
@@ -156,7 +205,15 @@ function createMoneyTree(api, C) {
             t.st.lastCfgId = Number(t.st.cfgId);
           }
           const curType = typeRow(t.st.cfgId) || t.rows[0] || null;
-          const boxId = curType ? Number(curType.tree_bloom) : 0;
+          const reqType = Number(body && body.Type) || 0;
+          // 请求 Type=1/2 时固定到对应树型的奖励箱；type=2 使用 tree_Fruit 配置。
+          let boxType = curType;
+          if ((reqType === 1 || reqType === 2)) {
+            const matched = t.rows.find(function (r) { return Number(r.type) === reqType; });
+            if (matched) boxType = matched;
+          }
+          const useFruit = boxType && Number(boxType.type) === 2 && Number(boxType.tree_Fruit) > 0;
+          const boxId = boxType ? Number(useFruit ? boxType.tree_Fruit : boxType.tree_bloom) : 0;
           const rew = rewardRow(boxId);
           const got = rew ? C.pickFlatPair(rew.reward_id, rew.random) : null;
           const now = Date.now();
@@ -168,6 +225,24 @@ function createMoneyTree(api, C) {
           t.st.drawItemUsedCnt = (Number(t.st.drawItemUsedCnt) || 0) + costNum;
           t.st.dailyScore = (Number(t.st.dailyScore) || 0) + costNum;
           t.st.bowlScore = (Number(t.st.bowlScore) || 0) + costNum;
+
+          // 聚宝盆进度池：按 reward_increase[0] 累积进度，达到 base_pool / progress_pool
+          // 阈值时发放 base_reward 个 pool_reward_item（每个阈值仅一次）。
+          const incCfg = Array.isArray(set.reward_increase) ? Number(set.reward_increase[0]) || 1 : 1;
+          const poolInc = Math.max(1, costNum) * Math.max(1, incCfg);
+          t.st.poolProgress = (Number(t.st.poolProgress) || 0) + poolInc;
+          const poolItem = Number(set.pool_reward_item) || 0;
+          const baseReward = Math.max(1, Number(set.base_reward) || 0);
+          if (poolItem > 0 && baseReward > 0) {
+            poolThresholds(set).forEach(function (th) {
+              if (t.st.poolProgress >= th && t.st.poolClaimed.indexOf(th) < 0) {
+                const poolItems = [{ ItemId: poolItem, ItemNum: baseReward }];
+                C.grantItems(s, poolItems, items);
+                recordReward(t.st, poolItems, now);
+                t.st.poolClaimed.push(th);
+              }
+            });
+          }
 
           // 聚宝盆保底：积分达到 hard_pity 时必出大奖并清空聚宝盆。
           const hardPity = Number(set.hard_pity) || 0;
@@ -181,9 +256,9 @@ function createMoneyTree(api, C) {
             t.st.bowlScore = 0;
           }
 
-          // 树形态推进：每攒满 10 次提交切换到下一棵树（客户端进度条按 Progress/10 渲染，
-          // 每次提交扣 cost_item × use_times(20) 与积分 +20 的口径保持不变）。
-          if (t.st.progress >= TREE_PROGRESS_MAX) {
+          // 树形态推进：达到配置的进度上限切换到下一棵树。
+          const progressCap = treeProgressCap(set);
+          if (t.st.progress >= progressCap) {
             const curId = curType ? Number(curType.tree_id) : 0;
             const idx = t.rows.findIndex(function (r) { return Number(r.tree_id) === curId; });
             const next = t.rows.length > 1 ? t.rows[(idx + 1 + t.rows.length) % t.rows.length] : null;
@@ -234,7 +309,8 @@ function createMoneyTree(api, C) {
       const activityId = Number(body && body.ActivityId) || 0;
       const t = treeState(s, activityId);
       const items = [];
-      const row = dailyRow(activityId, 1);
+      const day = Math.max(1, Math.min(maxDayOf(activityId), Number(t.st.cumulativeDay) || 1));
+      const row = dailyRow(activityId, day);
       if (row) {
         const thresholds = (Array.isArray(row.point_requirement) ? row.point_requirement : [])
           .map(Number).filter(function (n) { return n > 0; }).sort(function (a, b) { return a - b; });

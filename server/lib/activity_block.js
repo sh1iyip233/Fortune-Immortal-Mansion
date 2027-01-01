@@ -61,6 +61,85 @@ function createBlock(api, C) {
     return out;
   }
 
+  function weightedShuffleRewards(list) {
+    const pool = (list || []).filter(function (x) { return x.itemId > 0 && x.itemNum > 0; });
+    const out = [];
+    while (pool.length) {
+      let idx = C.weightedIndex(pool.map(function (x) { return x.weight; }), pool.length);
+      if (idx < 0) idx = 0;
+      out.push(pool.splice(idx, 1)[0]);
+    }
+    return out;
+  }
+
+  function buildLayout(activityId, level) {
+    return weightedShuffleRewards(levelRewards(activityId, level)).map(function (x) {
+      return { itemId: x.itemId, itemNum: x.itemNum };
+    });
+  }
+
+  function ensureLayout(t, activityId) {
+    if (!Array.isArray(t.st.layout) || !t.st.layout.length) {
+      t.st.layout = buildLayout(activityId, Number(t.st.currentLevel) || 1);
+    }
+    return t.st.layout;
+  }
+
+  function activityTaskIds(activityId) {
+    const row = blockRow(activityId);
+    return row && Array.isArray(row.activity_task)
+      ? row.activity_task.map(Number).filter(function (n) { return n > 0; })
+      : [];
+  }
+
+  // 将 act_block_tbact_block.activity_task 接入任务系统：同步进 s.tasks 并按配置条件推进。
+  function syncActivityTasks(s, activityId) {
+    const ids = activityTaskIds(activityId);
+    const changed = [];
+    if (!ids.length || !s) return changed;
+    if (!Array.isArray(s.tasks)) s.tasks = [];
+    const now = Date.now();
+    ids.forEach(function (tid) {
+      let task = s.tasks.find(function (x) { return Number(x && x.taskId) === tid; });
+      let touched = false;
+      if (!task) {
+        task = { taskId: tid, progress: 0, status: 0, createTime: now, expiredTime: 0, order: 600 + s.tasks.length };
+        s.tasks.push(task);
+        touched = true;
+      }
+      if (Number(task.status) === 0) {
+        let row = null;
+        try {
+          row = api.config && typeof api.config.taskRow === "function" ? api.config.taskRow(tid) : null;
+        } catch (e) { row = null; }
+        let met = false;
+        if (row && typeof api.taskConditionMet === "function") {
+          try { met = !!api.taskConditionMet(s, row); } catch (e) { met = false; }
+        }
+        if (met) {
+          task.status = 1;
+          task.progress = Math.max(1, Number(task.progress) || 0);
+          touched = true;
+        }
+      }
+      if (touched) changed.push(task);
+    });
+    if (changed.length) {
+      try { api.store.save(); } catch (e) {}
+    }
+    return changed;
+  }
+
+  function pushTaskChanges(s, out, activityId) {
+    const changed = syncActivityTasks(s, activityId);
+    if (changed.length && typeof api.taskChangedPush === "function") {
+      try {
+        const push = api.taskChangedPush(s, changed);
+        if (push) out.push(push);
+      } catch (e) {}
+    }
+  }
+
   function treasureMap(activityId) {
     const row = blockRow(activityId);
     const items = api.config.pairsToItems(row && row.treasure ? row.treasure : []);
@@ -84,6 +163,7 @@ function createBlock(api, C) {
     if (!Array.isArray(st.blockItems)) st.blockItems = [];
     if (!Array.isArray(st.storeItems)) st.storeItems = [];
     if (!Array.isArray(st.rewardedItems)) st.rewardedItems = [];
+    if (!Array.isArray(st.layout)) st.layout = [];
     if (!Number.isFinite(Number(st.consumedItemCount))) st.consumedItemCount = 0;
     st.start = !!st.start;
     return { ast: ctx.ast, d: ctx.d, st: st, row: row, treasure: treasure };
@@ -107,7 +187,7 @@ function createBlock(api, C) {
   function info(s, activityId, actType) {
     if (actType !== ACTIVITY_TYPE) return null;
     const t = blockState(s, activityId);
-    return {
+    const extra = {
       BlockInfo: {
         CurrentLevel: Number(t.st.currentLevel) || 1,
         LevelReward: Number(t.st.levelReward) || 0,
@@ -125,6 +205,13 @@ function createBlock(api, C) {
         Start: !!t.st.start
       }
     };
+    const taskIds = activityTaskIds(activityId);
+    if (taskIds.length) {
+      extra.RewardedTaskIds = taskIds.filter(function (tid) {
+        return (s.tasks || []).some(function (x) { return Number(x.taskId) === tid && Number(x.status) === 2; });
+      });
+    }
+    return extra;
   }
 
   function scoreOf(s, activityId, actType) {
@@ -164,15 +251,18 @@ function createBlock(api, C) {
       const activityId = Number(body && body.ActivityId) || 0;
       const t = blockState(s, activityId);
       const wanted = Number(body && body.LevelReward) || 0;
-      if (t.row && wanted > 0 && t.treasure[wanted]) {
+      // 已开局的回合中禁止更换大奖（避免重置/刷奖）。
+      const roundActive = !!t.st.start || (Array.isArray(t.st.blockItems) && t.st.blockItems.length > 0);
+      if (t.row && !roundActive && wanted > 0 && t.treasure[wanted]) {
         t.st.levelReward = wanted;
         t.st.defaultLevelReward = !!(body && body.DefaultLevelReward);
         api.store.save();
-      } else if (t.row && body && body.DefaultLevelReward) {
+      } else if (t.row && !roundActive && body && body.DefaultLevelReward) {
         t.st.defaultLevelReward = true;
         api.store.save();
       }
       const out = [{ name: "SCActivityBlockSetBigRewardResp", obj: { ActivityId: activityId } }];
+      pushTaskChanges(s, out, activityId);
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
       return out;
@@ -185,9 +275,11 @@ function createBlock(api, C) {
       if (t.row && !t.st.start) {
         t.st.start = true;
         t.st.blockItems = [];
+        t.st.layout = buildLayout(activityId, Number(t.st.currentLevel) || 1);
         api.store.save();
       }
       const out = [{ name: "SCActivityBlockStartResp", obj: { ActivityId: activityId } }];
+      pushTaskChanges(s, out, activityId);
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
       return out;
@@ -209,10 +301,10 @@ function createBlock(api, C) {
           if (rewardId <= 0 || num <= 0) ok = false;
           else { item = { ItemId: rewardId, ItemNum: num }; isBig = true; }
         } else {
-          const list = levelRewards(activityId, Number(t.st.currentLevel) || 1);
-          const triple = list[pos - 2];
-          if (!triple || triple.itemId <= 0 || triple.itemNum <= 0) ok = false;
-          else item = { ItemId: triple.itemId, ItemNum: triple.itemNum };
+          const layout = ensureLayout(t, activityId);
+          const cell = layout[pos - 2];
+          if (!cell || !(Number(cell.itemId) > 0) || !(Number(cell.itemNum) > 0)) ok = false;
+          else item = { ItemId: Number(cell.itemId), ItemNum: Number(cell.itemNum) };
         }
       }
       if (ok) {
@@ -238,6 +330,7 @@ function createBlock(api, C) {
           ActivityId: activityId
         }
       }];
+      pushTaskChanges(s, out, activityId);
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
       return out;
@@ -252,9 +345,11 @@ function createBlock(api, C) {
         t.st.currentLevel = (Number(t.st.currentLevel) || 1) + 1;
         t.st.start = false;
         t.st.blockItems = [];
+        t.st.layout = [];
         api.store.save();
       }
       const out = [{ name: "SCActivityBlockNextLevelResp", obj: { ActivityId: activityId } }];
+      pushTaskChanges(s, out, activityId);
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
       return out;
@@ -282,6 +377,7 @@ function createBlock(api, C) {
         obj: { ActivityId: activityId, Items: items }
       }];
       if (items.length) out.push(api.itemListPush(s));
+      pushTaskChanges(s, out, activityId);
       const push = api.activityInfoPush(s, activityId);
       if (push) out.push(push);
       return out;

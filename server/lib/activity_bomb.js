@@ -63,8 +63,7 @@ function createBomb(api, C) {
         IsBigReward: !!b.IsBigReward
       };
     });
-    // 一整盘 36 格结算后棋盘落档为空盘（本轮完整棋盘仅随当次响应下发）。
-    if (st.board.length >= TILE_COUNT) st.board = [];
+    // 一整盘 36 格结果由处理器结算后再清盘；查询/推送不得丢弃未结算棋盘。
     if (!Number.isFinite(Number(st.consumed))) st.consumed = 0;
     if (!Number.isFinite(Number(st.finishedCount))) st.finishedCount = 0;
     if (!Number.isFinite(Number(st.score))) st.score = 0;
@@ -117,13 +116,36 @@ function createBomb(api, C) {
     return row && Array.isArray(row.parameter) ? row.parameter.map(Number).filter(function (n) { return n > 0; }) : [];
   }
 
-  function rollShow(shows) {
+  function treasureGroup(activityId, row) {
+    const list = row && Array.isArray(row.treasure_group) ? row.treasure_group : [];
+    const out = [];
+    for (let i = 0; i + 1 < list.length; i += 2) {
+      const id = Number(list[i]) || 0;
+      const w = Number(list[i + 1]) || 0;
+      if (id > 0 && w > 0) out.push({ ItemId: id, Weight: w });
+    }
+    return out;
+  }
+
+  function rollShow(shows, group) {
     const picked = C.pairsWeightedPick(shows, function (r) { return Number(r.reward_random) || 0; });
     if (!picked) return null;
     const rew = Array.isArray(picked.reward_id) ? picked.reward_id : [];
-    const itemId = Number(rew[0]) || 0;
-    const itemNum = Number(rew[1]) || 0;
+    let itemId = Number(rew[0]) || 0;
+    let itemNum = Number(rew[1]) || 0;
     if (itemId <= 0 || itemNum <= 0) return null;
+    // 命中宝藏时按 act_bomb_tbactbomb.treasure_group 权重决定具体宝藏。
+    if (Array.isArray(group) && group.length && group.some(function (g) { return g.ItemId === itemId; })) {
+      const idx = C.weightedIndex(group.map(function (g) { return g.Weight; }), group.length);
+      const hit = group[idx >= 0 ? idx : 0];
+      if (hit) {
+        itemId = hit.ItemId;
+        const src = shows.find(function (r) {
+          return Array.isArray(r.reward_id) && Number(r.reward_id[0]) === itemId;
+        });
+        itemNum = src && Number(src.reward_id[1]) > 0 ? Number(src.reward_id[1]) : 1;
+      }
+    }
     return { ItemId: itemId, ItemNum: itemNum };
   }
 
@@ -148,8 +170,11 @@ function createBomb(api, C) {
       let finalBoard = null;
       const out = [];
       if (t.row && t.shows.length) {
-        // 上一轮 36 格已揭开：本次请求自动开新盘。
-        if (t.st.board.length >= TILE_COUNT) t.st.board = [];
+        // 上一轮 36 格已揭开：本次请求自动开新盘并补计完成次数。
+        if (t.st.board.length >= TILE_COUNT) {
+          t.st.finishedCount = (Number(t.st.finishedCount) || 0) + 1;
+          t.st.board = [];
+        }
         const revealed = {};
         t.st.board.forEach(function (b) { revealed[Number(b.Pos)] = true; });
         let pos = Number(body && body.Pos) || 0;
@@ -163,8 +188,9 @@ function createBomb(api, C) {
           if (costItem <= 0 || api.consumeItems(s, costItem, costNum)) {
             const bombItemId = Number(t.row.bomb_item) || 0;
             const treasures = treasureIds(activityId);
+            const tGroup = treasureGroup(activityId, t.row);
             const revealOne = function (p) {
-              const item = rollShow(t.shows) || { ItemId: 0, ItemNum: 0 };
+              const item = rollShow(t.shows, tGroup) || { ItemId: 0, ItemNum: 0 };
               const tile = {
                 Pos: p,
                 Item: item,
@@ -252,7 +278,9 @@ function createBomb(api, C) {
       const got = [];
       const map = combineMap(t.row);
       const outputs = map[itemId];
+      let consumed = false;
       if (t.row && outputs && outputs.length && merges > 0 && api.consumeItems(s, itemId, merges * MERGE_RATIO)) {
+        consumed = true;
         for (let i = 0; i < merges; i++) {
           const idx = C.weightedIndex(outputs.map(function (o) { return o.Weight; }), outputs.length);
           const pick = outputs[idx >= 0 ? idx : 0];
@@ -260,8 +288,8 @@ function createBomb(api, C) {
           api.addItem(s, pick.ItemId, 1);
           got.push({ ItemId: pick.ItemId, ItemNum: 1 });
         }
-        if (got.length) api.store.save();
       }
+      if (consumed) api.store.save();
       const out = [{
         name: "SCActBombCombineChestResp",
         obj: { ActivityId: activityId, Items: mergeRewards(got) }

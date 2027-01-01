@@ -210,6 +210,16 @@ module.exports = function createBattleHandlers(api, C) {
 
   return {
     formationObj: formationObj,
+    fightQueueQueryObj: function (s) {
+      const fq = C.fightQueueState(s);
+      const keys = Object.keys(fq.queues);
+      return {
+        RoleId: num(s.player.roleId),
+        QueueInfos: keys.map(function (k) { return fq.queues[k]; }).filter(Boolean).map(function (rec) {
+          return queueImage(s, rec);
+        })
+      };
+    },
     handlers: {
       // ================= 战前布阵 =================
       CSBattleFormationQuery: function (ctx, body) {

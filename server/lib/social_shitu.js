@@ -55,9 +55,9 @@ module.exports = function createShiTuHandlers(api, C) {
   function maxTudi(s) {
     const c = constant();
     const base = Math.max(1, num(c.tudi_maximum, 1) || 1);
-    // The official hudao table also caps disciples at different main city levels.
+    // The official hudao table caps disciples at different realm levels.
     const table = Array.isArray(c.hudao_maximum) ? c.hudao_maximum : [];
-    const lv = mainCityLv(s);
+    const lv = roleRealm(s);
     let cap = base;
     table.forEach(function (pair) {
       if (Array.isArray(pair) && lv >= num(pair[0]) && num(pair[1]) > cap) cap = num(pair[1]);
@@ -69,6 +69,10 @@ module.exports = function createShiTuHandlers(api, C) {
     if (!s) return 1;
     const lv = typeof api.buildingLevel === "function" ? num(api.buildingLevel(s, 1001), 1) : 1;
     return lv > 0 ? lv : 1;
+  }
+
+  function roleRealm(s) {
+    return Math.max(1, num(s && s.player && s.player.realm, 1) || 1);
   }
 
   function roleName(s, roleId) {
@@ -193,11 +197,15 @@ module.exports = function createShiTuHandlers(api, C) {
       if (num(selfSh.shifuId) > 0) return fail();
       const masterSt = targetEntry.state;
       const masterSh = targetSh;
+      if (roleRealm(s) < num(c.tudi_con, 11)) return fail();
+      if (roleRealm(masterSt) < num(c.shoutu_con, 15)) return fail();
       if (num(masterSh.shifuId) === selfId) return fail();
       if (masterSh.tudiIds.some(function (id) { return num(id) === selfId; })) return fail();
       if (masterSh.tudiIds.length >= maxTudi(masterSt)) return fail();
     } else {
       // 收徒：自己可收徒且未满，对方无师父
+      if (roleRealm(s) < num(c.shoutu_con, 15)) return fail();
+      if (roleRealm(targetEntry.state) < num(c.tudi_con, 11)) return fail();
       if (num(targetSh.shifuId) > 0) return fail();
       if (selfSh.tudiIds.some(function (id) { return num(id) === targetId; })) return fail();
       if (selfSh.tudiIds.length >= maxTudi(s)) return fail();
@@ -210,6 +218,14 @@ module.exports = function createShiTuHandlers(api, C) {
       if (findApply(tsh.received, infoType, selfId) < 0) tsh.received.push(otherRec);
     });
     C.save(s);
+    // 推送师徒申请给对端（对端收到最新的已收申请列表）。
+    const freshTarget = C.findRoleState(targetId) || targetEntry.state;
+    const freshSh = freshTarget ? shituState(freshTarget) : targetSh;
+    const targetApplyInfos = applyListObj(freshSh.received.filter(function (r) { return num(r.infoType) === infoType; }), true);
+    pushUpdates(ctx, targetId, [
+      C.build("SCGetShiTuReceivedAppliesResp", { InfoType: infoType, Infos: targetApplyInfos }),
+      C.build("SCShiTuInfoUpdateNotify", { SentStatus: num(freshSh.sentStatus) })
+    ]);
     return [C.build("SCSendShiTuApplyResp", {
       InfoType: infoType,
       Info: shiTuInfoObj(targetEntry.state, { text: text, online: false, name: targetEntry.name || "" })
@@ -313,14 +329,8 @@ module.exports = function createShiTuHandlers(api, C) {
       };
       if (callerIsMaster) delete notify.master;
       else delete notify.disciple;
-      // For the current caller, include notify separately; the other side receives push.
-      const otherIdPush = C.roleIdOf(otherSt);
-      if (otherIdPush !== selfId) {
-        const frames = otherIdPush === C.roleIdOf(discipleSt)
-          ? [{ name: "SCShiTuInfoUpdateNotify", obj: { AddShiFuInfo: shiTuInfoObj(masterSt) } }]
-          : [{ name: "SCShiTuInfoUpdateNotify", obj: { AddTuDiInfo: shiTuInfoObj(discipleSt) } }];
-        pushUpdates(ctx, otherIdPush, frames);
-      }
+      // 推送双方关系变更（启用 notifyBoth 统一推送 AddShiFuInfo/AddTuDiInfo）。
+      notifyBoth(ctx, masterId, discipleId);
       const respObj = {
         InfoType: infoType,
         RoleId: otherId,
@@ -462,7 +472,7 @@ module.exports = function createShiTuHandlers(api, C) {
     sorted.forEach(function (r) {
       if (num(r.lv) <= num(lv)) pick = r;
     });
-    return pick || sorted[0];
+    return pick;
   }
 
   function sameDay(ts) {
@@ -570,7 +580,7 @@ module.exports = function createShiTuHandlers(api, C) {
         if (sh.rewardedTasks.indexOf(taskId) >= 0) return fail();
         const tudiEntry = C.findRoleEntry(tudiId);
         if (!tudiEntry || !tudiEntry.state) return fail();
-        if (mainCityLv(tudiEntry.state) < num(row.jingjie)) return fail();
+        if (roleRealm(tudiEntry.state) < num(row.jingjie)) return fail();
         const items = C.grantItems(s, row.reward);
         if (!items.length) return fail();
         sh.rewardedTasks.push(taskId);
@@ -702,19 +712,34 @@ module.exports = function createShiTuHandlers(api, C) {
         if (sameDay(sh.giveBuffTime)) {
           return [C.build("SCShiFuGiveBuffResp", { Items: [], CfgId: 0, InfoType: 1 })];
         }
-        const row = effectRowForBuff(mainCityLv(s));
+        // 灌顶档位按师父境界（shitu_tbshitueffect.lv = 角色境界）选择。
+        const row = effectRowForBuff(roleRealm(s));
         if (!row) return [C.build("SCShiFuGiveBuffResp", { Items: [], CfgId: 0, InfoType: 1 })];
         const now = Date.now();
-        const items = C.pairsToItems(row.func_attr && Array.isArray(row.func_attr) ? row.func_attr : []);
-        // func_attr is attribute pairs, not reward items; keep Items empty for honesty.
-        void items;
+        const expireMs = now + 24 * 3600 * 1000;
+        const buffRecord = {
+          buffId: num(row.effect_id),
+          cfgId: num(row.id),
+          lv: num(row.lv),
+          source: "shitu",
+          fromRoleId: selfId,
+          attrs: Array.isArray(row.func_attr) ? row.func_attr : [],
+          startTime: now,
+          expireTime: expireMs
+        };
         sh.giveBuffTime = now;
+        sh.giveBuffTargetId = tudiId;
         const ok = C.mutateRole(tudiId, function (ts) {
           const tsh = shituState(ts);
           tsh.getBuffTime = now;
+          tsh.activeBuff = Object.assign({}, buffRecord);
+          if (!Array.isArray(ts.buffs)) ts.buffs = [];
+          ts.buffs = ts.buffs.filter(function (b) { return !(b && b.source === "shitu"); });
+          ts.buffs.push(Object.assign({}, buffRecord));
         });
         if (!ok) {
           sh.giveBuffTime = 0;
+          delete sh.giveBuffTargetId;
           return [C.build("SCShiFuGiveBuffResp", { Items: [], CfgId: 0, InfoType: 1 })];
         }
         C.save(s);
@@ -725,7 +750,6 @@ module.exports = function createShiTuHandlers(api, C) {
           name: "SCShiTuInfoUpdateNotify",
           obj: { GetBuffTime: now }
         }]);
-        void selfId;
         return [C.build("SCShiFuGiveBuffResp", { Items: [], CfgId: num(row.id), InfoType: 1 })];
       },
 
@@ -778,10 +802,14 @@ module.exports = function createShiTuHandlers(api, C) {
         const s = store.get();
         const sh = shituState(s);
         const raw = Array.isArray(body && body.GuanDingFairyIds) ? body.GuanDingFairyIds : [];
+        // 冠顶仙友必须为当前角色真实拥有的仙友。
+        const owned = new Set((Array.isArray(s.fairies) ? s.fairies : []).map(function (f) {
+          return num(f && f.cfgId);
+        }).filter(function (n) { return n > 0; }));
         const out = [];
         raw.forEach(function (id) {
           const n = num(id);
-          if (n > 0 && out.indexOf(n) < 0 && out.length < 10) out.push(n);
+          if (n > 0 && owned.has(n) && out.indexOf(n) < 0 && out.length < 10) out.push(n);
         });
         sh.guanDingFairyIds = out;
         C.save(s);
@@ -805,6 +833,19 @@ module.exports = function createShiTuHandlers(api, C) {
       CSChangeCanBaiShiReq: "SCChangeCanBaiShiResp",
       CSCheckShiTuApplyReq: "SCCheckShiTuApplyResp",
       CSChangeGuanDingFairiesReq: "SCChangeGuanDingFairiesResp"
+    },
+    loginPushes: function (s) {
+      try {
+        if (!s || !s.player) return [];
+        const sh = shituState(s);
+        const hasRelation = num(sh.shifuId) > 0 || (sh.tudiIds && sh.tudiIds.length > 0);
+        const hasPending = (sh.received && sh.received.length > 0) || (sh.sent && sh.sent.length > 0);
+        if (!hasRelation && !hasPending) return [];
+        return [C.build("SCShiTuPageInfoResp", pageInfoObj(s, sh))];
+      } catch (e) {
+        console.warn("[social_shitu] loginPushes failed:", e && e.message);
+        return [];
+      }
     }
   };
 };

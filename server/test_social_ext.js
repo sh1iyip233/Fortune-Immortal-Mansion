@@ -22,9 +22,13 @@ const userId = Number(saveKey.split("_")[1]);
 const saveKeyB = "u_" + (userId + 1) + "_s_1";
 const userIdB = userId + 1;
 
+const pushes = [];
 const ctx = {
   log: function (msg) { if (process.env.TRACE) console.log("  [srv] " + msg); },
-  journal: function () {}
+  journal: function () {},
+  pushToRole: function (rid, frames) {
+    pushes.push({ rid: Number(rid), frames: frames || [] });
+  }
 };
 
 store.runWithSave(saveKey, function () {
@@ -81,7 +85,8 @@ store.runWithSave(saveKey, function () {
 
   // ================= 拍卖行 =================
   (function auctionSection() {
-    // 甲挂单
+    // 挂单需真实扣除/托管卖家物品（UniqueId 唯一实体）。
+    s.items["101"] = 3;
     let r = call("CSBidPlaceOrder", {
       Price: { "2": 200, "3": 100 },
       GvgTreasureEntity: { UniqueId: 9001, CfgId: 101, Score: 88, Cp: 1234, GvgTreasureSlots: [{ No: 1, SlotCfgId: 11, AttrCfgId: 22, Attrs: { "1": 10 } }] }
@@ -92,7 +97,20 @@ store.runWithSave(saveKey, function () {
     assert(Number(placed.SellerRoleId) === userId && Number(placed.BidShopItemStatus) === 3, "bid place seller/status");
     assert(Number(placed.Price["2"]) === 200 && Number(placed.Price["3"]) === 100, "bid place price map");
     assert(placed.GvgTreasureEntity && Number(placed.GvgTreasureEntity.CfgId) === 101 && Number(placed.GvgTreasureEntity.BidEnityStatus) === 1, "bid place entity");
+    assert(Number(s.items["101"]) === 2, "bid place escrows seller item");
     const orderId = Number(placed.orderId);
+
+    // UniqueId=0 禁止挂单；重复 UniqueId 禁止挂单；库存不足禁止挂单。
+    r = call("CSBidPlaceOrder", { Price: { "2": 10 }, GvgTreasureEntity: { UniqueId: 0, CfgId: 101 } });
+    assert(!first(r).PlacedBidItem || !Number(first(r).PlacedBidItem.orderId), "bid place rejects UniqueId=0");
+    assert(Number(s.items["101"]) === 2, "rejected UniqueId=0 leaves inventory");
+    r = call("CSBidPlaceOrder", { Price: { "2": 10 }, GvgTreasureEntity: { UniqueId: 9001, CfgId: 101 } });
+    assert(!first(r).PlacedBidItem || !Number(first(r).PlacedBidItem.orderId), "bid place rejects duplicate active UniqueId");
+    assert(Number(s.items["101"]) === 2, "duplicate UniqueId leaves inventory");
+    s.items["101"] = 0;
+    r = call("CSBidPlaceOrder", { Price: { "2": 10 }, GvgTreasureEntity: { UniqueId: 9901, CfgId: 101 } });
+    assert(!first(r).PlacedBidItem || !Number(first(r).PlacedBidItem.orderId), "bid place rejects unowned item");
+    s.items["101"] = 2;
 
     // 乙查询可见
     let br = asB(function () { return call("CSBidQueryOrder", {}); });
@@ -118,19 +136,26 @@ store.runWithSave(saveKey, function () {
     assert(buyed && Number(buyed.orderId) === orderId && Number(buyed.BuyerRoleId) === userIdB && Number(buyed.BidShopItemStatus) === 2, "bid buy marks buyer/sold");
     assert(Number(sb.items["2"]) === beforeB2 - 200 && Number(sb.items["3"]) === beforeB3 - 100, "bid buy deducts buyer price");
     assert(Number(sb.items["101"]) === beforeB101 + 1, "bid buy delivers treasure item");
+    const boughtEntity = sb.gvgTreasureEntities && sb.gvgTreasureEntities["9001"];
+    assert(boughtEntity && Number(boughtEntity.UniqueId) === 9001 && Number(boughtEntity.Cp) === 1234 &&
+      Array.isArray(boughtEntity.GvgTreasureSlots) && boughtEntity.GvgTreasureSlots.length === 1 &&
+      Number(boughtEntity.GvgTreasureSlots[0].Attrs["1"]) === 10, "bid buy preserves unique entity attributes");
     assert(Number(s.items["2"]) === beforeA2 + 200 && Number(s.items["3"]) === beforeA3 + 100, "bid buy credits seller price");
     log("拍卖行：挂单/查询/余额校验/购买结算");
 
-    // 甲再挂一单后取消
+    // 甲再挂一单后取消（取消退还原物品）
+    const beforeCancel101 = Number(s.items["101"]) || 0;
     r = call("CSBidPlaceOrder", { Price: { "2": 50 }, GvgTreasureEntity: { UniqueId: 9002, CfgId: 101 } });
     const placed2 = first(r).PlacedBidItem;
     const orderId2 = Number(placed2.orderId);
     assert(orderId2 > 0, "second bid place");
+    assert(Number(s.items["101"]) === beforeCancel101 - 1, "second bid place escrows item");
     createdOrderIds.push(orderId2);
     r = call("CSBidQueryOrder", {});
     assert((first(r).BidItems || []).some(function (o) { return Number(o.orderId) === orderId2; }), "own active order visible");
     r = call("CSBidCancelOrder", { OrderId: orderId2 });
     assert(Number(first(r).CanceledBidItem.orderId) === orderId2 && Number(first(r).CanceledBidItem.BidShopItemStatus) === 0, "bid cancel returns canceled item");
+    assert(Number(s.items["101"]) === beforeCancel101, "bid cancel returns escrowed item");
     r = call("CSBidQueryOrder", {});
     assert(!(first(r).BidItems || []).some(function (o) { return Number(o.orderId) === orderId2; }), "canceled order hidden from query");
 
@@ -177,7 +202,30 @@ store.runWithSave(saveKey, function () {
     // 查询其他角色的列表（乙尚未兑换 -> 空）
     r = call("CSItemExchangeListReq", { RoleId: userIdB });
     assert(first(r).RoleId === userIdB && (first(r).ItemExchanges || []).length === 0, "other role exchange list empty");
-    log("物品交换：配方兑换/扣材料/累加记录/列表查询/非法拒绝");
+
+    // 双端交换（RoleId!=自己）：配方 10 old=[[82041,27]] -> transform=[[80004,10]]
+    s.items["82041"] = 54;
+    sb.items["80004"] = 20;
+    const beforeA80004 = Number(s.items["80004"]) || 0;
+    const beforeB82041 = Number(sb.items["82041"]) || 0;
+    r = call("CSItemExchangeReq", { RoleId: userIdB, ItemExchangeId: 10, Cnt: 2 });
+    resp = first(r);
+    assert(Number(resp.Cnt) === 2 && Number(resp.ItemExchangeId) === 10, "bilateral exchange succeeds");
+    assert((Number(s.items["82041"]) || 0) === 0 && Number(s.items["80004"]) === beforeA80004 + 20, "bilateral exchange updates initiator stock");
+    assert((Number(sb.items["80004"]) || 0) === 0 && Number(sb.items["82041"]) === beforeB82041 + 54, "bilateral exchange updates target stock");
+    assert(sb.itemExchange && sb.itemExchange["10"] && Number(sb.itemExchange["10"].num) === 2, "bilateral exchange persists target record");
+    // 对端库存不足 -> 原子拒绝，双方不变
+    s.items["82041"] = 27;
+    sb.items["80004"] = 5;
+    const aBefore41 = Number(s.items["82041"]);
+    const bBefore4 = Number(sb.items["80004"]);
+    r = call("CSItemExchangeReq", { RoleId: userIdB, ItemExchangeId: 10, Cnt: 1 });
+    assert(Number(first(r).Cnt) === 0, "bilateral exchange rejects when target short");
+    assert(Number(s.items["82041"]) === aBefore41 && Number(sb.items["80004"]) === bBefore4, "rejected bilateral exchange leaves both sides unchanged");
+    // 对端角色不存在 -> 拒绝
+    r = call("CSItemExchangeReq", { RoleId: 99999999, ItemExchangeId: 1, Cnt: 1 });
+    assert(Number(first(r).Cnt) === 0, "bilateral exchange rejects missing target role");
+    log("物品交换：配方兑换/扣材料/累加记录/列表查询/双端原子交换/非法拒绝");
   })();
 
   // ================= 红包 =================
@@ -222,6 +270,12 @@ store.runWithSave(saveKey, function () {
     assert(list.length === 1 && Number(list[0].RedPacketId) === 777001 && Number(list[0].RedPacketCfgId) === 1, "red packet simple list");
     assert(Array.isArray(list[0].RecvRoleIds) && list[0].RecvRoleIds.length === 0, "red packet simple receivers empty");
 
+    // 自动触发世界红包：不传 ID 时列表不再恒空（按 hongbao_tbhongbao 配置补齐可抢红包）。
+    r = call("CSRedPacketSimpleListReq", { RoleId: userId });
+    list = first(r).RedPackets || [];
+    assert(list.length >= 4, "red packet auto-trigger populates world packets");
+    assert(list.some(function (p) { return Number(p.RedPacketId) >= 100001 && Number(p.RedPacketCfgId) > 0; }), "red packet auto packets have valid ids/cfg");
+
     // 详情
     r = call("CSRedPacketInfoReq", { RoleId: userId, RedPacketIds: [777001] });
     let packets = first(r).RedPackets || [];
@@ -249,15 +303,20 @@ store.runWithSave(saveKey, function () {
     assert(first(r).RedPacket.Receivers.length === 1 && Number(s.redPacket.count) === countBefore, "red packet duplicate claim rejected");
     assert(Number(s.items[String(recv.ItemId)]) === qtyBefore, "red packet duplicate no double reward");
 
-    // RecvUpdate 回传当前计数（不增加）
+    // RecvUpdate 只读回传当前计数（不增加）
     r = call("CSRedPacketRecvUpdateReq", { RoleId: userId });
     assert(Number(first(r).TodayRecvCnt) === countBefore && Number(first(r).LastRecvTime) > 0, "red packet recv update reports count");
+    r = call("CSRedPacketRecvUpdateReq", { RoleId: userId });
+    assert(Number(first(r).TodayRecvCnt) === countBefore, "red packet recv update does not increment count");
 
-    // 每日上限 10 次
-    s.redPacket.count = 10;
+    // 每日上限（读表：constant.chat_hongbao_limit = 20）
+    s.redPacket.count = 20;
     r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 777002 });
     assert(first(r).RedPacket.Receivers.length === 0, "red packet daily cap enforced");
     s.redPacket.count = countBefore;
+    // 越权代领被拒绝
+    r = call("CSRecvRedPacketReq", { RoleId: userIdB, RedPacketId: 777002 });
+    assert(first(r).RedPacket.Receivers.length === 0 && Number(s.redPacket.count) === countBefore, "red packet cannot claim for other role");
 
     // 乙领取同一红包
     let br2 = asB(function () {
@@ -266,10 +325,45 @@ store.runWithSave(saveKey, function () {
     });
     assert(first(br2).RedPacket.Receivers.length === 2 && Number(sb.redPacket.count) === 1, "second role can claim packet");
 
+    // 真随机手气最佳：每个红包只产出一次 top_reward
+    w.redPackets.packets["777003"] = {
+      redPacketId: 777003,
+      cfgId: 1,
+      sendRoleId: userIdB,
+      sendName: "交易测试乙",
+      sendHeadUrl: "",
+      sendProfessionId: 1,
+      sendRealm: 1,
+      createTime: now,
+      expireTime: now + 3600 * 1000,
+      hideTimeTs: 0,
+      likeRoleIds: [],
+      skinList: [],
+      receivers: []
+    };
+    s.redPacket.count = 0;
+    s.redPacket.last = 0;
+    const origRandom = Math.random;
+    Math.random = function () { return 0; };
+    try {
+      r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 777003 });
+      let topRec = first(r).RedPacket.Receivers[0];
+      assert(Number(topRec.ContentId) === 201, "top reward granted on first lucky roll");
+      br2 = asB(function () {
+        sb.redPacket = { day: "", count: 0, last: 0 };
+        return call("CSRecvRedPacketReq", { RoleId: userIdB, RedPacketId: 777003 });
+      });
+      const recs = first(br2).RedPacket.Receivers || [];
+      assert(recs.length === 2, "second role claims after top");
+      assert(Number(recs[1].ContentId) === 101, "top reward not duplicated after claimed");
+    } finally {
+      Math.random = origRandom;
+    }
+
     // 不存在的红包返回空结构
     r = call("CSRecvRedPacketReq", { RoleId: userId, RedPacketId: 999999 });
     assert(!first(r).RedPacket || !Number(first(r).RedPacket.RedPacketId), "unknown red packet returns empty");
-    log("红包：简易列表/详情/领取发奖/重复与上限校验/多账号领取");
+    log("红包：简易列表/详情/领取发奖/重复与上限校验/多账号领取/自动触发/手气最佳去重");
   })();
 
   // ================= 师徒 =================
@@ -280,18 +374,33 @@ store.runWithSave(saveKey, function () {
     }
     setBuilding(s, 1001, 15);
     setBuilding(sb, 1001, 11);
+    // 师徒境界门槛与师徒奖励、灌顶档位按角色境界（realm）而非主城等级判定。
+    s.player.realm = 15;
+    sb.player.realm = 11;
     s.slg.x = 3; s.slg.y = 4;
     sb.slg.x = 5; sb.slg.y = 6;
     s.gears = (s.gears || []).filter(function (g) { return Number(g.uid) !== 90001 && Number(g.uid) !== 90002; });
     s.gears.push({ uid: 90001, cfgId: 888001, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
     s.gears.push({ uid: 90002, cfgId: 888002, level: 1, star: 0, stage: 0, fairyCfgId: 0 });
 
-    // 乙向甲拜师
+    // 徒弟境界不足（10 < tudi_con 11）时拜师申请被拒绝。
+    sb.player.realm = 10;
+    let brFail = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "境界不足" }); });
+    assert(!first(brFail).Info.RoleId && !(sb.shitu.sent || []).length, "shitu apply rejected below realm gate");
+    sb.player.realm = 11;
+
+    // 乙向甲拜师（同时向对端推送已收申请）
+    pushes.length = 0;
     let br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "求收留" }); });
     let applyResp = first(br2);
     assert(Number(applyResp.InfoType) === 1 && Number(applyResp.Info.RoleId) === userId, "shitu send apply returns target info");
     assert(sb.shitu.sent.some(function (r) { return Number(r.roleId) === userId && Number(r.infoType) === 1; }), "shitu sent apply recorded");
     assert(s.shitu.received.some(function (r) { return Number(r.roleId) === userIdB && Number(r.infoType) === 1; }), "shitu received apply recorded");
+    assert(pushes.some(function (p) {
+      return p.rid === userId && p.frames.some(function (f) {
+        return f.name === "SCGetShiTuReceivedAppliesResp" && (f.obj.Infos || []).some(function (i) { return Number(i.RoleId) === userIdB; });
+      });
+    }), "shitu apply pushed to master");
 
     // 重复申请被拒绝
     br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "再求" }); });
@@ -312,11 +421,15 @@ store.runWithSave(saveKey, function () {
     // 重新申请并审批通过
     br2 = asB(function () { return call("CSSendShiTuApplyReq", { InfoType: 1, RoleId: userId, Text: "愿入仙门" }); });
     assert(Number(first(br2).Info.RoleId) === userId, "shitu re-apply ok");
+    pushes.length = 0;
     r = call("CSHandleShiTuReceivedApplyReq", { InfoType: 1, RoleId: userIdB, IsAccept: true });
     let handleResp = first(r);
     assert(handleResp.IsAccept === true && Number(handleResp.RoleId) === userIdB, "shitu handle accept response");
     assert(Number(s.shitu.tudiIds ? s.shitu.tudiIds[0] : s.shitu.tudiIds) === userIdB || s.shitu.tudiIds.indexOf(userIdB) >= 0, "shitu master gains tudi");
     assert(Number(sb.shitu.shifuId) === userId, "shitu disciple gains shifu");
+    // notifyBoth 启用：接受申请后师徒双方都收到 SCShiTuInfoUpdateNotify。
+    assert(pushes.some(function (p) { return p.rid === userId && p.frames.some(function (f) { return f.name === "SCShiTuInfoUpdateNotify"; }); }), "notifyBoth pushes master relation update");
+    assert(pushes.some(function (p) { return p.rid === userIdB && p.frames.some(function (f) { return f.name === "SCShiTuInfoUpdateNotify"; }); }), "notifyBoth pushes disciple relation update");
 
     // 主页信息
     r = call("CSShiTuPageInfoReq", {});
@@ -333,6 +446,10 @@ store.runWithSave(saveKey, function () {
     let buff = first(r);
     assert(Number(buff.InfoType) === 1 && Number(buff.CfgId) > 0 && Array.isArray(buff.Items), "shifu give buff response");
     assert(Number(s.shitu.giveBuffTime) > 0 && Number(sb.shitu.getBuffTime) > 0, "shifu give buff timestamps saved");
+    // 灌顶 Buff 真实落盘到徒弟存档（activeBuff + buffs 列表，档位按师父境界 15 -> lv15）。
+    assert(sb.shitu.activeBuff && Number(sb.shitu.activeBuff.cfgId) === Number(buff.CfgId) && Number(sb.shitu.activeBuff.lv) === 15 &&
+      Array.isArray(sb.shitu.activeBuff.attrs) && sb.shitu.activeBuff.attrs.length > 0, "shifu give buff persists disciple activeBuff");
+    assert(Array.isArray(sb.buffs) && sb.buffs.some(function (b) { return b && b.source === "shitu" && Number(b.cfgId) === Number(buff.CfgId); }), "shifu give buff persists disciple buffs list");
     const giveBuffAt = Number(s.shitu.giveBuffTime);
     r = call("CSShiFuGiveBuffReq", { RoleId: userIdB });
     assert(Number(first(r).CfgId) === 0 && Number(s.shitu.giveBuffTime) === giveBuffAt, "shifu give buff once per day");
@@ -353,7 +470,13 @@ store.runWithSave(saveKey, function () {
     assert((s.gears || []).some(function (g) { return Number(g.cfgId) === 888002; }), "rejected gear returned to master");
     assert(!(sb.gears || []).some(function (g) { return Number(g.cfgId) === 888002; }), "rejected gear not on tudi");
 
-    // 师徒任务奖励（徒弟主城等级 11 >= 100101 的 jingjie 11）
+    // 师徒任务奖励按徒弟境界（realm）而非主城等级校验：
+    // 临时把徒弟主城等级抬到 15（>= 100102 的 jingjie 12），但境界仍为 11 -> 100102 必须被拒绝。
+    setBuilding(sb, 1001, 15);
+    r = call("CSGetShiTuTaskRewardReq", { TaskId: 100102, RoleId: userIdB });
+    assert((first(r).Items || []).length === 0 && (s.shitu.rewardedTasks || []).indexOf(100102) < 0, "shitu task reward checks realm not main city level");
+    setBuilding(sb, 1001, 11);
+    // 徒弟境界 11 >= 100101 的 jingjie 11
     const beforeReward = Number(s.items["84121"]) || 0;
     r = call("CSGetShiTuTaskRewardReq", { TaskId: 100101, RoleId: userIdB });
     let rewardItems = first(r).Items || [];
@@ -383,8 +506,12 @@ store.runWithSave(saveKey, function () {
     assert(shPagePush && Number(shPagePush.obj.BaiShiStatus) === 0, "shitu change can baishi status 0 pushes page info");
     r = call("CSChangeCanBaiShiReq", { BaiShiStatus: 1, CanBaiShi: true });
     assert(first(r).CanBaiShi === true && find(r, "SCShiTuInfoUpdateNotify"), "shitu change can baishi restore status 1");
-    r = call("CSChangeGuanDingFairiesReq", { GuanDingFairyIds: [81000, 82000, 81000] });
+    if (!(s.fairies || []).some(function (f) { return Number(f.cfgId) === 82000; })) {
+      s.fairies.push({ cfgId: 82000, level: 1, star: 0, stage: 0 });
+    }
+    r = call("CSChangeGuanDingFairiesReq", { GuanDingFairyIds: [81000, 82000, 81000, 999999] });
     assert(find(r, "SCChangeGuanDingFairiesResp"), "shitu change guanding fairies");
+    assert(JSON.stringify(s.shitu.guanDingFairyIds.map(Number)) === JSON.stringify([81000, 82000]), "guanding fairies validate ownership and dedupe");
     r = call("CSQueryShiTuCoordsReq", { ShiFuId: userId, TuDiId: userIdB });
     let coords = first(r).Coords || {};
     assert(coords[String(userId)] && Number(coords[String(userId)].X) === 3 && Number(coords[String(userId)].Y) === 4, "shitu master coords");
@@ -801,8 +928,24 @@ store.runWithSave(saveKey, function () {
       seedMail(5008, 1, 1, 4001, { "3": 5 }, 7)
     ];
 
+    // 空 MailIds 不得当作“全部已读/全部删除/全部领取”处理。
+    let r = call("CSMailReadReq", { RoleId: userId, MailIds: [] });
+    assert((first(r).MailIds || []).length === 0, "legacy mail read rejects empty ids");
+    assert(Number(s.mails.find(function (m) { return m.mailUid === 5004; }).readStatus) === 0, "empty read leaves unread mail untouched");
+    r = call("CSMailDeleteReq", { RoleId: userId, MailIds: [] });
+    assert((first(r).MailIds || []).length === 0 && Number(s.mails.filter(function (m) { return !m.delStatus; }).length) === 7, "legacy mail delete rejects empty ids");
+    const before3Empty = Number(s.items["3"]) || 0;
+    r = call("CSReceiveMailAttachmentReq", { RoleId: userId, MailIds: [] });
+    assert((first(r).Mails || []).length === 0 && Number(s.items["3"]) === before3Empty, "receive attachment rejects empty ids");
+    r = call("CSMail2ReadReq", { Mail2Type: 1, IsOneKey: false, OpMailIds: [] });
+    assert((first(r).OpRespMailIds || []).length === 0 && Number(s.mails.find(function (m) { return m.mailUid === 5004; }).readStatus) === 0, "mail2 read rejects empty ids without one-key");
+    r = call("CSMail2DeleteReq", { Mail2Type: 1, IsOneKey: false, OpMailIds: [] });
+    assert((first(r).OpRespMailIds || []).length === 0 && Number(s.mails.filter(function (m) { return !m.delStatus; }).length) === 7, "mail2 delete rejects empty ids without one-key");
+    r = call("CSMail2TakeAttachReq", { Mail2Type: 1, IsOneKey: false, OpMailIds: [] });
+    assert((first(r).OpRespMailIds || []).length === 0 && Number(s.items["3"]) === before3Empty, "mail2 take attach rejects empty ids without one-key");
+
     // Mail2 查询列表 / 内容
-    let r = call("CSMail2QueryMailIds", { Mail2Type: 1 });
+    r = call("CSMail2QueryMailIds", { Mail2Type: 1 });
     let ids = first(r).MailIds || [];
     assert(Number(first(r).Mail2Type) === 1 && ids.indexOf(5001) >= 0 && ids.indexOf(5004) >= 0 && ids.indexOf(5008) >= 0, "mail2 query ids type 1");
     assert(ids.indexOf(5002) < 0 && ids.indexOf(5003) < 0 && ids.indexOf(5006) < 0, "mail2 query ids filters channel/type");
@@ -865,11 +1008,15 @@ store.runWithSave(saveKey, function () {
       personalEvents: [{ RoundId: 2, EventType: 1, Result: 1, EventTimeMs: now, Score: 70 }]
     };
     call("CSMailNxShareMail", { ShareMailUids: [5006] });
+    // 查询他人邮件必须是纯只读：不在对端存档上补写 complexLoadBase64。
+    const otherMail5006 = s.mails.find(function (m) { return m.mailUid === 5006; });
+    if (otherMail5006) otherMail5006.complexLoadBase64 = "";
     let br2 = asB(function () {
       return call("CSMailNxQueryOtherMail", { QueryRoleId: userId, QueryMailUids: [5006] });
     });
     let otherMails = first(br2).Mails || [];
     assert(otherMails.length === 1 && Number(otherMails[0].MailUId) === 5006 && otherMails[0].IsShared === true, "nx other mail share info");
+    assert(!otherMail5006.complexLoadBase64, "nx other mail query stays read-only");
     let sharedBytes = otherMails[0].ComplextLoadBytes;
     assert(sharedBytes && sharedBytes.length > 0, "nx other mail complex bytes present");
     let decodedShare = proto.decodeMessage("SCBarrenZoneWarPersonalEventRecordResp", Buffer.from(sharedBytes));
@@ -894,6 +1041,35 @@ store.runWithSave(saveKey, function () {
     log("邮件扩展：Mail2查询/已读/删除/领附件、旧邮件已读删除领附件、客户端标记、NX分享与战报查询、公告投票");
   })();
 
+  // ================= 资料页 / 头像 / 个人宣言 =================
+  (function profileSection() {
+    let r = call("CSBatchQueryRoleInfoReq", { RoleIdList: [userId, userIdB, 99999999, userId] });
+    let infos = first(r).RoleSimpleInfos || [];
+    assert(infos.length === 2, "batch query role info dedupes and skips missing roles");
+    assert(infos.some(function (x) { return Number(x.RoleId) === userId && x.Name === "交易测试甲"; }), "batch query includes self role");
+    assert(infos.some(function (x) { return Number(x.RoleId) === userIdB && x.Name === "交易测试乙"; }), "batch query includes other role");
+
+    r = call("CSAvatarSyncReq", { Url: "https://example.com/avatar_a.png" });
+    let sync = first(r);
+    assert(Number(sync.Status) === 1 && sync.Url === "https://example.com/avatar_a.png" && Number(sync.CooldownEndTime) > Date.now(), "avatar sync succeeds and returns cooldown");
+    const cdEnd = Number(sync.CooldownEndTime);
+    r = call("CSAvatarSyncReq", { Url: "https://example.com/avatar_b.png" });
+    assert(Number(first(r).Status) === 0 && first(r).Url === "https://example.com/avatar_a.png" && Number(first(r).CooldownEndTime) === cdEnd, "avatar sync cooldown blocks rapid change");
+    r = call("CSAvatarSyncReq", { Url: "javascript:alert(1)" });
+    assert(Number(first(r).Status) === 0 && first(r).Url === "https://example.com/avatar_a.png", "avatar sync rejects invalid url");
+    asB(function () { return call("CSAvatarSyncReq", { Url: "show_avatar_test" }); });
+    r = call("CSSimplePlayerAvatarReq", { RoleIdList: [userId, userIdB] });
+    let iconMap = first(r).RoleIconMap || {};
+    assert(iconMap[String(userId)] === "https://example.com/avatar_a.png", "simple player avatar returns synced url");
+    assert(Object.prototype.hasOwnProperty.call(iconMap, String(userIdB)) && iconMap[String(userIdB)] === "show_avatar_test", "simple player avatar returns other role url");
+
+    r = call("CSChangePersonalManifestoReq", { Content: "道心通明" });
+    assert(first(r).Content === "道心通明" && s.player.manifesto === "道心通明", "personal manifesto persisted");
+    r = call("CSChangePersonalManifestoReq", { Content: new Array(201).join("长") });
+    assert(first(r).Content.length === 120 && s.player.manifesto.length === 120, "personal manifesto capped at 120 chars");
+    log("资料页/头像/宣言：批量查资料/头像同步冷却与非法 URL/简版头像查询/个人宣言持久化");
+  })();
+
   // 清理本次测试生成的共享订单，避免污染后续会话
   try {
     const w = world.data();
@@ -903,6 +1079,7 @@ store.runWithSave(saveKey, function () {
     if (w.redPackets && w.redPackets.packets) {
       delete w.redPackets.packets["777001"];
       delete w.redPackets.packets["777002"];
+      delete w.redPackets.packets["777003"];
     }
     world.saveNow();
   } catch (e) {}
@@ -918,12 +1095,15 @@ store.runWithSave(saveKey, function () {
     "CSReceiveMailAttachmentReq", "CSMailDeleteReq", "CSMailReadReq", "CSSetMailClientFlagReq",
     "CSMailNxQueryOtherMail", "CSMailNxQueryWarReportByFlags", "CSMailNxShareMail", "CSMailNoticeVoteReq"
   ];
+  const profileTargets = [
+    "CSBatchQueryRoleInfoReq", "CSSimplePlayerAvatarReq", "CSAvatarSyncReq", "CSChangePersonalManifestoReq"
+  ];
   const targets = Array.from(new Set(Object.keys(proto.byName).filter(function (n) {
     if (!n.startsWith("CS")) return false;
     // CSItemExchangeListResp 是服务端回包（协议名以 CS 开头），不是请求。
     if (n === "CSItemExchangeListResp") return false;
     return kw.some(function (k) { return n.indexOf(k) >= 0; });
-  }).concat(mailTargets)));
+  }).concat(mailTargets).concat(profileTargets)));
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
   const untested = targets.filter(function (n) { return !called.has(n); });

@@ -213,6 +213,9 @@ module.exports = function createFairyHandlers(api, C) {
 
   return {
     fairyPbObj: fairyPbObj,
+    fairyListObj: function (s) {
+      return (s.fairies || []).map(function (f) { return fairyPbObj(s, f); });
+    },
     handlers: {
 
       CSFairyInit: function (ctx, body) {

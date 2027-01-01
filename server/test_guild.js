@@ -13,6 +13,8 @@ const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
 const config = require("./lib/config");
 const createSpiritPool = require("./lib/guild_spirit_pool");
+const worldState = require("./lib/world_state");
+const createGuildHandlers = require("./lib/guild_handlers");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -448,6 +450,127 @@ store.runWithSave(saveKey, function () {
   assert(Number(goldBoat.GuardRoleSimple.RoleId) === userId, "golden boat guarded by buyer");
   log("仙门飞舟：详情/分享/领取/金舟");
 
+  // ================= 共享仙舟 / 幸运仙舟全链路 =================
+  r = call("CSQueryShareFairyBoatListReq", {});
+  assert((first(r).Boats || []).length >= 1 && first(r).Boats[0].ShareCode, "share boat list seeded with code");
+  r = call("CSQueryGuildReadyShareBoatReq", {});
+  assert((first(r).Boats || []).length >= 1, "guild ready share boat list");
+  // 主号放舟（每日限 1 次）：首次成功写入出航记录并返回列表
+  r = call("CSSetOutShareFairyBoatReq", {});
+  assert((first(r).Boats || []).length >= 1, "set out share fairy boat response list");
+  const setOutCount1 = (s.fairyBoatShare.setOutRecords || []).length;
+  r = call("CSSetOutShareFairyBoatReq", {});
+  assert((s.fairyBoatShare.setOutRecords || []).length === setOutCount1, "share boat set out daily limit");
+  const mainShareRec = Object.values(worldState.data().fairyShareBoats.boats).find(function (b) {
+    return Number(b.ownerRoleId) === userId;
+  });
+  assert(mainShareRec && mainShareRec.nodeId > 0 && mainShareRec.shareCode, "main share boat persisted in world state");
+  const mainShareNodeId = Number(mainShareRec.nodeId);
+  // 敌方仙门（E）放舟作为其他仙舟目标
+  let eShareNodeId = 0;
+  let eShareCode = "";
+  asE(function () {
+    call("CSSetOutShareFairyBoatReq", {});
+  });
+  const eShareRec = Object.values(worldState.data().fairyShareBoats.boats).find(function (b) {
+    return Number(b.ownerRoleId) === userIdE;
+  });
+  assert(!!eShareRec && Number(eShareRec.ownerRoleId) === userIdE, "enemy share boat created");
+  eShareNodeId = Number(eShareRec.nodeId);
+  eShareCode = String(eShareRec.shareCode || "");
+  // 按分享码查询 / 错误分享码
+  r = call("CSQueryShareBoatByCodeReq", { Code: eShareCode, Vwid: 1, NodeId: eShareNodeId });
+  assert((first(r).Boats || []).some(function (b) { return Number(b.NodeId) === eShareNodeId; }), "query share boat by code");
+  r = call("CSQueryShareBoatByCodeReq", { Code: "NO_SUCH_CODE" });
+  assert((first(r).Boats || []).length === 0, "unknown share code returns empty");
+  // 其他仙舟列表 / 刷新
+  r = call("CSQueryOtherFairyBoatInfoReq", { ForbidSelfServer: false });
+  let otherInfo = first(r);
+  assert((otherInfo.Boats || []).some(function (b) { return Number(b.NodeId) === eShareNodeId; }), "other fairy boat info lists enemy boat");
+  assert(Number(otherInfo.GuildBoat.GuildId) === Number(g.id), "other info includes own guild boat");
+  r = call("CSRefreshOtherFairyBoatReq", {});
+  assert((first(r).Boats || []).some(function (b) { return Number(b.NodeId) === eShareNodeId; }), "refresh other fairy boats");
+  // 详情
+  r = call("CSQueryFairyBoatDetailReq", { Vwid: 1, NodeId: eShareNodeId });
+  assert(Number(first(r).Boat.NodeId) === eShareNodeId && Number(first(r).Boat.OwnerRoleId) === userIdE, "fairy boat detail");
+  r = call("CSQueryFairyBoatDetailReq", { Vwid: 1, NodeId: 99999999 });
+  assert(Number(first(r).Boat.NodeId) === 0, "nonexistent fairy boat detail empty");
+  // 加入共享仙舟（重复加入不重复占位；错误 nodeId 拒绝）
+  r = call("CSGetInShareBoatReq", { OwnerRoleId: userIdE, NodeId: eShareNodeId });
+  assert(Number(first(r).Boat.NodeId) === eShareNodeId && first(r).Boat.RoleList.some(function (x) { return Number(x.RoleId) === userId; }), "join share boat");
+  r = call("CSGetInShareBoatReq", { OwnerRoleId: userIdE, NodeId: 99999999 });
+  assert(!first(r).Boat.NodeId, "join nonexistent share boat rejected");
+  // 通缉目标
+  r = call("CSSetFairyBoatWantedRoleReq", { WantedRoleId: userIdB });
+  assert((first(r).WantedList || []).indexOf(userIdB) >= 0, "set wanted role");
+  r = call("CSSetFairyBoatWantedRoleReq", { WantedRoleId: 987654321 });
+  assert((first(r).WantedList || []).indexOf(987654321) < 0, "nonexistent wanted role not added");
+  // 出航记录 / 标记 / 取消标记 / 详情
+  r = call("CSQueryFairyBoatSetOutRecordReq", {});
+  assert((first(r).Records || []).length >= 1, "set out records listed");
+  const setOutLogId = Number(first(r).Records[0].LogId);
+  assert(setOutLogId > 0, "set out record log id");
+  r = call("CSMarkFairyBoatSetOutRecordReq", { Id: setOutLogId });
+  assert(find(r, "SCMarkFairyBoatSetOutRecordResp"), "mark set out record resp");
+  r = call("CSQueryFairyBoatSetOutMarkReq", {});
+  assert((first(r).Records || []).some(function (x) { return Number(x.LogId) === setOutLogId && x.IsMark === true; }), "marked set out records listed");
+  r = call("CSUnMarkFairyBoatSetOutRecordReq", { Id: setOutLogId });
+  assert(find(r, "SCUnMarkFairyBoatSetOutRecordResp"), "unmark set out record resp");
+  r = call("CSQueryFairyBoatSetOutMarkReq", {});
+  assert(!(first(r).Records || []).some(function (x) { return Number(x.LogId) === setOutLogId; }), "unmarked set out record removed from mark list");
+  r = call("CSQueryFairyBoatSetOutRecordDetailReq", { TargetRoleId: userId, NodeId: mainShareNodeId });
+  assert(Number(first(r).record.CfgId) > 0 && (first(r).WantedList || []).indexOf(userIdB) >= 0, "set out record detail");
+  r = call("CSQueryFairyBoatSetOutRecordDetailReq", { TargetRoleId: 987654321, NodeId: 0 });
+  assert(!first(r).record.CfgId, "set out record detail nonexistent empty");
+  // 目标阵容详情
+  r = call("CSQueryFairyBoatTargetRoleFormationDetailReq", { FormationType: 130001, TargetRoleId: userIdB });
+  assert(Number(first(r).roleSimple.RoleId) === userIdB && Number(first(r).ArmyDetail.Combat) > 0, "target role formation detail");
+  r = call("CSQueryFairyBoatTargetRoleFormationDetailReq", { FormationType: 130001, TargetRoleId: 987654321 });
+  assert(!Number(first(r).ArmyDetail.Combat), "target role formation nonexistent empty");
+  // 掠夺共享仙舟：查询预览不消耗 / 不存在目标 / 攻击自己；两次成功达上限；第三次拒绝
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: eShareNodeId, Query: true });
+  assert(first(r).ErrCode === 0 && first(r).Items.length === 0, "attack fairy boat query preview");
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: 99999999 });
+  assert(first(r).ErrCode !== 0 && first(r).Items.length === 0, "attack nonexistent fairy boat rejected");
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: mainShareNodeId });
+  assert(first(r).ErrCode !== 0 && first(r).Items.length === 0, "attack own share fairy boat rejected");
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: eShareNodeId });
+  assert(first(r).ErrCode === 0 && Number(first(r).result) === 1 && first(r).Items.length > 0, "attack share boat win yields rewards");
+  assert(Number(eShareRec.robCount) === 1 && eShareRec.fightRecords.length >= 1, "share boat rob state persisted");
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: eShareNodeId });
+  assert(first(r).ErrCode === 0 && first(r).Items.length > 0 && Number(eShareRec.robCount) === 2, "second attack wins until target rob limit");
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: eShareNodeId });
+  assert(first(r).ErrCode === 4 && first(r).Items.length === 0, "target share boat rob limit enforced");
+  // 每日攻击次数上限
+  eShareRec.robCount = 0;
+  s.fairyBoatShare.daily.attackCount = 10;
+  r = call("CSAttackFairyBoatReq", { Vwid: 1, NodeId: eShareNodeId });
+  assert(first(r).ErrCode === 2 && first(r).Items.length === 0, "daily share boat attack limit enforced");
+  s.fairyBoatShare.daily.attackCount = 0;
+  // 战报与详情
+  r = call("CSQueryFairyBoatFightRecordReq", {});
+  let fbRecords = first(r).Records || [];
+  assert(fbRecords.length >= 2, "share boat fight records recorded");
+  const fbLogId = Number(fbRecords[0].LogId);
+  r = call("CSQueryFairyBoatFightRecordDetailReq", { LogId: fbLogId });
+  assert(Number(first(r).LogId) === fbLogId && Number(first(r).Summary.BatchId) === fbLogId, "fight record detail summary");
+  r = call("CSQueryFairyBoatFightRecordDetailReq", { LogId: 99999999 });
+  assert(!first(r).Summary.BatchId, "nonexistent fight record detail empty");
+  // 分享仙舟奖励领取与防重复
+  r = call("CSGetShareFairyBoatRewardsReq", { NodeId: eShareNodeId });
+  assert((first(r).Rewards || []).length > 0 && Number(first(r).Boat.NodeId) === eShareNodeId, "get share boat rewards");
+  r = call("CSGetShareFairyBoatRewardsReq", { NodeId: eShareNodeId });
+  assert((first(r).Rewards || []).length === 0, "share boat rewards not repeatable");
+  // 仙舟到期领取（GetFairyBoatRewardReq）：未到期不可领，到期可领一次
+  r = asE(function () { return call("CSGetFairyBoatRewardReq", { BoatIdx: 0 }); });
+  assert((first(r).Items || []).length === 0, "fairy boat reward rejected before arrival");
+  eShareRec.endTimeMs = Date.now() - 1000;
+  r = asE(function () { return call("CSGetFairyBoatRewardReq", { BoatIdx: 0 }); });
+  assert((first(r).Items || []).length > 0 && first(r).boat.IsReceived === true, "fairy boat reward granted after arrival");
+  r = asE(function () { return call("CSGetFairyBoatRewardReq", { BoatIdx: 0 }); });
+  assert((first(r).Items || []).length === 0, "fairy boat reward not repeatable");
+  log("共享仙舟：放舟/分享码/其他仙舟/加入/通缉/出航记录/阵容/掠夺/战报/领奖/到期领取");
+
   // ================= 仙门周星 =================
   function weekStartMsOf(now) {
     const d = new Date(now);
@@ -743,6 +866,229 @@ store.runWithSave(saveKey, function () {
   assert(Number(b3Replay.ReplayId) === 1 && Number(b3Replay.TopGuildId) === Number(g.id), "3v3 battle replay");
   assert(b3Replay.GuildSimpleInfoMap && Object.keys(b3Replay.GuildSimpleInfoMap).length >= 2, "3v3 replay guild map");
   log("3V3 帮战：活动/报名/邀请/分路/回退/排行/日志/阵容/轮次/回放");
+
+  // 3V3 配置驱动阶段与真实成员战力排行（非硬编码 2:1 或 2 行假榜）
+  r = call("CSQueryGuildBattle3V3ActInfoReq", {});
+  let b3ActReal = first(r);
+  assert(b3ActReal.BigStage >= 1 && b3ActReal.BigStage <= 3 && b3ActReal.SmallStage >= 1 && b3ActReal.SmallStage <= 4, "3v3 stage derived from three_lane_arena config");
+  assert(Number(b3ActReal.NextPhaseTimeMs) > Date.now(), "3v3 next phase time computed");
+  assert(Number(b3ActReal.SelfRoundInfos[0].GuildInfos[0].WinRouteCount) + Number(b3ActReal.SelfRoundInfos[0].GuildInfos[1].WinRouteCount) === 3, "3v3 win route counts derived from real route powers");
+  r = call("CSQueryGuildBattle3V3GroupRankReq", {});
+  let b3GroupReal = first(r);
+  assert(b3GroupReal.RankList.length >= 2 && Number(b3GroupReal.RankList[0].Score) >= Number(b3GroupReal.RankList[1].Score), "3v3 group rank sorted by real score");
+  assert(Number(b3GroupReal.SelfRank.GuildSimple.GuildId) === Number(g.id), "3v3 self rank points to own guild");
+
+  // ================= 仙门对决（GvGDuel）+ 宗门悬赏 + GvG 宝藏 + 修缮/护盾/捐献/飞升 =================
+  r = call("CSQueryGvGDuelPersonalInfoReq", {});
+  let duelP = first(r);
+  const pChestRows = config.rawTable("gvgduel_tbgvgduelchest").filter(function (row) { return Number(row.group_id) === 101; });
+  assert(duelP.ActId > 0 && duelP.ThemeId > 0 && Number(duelP.CurScore) > 0 && Number(duelP.DayNumber) >= 1 && Number(duelP.EndTimeMs) > Date.now(), "gvGDuel personal info real state");
+  assert(duelP.RewardIdList.indexOf(110001) >= 0, "gvGDuel base chest eligibility from score threshold");
+  assert(duelP.RewardIdList.every(function (id) {
+    const row = pChestRows.find(function (r2) { return Number(r2.id) === Number(id); });
+    return !!row && Number(row.score) <= Number(duelP.CurScore);
+  }), "gvGDuel all eligible chests meet personal score threshold");
+  const unqualifiedPersonalRow = pChestRows.find(function (row) { return Number(row.score) > Number(duelP.CurScore); });
+  if (unqualifiedPersonalRow) {
+    assert(duelP.RewardIdList.indexOf(Number(unqualifiedPersonalRow.id)) < 0, "gvGDuel ineligible personal chest excluded");
+  }
+  assert(duelP.AllianceChestIdList.indexOf(110001) >= 0, "gvGDuel base alliance chest eligibility from guild score");
+  const acRowsAll = config.rawTable("gvgduel_tbgvgduelalliancechest").filter(function (row) { return Number(row.group_id) === 101; });
+  assert(duelP.AllianceChestIdList.every(function (id) {
+    const row = acRowsAll.find(function (r2) { return Number(r2.id) === Number(id); });
+    return !!row && Number(row.score) <= Number(duelP.GuildScore);
+  }), "gvGDuel all eligible alliance chests meet guild score threshold");
+  const unqualifiedAllianceRow0 = acRowsAll.find(function (row) { return Number(row.score) > Number(duelP.GuildScore); });
+  if (unqualifiedAllianceRow0) {
+    assert(duelP.AllianceChestIdList.indexOf(Number(unqualifiedAllianceRow0.id)) < 0, "gvGDuel ineligible alliance chest excluded");
+  }
+  r = call("CSGetGvGDuelChestRewardReq", { ChestIdList: [110001] });
+  assert(first(r).ChestIdList.indexOf(110001) >= 0 && first(r).Items.length > 0, "gvGDuel personal chest reward granted");
+  r = call("CSGetGvGDuelChestRewardReq", { ChestIdList: [110001] });
+  assert(first(r).ChestIdList.length === 0 && first(r).Items.length === 0, "gvGDuel personal chest not repeatable");
+  r = call("CSGetGvGDuelChestRewardReq", { ChestIdList: [120001, 999999] });
+  assert(first(r).ChestIdList.length === 0 && first(r).Items.length === 0, "gvGDuel invalid or other-group chest rejected");
+  r = asB(function () { return call("CSQueryGvGDuelPersonalInfoReq", {}); });
+  const bDuelP = first(r);
+  const bUnqualifiedRow = pChestRows.find(function (row) { return Number(row.score) > Number(bDuelP.CurScore); });
+  const bUnqualifiedId = bUnqualifiedRow ? Number(bUnqualifiedRow.id) : 999999;
+  r = asB(function () { return call("CSGetGvGDuelChestRewardReq", { ChestIdList: [bUnqualifiedId] }); });
+  assert(first(r).Items.length === 0 && first(r).ChestIdList.length === 0, "gvGDuel unqualified personal chest rejected for low-score member");
+  r = call("CSGetGvGDuelAllianceChestRewardReq", { ChestId: 110001 });
+  assert(first(r).ChestIdList.indexOf(110001) >= 0 && first(r).Items.length > 0 && Number(first(r).GuildScore) > 0, "gvGDuel alliance chest granted");
+  r = call("CSGetGvGDuelAllianceChestRewardReq", { ChestId: 110001 });
+  assert(first(r).ChestIdList.length === 0 && first(r).Items.length === 0, "gvGDuel alliance chest not repeatable");
+  const curDuelGuildScore = Number(first(call("CSQueryGvGDuelPersonalInfoReq", {})).GuildScore) || 0;
+  const highAllianceRow = config.rawTable("gvgduel_tbgvgduelalliancechest").find(function (row) {
+    return Number(row.group_id) === 101 && Number(row.score) > curDuelGuildScore && Number(row.id) !== 110001;
+  });
+  const unqualifiedAllianceId = highAllianceRow ? Number(highAllianceRow.id) : 999999;
+  r = call("CSGetGvGDuelAllianceChestRewardReq", { ChestId: unqualifiedAllianceId });
+  assert(first(r).Items.length === 0 && first(r).ChestIdList.length === 0, "gvGDuel unqualified alliance chest rejected");
+  r = call("CSQueryGvGDuelGuildInfoReq", {});
+  let duelG = first(r);
+  assert(Number(duelG.AttackGuildInfo.GuildId) === Number(g.id) && Number(duelG.DefendGuildInfo.GuildId) === enemyGuildId, "gvGDuel guild info real attack/defend guilds");
+  assert(duelG.ResultList.length >= 1 && Number(duelG.GuildScore) > 0 && duelG.CanContribute === true, "gvGDuel guild info real score/results");
+  r = call("CSQueryGvGDuelDailyResultReq", { DayNumber: 1 });
+  let duelDaily = first(r);
+  assert(Number(duelDaily.AttackGuildInfo.GuildId) === Number(g.id) && Number(duelDaily.DefendGuildInfo.GuildId) === enemyGuildId, "gvGDuel daily result real guilds");
+  r = call("CSQueryGvGDuelWeeklyRankListReq", {});
+  let duelRank = first(r);
+  assert((duelRank.RankList || []).length >= 2 && Number(duelRank.SelfRank.RoleSimple.RoleId) === userId && Number(duelRank.SelfRank.CurScore) > 0, "gvGDuel weekly rank real members");
+  assert(duelRank.RankList.every(function (x, i, arr) { return i === 0 || Number(arr[i - 1].CurScore) >= Number(x.CurScore); }), "gvGDuel weekly rank sorted by score");
+  r = call("CSQueryEnemyGuildPositionReq", { GuildId: enemyGuildId });
+  assert(Number(first(r).Position.X) > 0 && Number(first(r).Position.Y) > 0 && Number(first(r).Vwid) === 1 && Number(first(r).ServerId) === 1, "enemy guild position");
+
+  // 宗门悬赏（Delegation）
+  r = call("CSDelegationGuildInfoReq", {});
+  let delInfo = first(r).DelegationInfos || [];
+  assert(delInfo.length >= 2 && delInfo.some(function (x) { return Number(x.OwnerId) === userId; }), "delegation guild info lists real tasks");
+  const delTask = delInfo.find(function (x) { return Number(x.OwnerId) === userId && Number(x.Status) !== 2; });
+  const delTaskId = Number(delTask.Id);
+  assert(delTaskId > 0 && Number(delTask.pos.X) > 0 && Number(delTask.pos.Y) > 0, "delegation task real pos");
+  r = call("CSGetDelegationPosReq", { Id: delTaskId });
+  assert(Number(first(r).pos.X) > 0 && Number(first(r).pos.Y) > 0, "get delegation pos");
+  r = call("CSGetDelegationPosReq", { Id: 99999999 });
+  assert(Number(first(r).pos.X) === 0, "nonexistent delegation pos empty");
+  r = call("CSGenGuideDelegationReq", { IsGuide: true });
+  const guideNodeId = Number(first(r).NodeId);
+  assert(guideNodeId > 0 && Number(first(r).pos.X) > 0, "gen guide delegation");
+  r = call("CSGenGuideDelegationReq", { IsGuide: true });
+  assert(Number(first(r).NodeId) === guideNodeId, "guide delegation idempotent");
+  r = call("CSSearchRandomDelegationPosReq", {});
+  assert(Number(first(r).Pos.X) > 0, "search random delegation pos");
+  r = call("CSAssistDelegationReq", { OwnerId: userId, Id: delTaskId });
+  assert(first(r).isSuccess === false && first(r).Items.length === 0, "cannot assist own delegation");
+  r = asB(function () { return call("CSAssistDelegationReq", { OwnerId: userId, Id: delTaskId }); });
+  assert(first(r).isSuccess === true && first(r).Items.length > 0 && Number(first(r).AssistRoleId) === userIdB, "assist other member delegation");
+  r = asB(function () { return call("CSAssistDelegationReq", { OwnerId: userId, Id: delTaskId }); });
+  assert(first(r).isSuccess === false && first(r).Items.length === 0, "assist delegation not repeatable");
+  r = call("CSStartDelegationReq", { Id: delTaskId });
+  assert(find(r, "SCStartDelegationResp"), "start delegation for rob test");
+  r = call("CSRobDelegationReq", { OwnerId: userId, Id: delTaskId, vwid: 1 });
+  assert(first(r).Items.length === 0, "cannot rob own delegation");
+  r = asB(function () { return call("CSRobDelegationReq", { OwnerId: userId, Id: delTaskId, vwid: 1 }); });
+  assert(first(r).Items.length > 0 && Number(first(r).RobberRoleId) === userIdB && Number(first(r).NodeId) === delTaskId, "rob delegation success");
+  r = asB(function () { return call("CSRobDelegationReq", { OwnerId: userId, Id: delTaskId, vwid: 1 }); });
+  assert(first(r).Items.length === 0, "rob delegation not repeatable");
+  const mainDel = (s.delegation.infos || []).find(function (x) { return Number(x.Id) === delTaskId; });
+  assert(!!mainDel, "main delegation task persisted");
+  mainDel.EndTsMs = Date.now() - 1000;
+  r = call("CSCompleteDelegationReq", { Id: [delTaskId] });
+  assert((s.delegation.logs || []).length >= 1, "delegation complete creates log");
+  r = call("CSAddDelegationLogEmojiReq", { Id: delTaskId, EmojiId: 3, TargetRoleId: userIdB });
+  assert(find(r, "SCAddDelegationLogEmojiResp") && (s.delegation.logs || []).some(function (l) { return Number(l.EmojiId) === 3; }), "add delegation log emoji persisted");
+
+  // GvG 宝藏
+  s.items["735"] = 1;
+  r = call("CSOpenGvgTreasure", { IdentifyCfgId: 735 });
+  let gvgEnt = first(r).GvgTreasureEntity || {};
+  assert(Number(gvgEnt.UniqueId) > 0 && Number(gvgEnt.CfgId) > 0 && (gvgEnt.GvgTreasureSlots || []).length > 0 && Number(gvgEnt.Cp) > 0, "open gvg treasure consumes identify item and creates entity");
+  const gvgUid = Number(gvgEnt.UniqueId);
+  assert(Number(s.items["735"] || 0) === 0, "identify item consumed");
+  r = call("CSOpenGvgTreasure", { IdentifyCfgId: 735 });
+  assert(!Number(first(r).GvgTreasureEntity.UniqueId), "open gvg treasure without item rejected");
+  r = call("CSOpenGvgTreasure", { IdentifyCfgId: 9999 });
+  assert(!Number(first(r).GvgTreasureEntity.UniqueId), "invalid identify config rejected");
+  r = call("CSPutOnGvgTreasure", { UniqueId: gvgUid });
+  assert((first(r).GvgTreasureEntities || []).some(function (x) { return Number(x.UniqueId) === gvgUid && x.IsPutOn === true; }), "put on gvg treasure");
+  r = call("CSTakeOffGvgTreasure", { UniqueId: gvgUid });
+  assert(Number(first(r).GvgTreasureEntity.UniqueId) === gvgUid && first(r).GvgTreasureEntity.IsPutOn === false, "take off gvg treasure");
+  r = call("CSLockGvgTreasure", { UniqueIds: [gvgUid], OpType: 1 });
+  assert((first(r).GvgTreasureEntities || []).some(function (x) { return Number(x.UniqueId) === gvgUid && x.LockStatus === true; }), "lock gvg treasure");
+  r = call("CSSellGvgTreasure", { UniqueIds: [gvgUid] });
+  assert((first(r).UniqueIds || []).length === 0 && (first(r).Rewards || []).length === 0, "locked gvg treasure cannot be sold");
+  r = call("CSLockGvgTreasure", { UniqueIds: [gvgUid], OpType: 0 });
+  assert((first(r).GvgTreasureEntities || []).some(function (x) { return Number(x.UniqueId) === gvgUid && x.LockStatus === false; }), "unlock gvg treasure");
+  r = call("CSSellGvgTreasure", { UniqueIds: [gvgUid] });
+  assert((first(r).UniqueIds || []).indexOf(gvgUid) >= 0 && (first(r).Rewards || []).length > 0, "sell gvg treasure yields rewards");
+  r = call("CSSellGvgTreasure", { UniqueIds: [gvgUid] });
+  assert((first(r).UniqueIds || []).length === 0, "sold gvg treasure cannot be sold again");
+
+  // 仙门修缮 / 护盾 / 捐献 / 功法标记 / 飞升
+  r = call("CSGetGuildRepairRankInfoReq", {});
+  let repInfo = first(r);
+  assert(Number(repInfo.GuildInfo.GuildID) === Number(g.id) && Number(repInfo.RepairProgress) >= 0 && Number(repInfo.FeiShengTime) >= 0, "guild repair rank info");
+  r = call("CSGetGuildRepairRankListReq", {});
+  assert((first(r).Infos || []).some(function (x) { return Number(x.GuildID) === Number(g.id); }), "guild repair rank list includes guild");
+  const repairBefore = Number(g.repairExp) || 0;
+  const item3Before = Number(s.items["3"]) || 0;
+  r = call("CSGuildRepairAddExpReq", {});
+  let repAdd = first(r);
+  assert(Number(repAdd.AddExp) > 0 && Number(repAdd.ReduceItemCount) > 0 && (repAdd.Items || []).length > 0 && Number(g.repairExp) > repairBefore && Number(s.items["3"]) < item3Before, "guild repair add exp consumes configured item and persists");
+  // 道具不足不得增加修缮度
+  s.items["3"] = 0;
+  const repairAfterGood = Number(g.repairExp) || 0;
+  r = call("CSGuildRepairAddExpReq", {});
+  assert(Number(first(r).AddExp) === 0 && (first(r).Items || []).length === 0 && Number(g.repairExp) === repairAfterGood, "guild repair add exp rejected without item");
+  // 仙门捐献
+  s.items["3"] = 0;
+  const donateBefore = Number(g.donateCount) || 0;
+  r = call("CSGuildDonateReq", {});
+  assert(Number(g.donateCount) === donateBefore, "guild donate rejected without item");
+  s.items["3"] = 1000;
+  const repairBeforeDonate = Number(g.repairExp) || 0;
+  r = call("CSGuildDonateReq", {});
+  assert(find(r, "SCGuildDonateResp") && Number(g.donateCount) === donateBefore + 1 && Number(g.repairExp) > repairBeforeDonate && Number(s.items["3"]) === 500, "guild donate consumes item and adds repair exp");
+  // 护盾升级：条件不足拒绝；满足后升级成功
+  g.repairExp = 0;
+  if (!g.guildShield) g.guildShield = { lv: 1, hp: 0, lastUpdateMs: Date.now(), taskRewarded: [] };
+  g.guildShield.lv = 1;
+  g.guildShield.taskRewarded = [];
+  g.shieldLv = 1;
+  r = call("CSUpdateGuildShieldLv", {});
+  assert(Number(first(r).SCError && first(r).SCError.ErrCode) !== 0 && Number(g.shieldLv) === 1, "guild shield upgrade rejected when requirement unmet");
+  g.repairExp = 5000;
+  r = call("CSUpdateGuildShieldLv", {});
+  assert(Number(first(r).SCError && first(r).SCError.ErrCode) === 0 && Number(g.shieldLv) === 2, "guild shield upgrade succeeds");
+  // 飞升：修缮未满拒绝；满进度可飞升
+  g.repairExp = 0;
+  g.feiSheng = false;
+  g.feiShengTime = 0;
+  r = call("CSGuildFeiSheng", {});
+  assert(!g.feiSheng, "guild feisheng rejected before repair complete");
+  g.repairExp = 5000;
+  r = call("CSGuildFeiSheng", {});
+  assert(g.feiSheng === true && Number(g.feiShengTime) > 0 && find(r, "SCGMForceGuildFeiShengResp"), "guild feisheng succeeds with full repair progress");
+  // 功法标记
+  r = call("CSGuildTechMarkReq", { TechNodeId: 1001, TechNodeType: 2 });
+  assert(Number(first(r).TechNodeId) === 1001 && Number(first(r).TechNodeType) === 2 && Number(g.tech.markNodeId) === 1001, "guild tech mark persisted");
+  log("仙门对决/宗门悬赏/GvG宝藏/修缮护盾捐献/功法标记/飞升");
+
+  // ================= guild_handlers.loginPushes 登录推送 =================
+  const stubApi = {
+    store: store, config: config, proto: proto, world: worldState,
+    addItem: function (st, id, n) { st.items[String(id)] = (Number(st.items[String(id)]) || 0) + n; },
+    itemListPush: function (st) { return { name: "SCItemListResp", obj: { RoleId: st.player.roleId, ItemList: [] } }; },
+    playerCombatScore: function (st) { return 2000; },
+    roleSimpleStruct: function (st, online) { return { RoleId: st.player.roleId, Name: st.player.name, CombatScore: 2000, GuildId: st.guild ? Number(st.guild.id) || 0 : 0, GuildName: st.guild ? st.guild.name : "", Online: !!online }; },
+    guildState: function (st) { return st.guild || null; },
+    guildMembers: function (gg, st) { return gg ? (gg.members || []) : []; },
+    guildById: function (gid) { return g && Number(g.id) === Number(gid) ? g : null; },
+    allGuilds: function () { return [g]; },
+    loadGuildRegistry: function () { return null; },
+    persistGuildRegistry: function () {},
+    guildNewActiveState: function () { return { daily: 0, weekly: 0 }; },
+    applyToOtherPlayer: function () { return false; },
+    offlinePlayerInfo: function (rid) { return (rid === userIdB) ? { key: saveKeyB, state: sb } : null; },
+    guildBasicObj: function () { return {}; },
+    selfGuildInfoObj: function () { return {}; },
+    guildApplyList: function () { return []; },
+    guildApplyInfoObj: function () { return {}; },
+    guildLogPush: function () {},
+    evaluateTasks: function () { return []; },
+    taskChangedPush: function () { return null; }
+  };
+  const gh = createGuildHandlers(stubApi);
+  const loginFrames = gh.loginPushes(s, ctx);
+  assert(Array.isArray(loginFrames) && loginFrames.length >= 3, "guild loginPushes returns frames");
+  loginFrames.forEach(function (f) {
+    assert(!!proto.byName[f.name], "loginPushes frame known in proto: " + f.name);
+    const b = proto.decodeMessage(f.name, proto.encodeMessage(f.name, f.obj || {}));
+    assert(!!b, "loginPushes frame roundtrip " + f.name);
+  });
+  assert(loginFrames.some(function (f) { return f.name === "SCSpiritPoolInfoNewResp"; }) && loginFrames.some(function (f) { return f.name === "SCGuildCelebrationInfoResp"; }) && loginFrames.some(function (f) { return f.name === "SCQueryGuildFairyBoatResp"; }), "guild loginPushes includes spirit pool/celebration/fairyboat state");
+  log("guild_handlers.loginPushes：登录推送灵池/庆典/飞舟/动员状态帧");
 
   // ================= 仙门管理 =================
   const saveKeyC = "u_" + (userId + 2) + "_s_1";

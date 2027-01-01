@@ -23,6 +23,22 @@ module.exports = function createPetDiscipleHandlers(api, C) {
     };
   }
   function petsObj(s) { return (s.pets || []).map(petInfoObj); }
+  function patrolRespObj(s) {
+    const pe = C.petExtra(s);
+    return {
+      Tasks: pe.patrolTasks.map(function (t) {
+        return {
+          TaskId: num(t.taskId),
+          PetId: num(t.petId),
+          StartAt: num(t.startAt),
+          EndAt: num(t.endAt),
+          TreasureId: num(t.treasureId)
+        };
+      }),
+      DispatchCount: num(pe.dispatched),
+      RemovedTaskIds: []
+    };
+  }
   function findPet(s, petId) {
     return (s.pets || []).find(function (p) { return num(p.petId) === num(petId); }) || null;
   }
@@ -201,6 +217,8 @@ module.exports = function createPetDiscipleHandlers(api, C) {
   }
 
   return {
+    petsObj: petsObj,
+    patrolRespObj: patrolRespObj,
     handlers: {
       // ================= 宠物扩展 =================
       CSPetSkillUseReq: function (ctx, body) {

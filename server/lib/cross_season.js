@@ -23,10 +23,18 @@ function createSeason(api, C) {
     if (!w.s2 || typeof w.s2 !== "object") w.s2 = { periodAnchorMs: 0, occupy: {}, nextNodeId: 880001 };
     if (!w.s2.occupy || typeof w.s2.occupy !== "object") w.s2.occupy = {};
     if (!Number.isFinite(Number(w.s2.periodAnchorMs))) w.s2.periodAnchorMs = 0;
-    if (!Number.isFinite(Number(w.s2.nextNodeId))) w.s2.nextNodeId = 880001;
+    if (!Number.isFinite(Number(w.s2.nextNodeId)) || Number(w.s2.nextNodeId) < 880001) w.s2.nextNodeId = 880001;
+    if (!w.s2.notices || typeof w.s2.notices !== "object") w.s2.notices = {};
     if (!w.finalPreAct || typeof w.finalPreAct !== "object") w.finalPreAct = { serverVol: {}, serverVolResult: {} };
     if (!w.finalPreAct.serverVol || typeof w.finalPreAct.serverVol !== "object") w.finalPreAct.serverVol = {};
     if (!w.finalPreAct.serverVolResult || typeof w.finalPreAct.serverVolResult !== "object") w.finalPreAct.serverVolResult = {};
+    const se = (w.season && typeof w.season === "object") ? w.season : (w.season = {});
+    if (!se.deduction || typeof se.deduction !== "object") {
+      se.deduction = { nodes: {}, nextNodeId: 910001, bookStartSec: 0, bookEndSec: 0 };
+    }
+    const dd = se.deduction;
+    if (!dd.nodes || typeof dd.nodes !== "object") dd.nodes = {};
+    if (!Number.isFinite(Number(dd.nextNodeId)) || Number(dd.nextNodeId) < 910001) dd.nextNodeId = 910001;
     return w;
   }
 
@@ -108,17 +116,26 @@ function createSeason(api, C) {
   function normalizeOccupy(now) {
     const st = s2State();
     const cfg = s2GeneralConfig();
-    const occupyDurMs = Math.max(1, C.num(cfg.capture_resource_area_occupation_duration, 60)) * 1000;
+    const defaultOccupyDurMs = Math.max(1, C.num(cfg.resource_field_neutral_occupy_duration, C.num(cfg.capture_resource_area_occupation_duration, 60)) || 60) * 1000;
     let changed = false;
     Object.keys(st.occupy).forEach(function (key) {
       const e = st.occupy[key];
       if (!e || typeof e !== "object") { delete st.occupy[key]; changed = true; return; }
       if (C.num(e.state) === 1) {
         const start = C.num(e.occupyStartMs);
-        if (start > 0 && now >= start + occupyDurMs) {
+        const dur = Math.max(1000, C.num(e.occupyDurationMs, defaultOccupyDurMs) || defaultOccupyDurMs);
+        const end = C.num(e.occupyEndMs) > start ? C.num(e.occupyEndMs) : (start + dur);
+        if (start > 0 && now >= end) {
           e.state = 2;
-          e.occupySuccessTimeMs = start + occupyDurMs;
+          e.occupySuccessTimeMs = end;
+          if (!C.num(e.lastCollectMs)) e.lastCollectMs = end;
+          e.updatedAtMs = now;
           changed = true;
+          pushS2Notice(st, C.num(e.ownerRoleId), {
+            NodeId: C.num(e.persistId),
+            CfgId: C.num(e.cfgId),
+            IsFirstOccupy: !e.firstRewardGranted
+          });
         }
       }
       if (C.num(e.state) === 3) {
@@ -130,6 +147,17 @@ function createSeason(api, C) {
       }
     });
     if (changed) C.saveWorld();
+    return changed;
+  }
+
+  function pushS2Notice(st, roleId, notice) {
+    const rid = C.num(roleId);
+    if (!(rid > 0)) return;
+    if (!st.notices || typeof st.notices !== "object") st.notices = {};
+    const key = String(rid);
+    if (!Array.isArray(st.notices[key])) st.notices[key] = [];
+    st.notices[key].push(notice);
+    if (st.notices[key].length > 30) st.notices[key] = st.notices[key].slice(-30);
   }
 
   function occupiedByRole(roleId) {
@@ -340,6 +368,493 @@ function createSeason(api, C) {
       LastOccupyStartTimeMs: C.num(e.occupyStartMs),
       LastAbandonStartTimeMs: C.num(e.abandonStartMs)
     };
+  }
+
+  // =====================================================================
+  // S2 资源田占领完整闭环（占领创建 / 升级 / 驻守 / 产出收取 / 放弃 / 转移）
+  // =====================================================================
+  const S2_NODE_ID_BASE = 88000000;
+  const S2_DEFAULT_MAX_OCCUPY = 10;
+  const S2_PRODUCE_MAX_MS = 24 * 3600 * 1000;
+
+  function fieldByTypeLevel(type, level) {
+    const t = C.num(type);
+    const lv = C.num(level);
+    if (!(t > 0) || !(lv > 0)) return null;
+    return s2FieldRows().find(function (r) {
+      return C.num(r.type) === t && C.num(r.level) === lv;
+    }) || null;
+  }
+
+  function s2AreaIdForField(field) {
+    if (!field) return 101;
+    const weights = C.table("s2_gvg_resource_tbs2gvgresourcefieldweight");
+    const hit = weights.find(function (w) { return C.num(w.resource_field_id) === C.num(field.resource_field_id); });
+    if (hit && C.num(hit.resource_area_id) > 0) return C.num(hit.resource_area_id);
+    const areas = C.table("s2_gvg_resource_tbs2gvgresourcearea").filter(function (r) { return C.num(r.season_id) === 2; });
+    return areas.length ? C.num(areas[0].resource_area_id, 101) : 101;
+  }
+
+  function s2RefreshPositions() {
+    return C.table("s2_gvg_resource_tbs2gvgresourcearearefresh").filter(function (r) {
+      return C.num(r.season_id) === 2;
+    }).map(function (r) {
+      const parts = String(r.position || "").split(";");
+      return {
+        id: C.num(r.id),
+        areaId: C.num(r.resource_area_id),
+        x: C.num(parts[0]),
+        y: C.num(parts[1])
+      };
+    }).filter(function (p) { return p.x > 0 && p.y > 0; });
+  }
+
+  function s2FindFreePosition(areaId, occupyMap) {
+    const list = s2RefreshPositions();
+    const preferArea = C.num(areaId);
+    const used = {};
+    Object.keys(occupyMap || {}).forEach(function (k) {
+      const e = occupyMap[k];
+      if (e && e.pos) used[C.num(e.pos.X) + ";" + C.num(e.pos.Y)] = true;
+    });
+    let pick = list.find(function (p) {
+      return (!preferArea || p.areaId === preferArea) && !used[p.x + ";" + p.y];
+    });
+    if (!pick) pick = list.find(function (p) { return !used[p.x + ";" + p.y]; });
+    if (!pick && list.length) pick = list[0];
+    return pick ? { X: pick.x, Y: pick.y, areaId: pick.areaId } : { X: 1184, Y: 914, areaId: preferArea || 101 };
+  }
+
+  function ensureS2MapNodes(s) {
+    if (!s) return [];
+    if (!s.slg || typeof s.slg !== "object") s.slg = { worldId: 1, seasonId: 2, x: 15, y: 15, hp: 100, nodes: [], armies: [] };
+    if (!Array.isArray(s.slg.nodes)) s.slg.nodes = [];
+    const fields = s2FieldRows();
+    const positions = s2RefreshPositions();
+    if (!fields.length || !positions.length) return [];
+    const added = [];
+    for (let i = 0; i < fields.length && i < positions.length; i++) {
+      const field = fields[i];
+      const pos = positions[i];
+      const nodeId = S2_NODE_ID_BASE + C.num(field.id);
+      let node = s.slg.nodes.find(function (n) { return C.num(n.id) === nodeId; });
+      if (!node) {
+        node = {
+          id: nodeId,
+          type: 53,
+          x: pos.x,
+          y: pos.y,
+          metaId: C.num(field.id),
+          cfgId: C.num(field.id),
+          resourceFieldId: C.num(field.resource_field_id),
+          level: C.num(field.level, 1) || 1,
+          areaId: pos.areaId,
+          s2Node: true,
+          ownerId: 0
+        };
+        s.slg.nodes.push(node);
+        added.push(node);
+      }
+    }
+    return added;
+  }
+
+  function s2NodeFieldId(node) {
+    if (!node) return 0;
+    if (C.num(node.cfgId) > 0) return C.num(node.cfgId);
+    if (C.num(node.metaId) > 0) return C.num(node.metaId);
+    const nid = C.num(node.id);
+    if (nid >= S2_NODE_ID_BASE && nid < S2_NODE_ID_BASE + 100000) return nid - S2_NODE_ID_BASE;
+    return 0;
+  }
+
+  function s2CountForRole(roleId, excludePersistId) {
+    const st = s2State();
+    const rid = C.num(roleId);
+    const exclude = C.num(excludePersistId);
+    return Object.keys(st.occupy).filter(function (k) {
+      const e = st.occupy[k];
+      if (!e || typeof e !== "object") return false;
+      if (C.num(e.ownerRoleId) !== rid) return false;
+      if (exclude && C.num(e.persistId) === exclude) return false;
+      return C.num(e.state) >= 1 && C.num(e.state) <= 3;
+    }).length;
+  }
+
+  function startOccupy(s, opts) {
+    const o = opts || {};
+    const now = C.num(o.now, C.nowMs());
+    const rid = C.roleIdOf(s);
+    if (!(rid > 0)) return { ok: false, error: "invalid_role" };
+    const cfgRow = fieldRow(o.cfgId);
+    if (!cfgRow) return { ok: false, error: "invalid_field" };
+    const st = s2State();
+    const gen = s2GeneralConfig();
+    normalizeOccupy(now);
+    const maxCount = Math.max(1, C.num(gen.resource_field_base_max_count, S2_DEFAULT_MAX_OCCUPY) || S2_DEFAULT_MAX_OCCUPY);
+    let persistId = C.num(o.persistId);
+    if (persistId > 0) {
+      const existing = st.occupy[String(persistId)] || Object.keys(st.occupy).map(function (k) { return st.occupy[k]; })
+        .find(function (e) { return e && C.num(e.persistId) === persistId; }) || null;
+      if (existing) {
+        if (C.num(existing.ownerRoleId) === rid && (C.num(existing.state) === 1 || C.num(existing.state) === 2)) {
+          return { ok: true, entry: existing, alreadyOwned: true, firstRewards: [] };
+        }
+        if (C.num(existing.ownerRoleId) !== rid) {
+          if (C.num(existing.state) === 1 || C.num(existing.state) === 2) return { ok: false, error: "occupied" };
+          if (C.num(existing.state) === 3 && now < C.num(existing.abandonSuccessTimeMs)) return { ok: false, error: "abandoning" };
+        }
+      }
+    }
+    if (s2CountForRole(rid, persistId) >= maxCount) return { ok: false, error: "limit" };
+    if (!(persistId > 0)) {
+      persistId = Math.max(880001, C.num(st.nextNodeId, 880001));
+      while (st.occupy[String(persistId)]) persistId++;
+      st.nextNodeId = persistId + 1;
+    }
+    const areaId = C.num(o.areaId) || s2AreaIdForField(cfgRow);
+    let pos = null;
+    if (o.pos && C.num(o.pos.X) > 0 && C.num(o.pos.Y) > 0) {
+      pos = { X: C.num(o.pos.X), Y: C.num(o.pos.Y), Vwid: C.serverIdOf(s) };
+    } else {
+      const free = s2FindFreePosition(areaId, st.occupy);
+      pos = { X: free.X, Y: free.Y, Vwid: C.serverIdOf(s) };
+    }
+    const durSec = Math.max(1, C.num(gen.resource_field_neutral_occupy_duration, C.num(gen.capture_resource_area_occupation_duration, 120)) || 120);
+    const durMs = durSec * 1000;
+    const entry = {
+      persistId: persistId,
+      cfgId: C.num(cfgRow.id),
+      ownerRoleId: rid,
+      ownerName: s.player && s.player.name ? s.player.name : ("道友" + rid),
+      serverId: C.serverIdOf(s),
+      guildId: s.guild ? C.num(s.guild.id) : 0,
+      areaId: areaId,
+      state: 1,
+      pos: pos,
+      level: C.num(cfgRow.level, 1) || 1,
+      garrisonRoleIds: [],
+      occupyStartMs: now,
+      occupyDurationMs: durMs,
+      occupyEndMs: now + durMs,
+      occupySuccessTimeMs: 0,
+      abandonStartMs: 0,
+      abandonSuccessTimeMs: 0,
+      lastCollectMs: 0,
+      produceCollectedTotal: 0,
+      firstRewardGranted: false,
+      createdAtMs: now,
+      updatedAtMs: now
+    };
+    let firstRewards = [];
+    if (Array.isArray(cfgRow.first_reward) && cfgRow.first_reward.length) {
+      const items = C.pairsToItems(cfgRow.first_reward);
+      if (items.length) {
+        firstRewards = C.grantItems(s, items);
+        entry.firstRewardGranted = true;
+      }
+    }
+    st.occupy[String(persistId)] = entry;
+    C.saveWorld();
+    if (!o.skipSaveRole) C.save(s);
+    return { ok: true, entry: entry, firstRewards: firstRewards };
+  }
+
+  function fieldProduceRatePerHour(e) {
+    const row = fieldRow(e && e.cfgId);
+    return row ? Math.max(0, C.num(row.produce_per_hour, 0)) : 0;
+  }
+
+  function collectProduceInternal(s, now) {
+    const t = C.num(now, C.nowMs());
+    normalizeOccupy(t);
+    const st = s2State();
+    const rid = C.roleIdOf(s);
+    const byItem = {};
+    const granted = [];
+    Object.keys(st.occupy).forEach(function (k) {
+      const e = st.occupy[k];
+      if (!e || C.num(e.ownerRoleId) !== rid || C.num(e.state) !== 2) return;
+      const rate = fieldProduceRatePerHour(e);
+      if (!(rate > 0)) return;
+      const row = fieldRow(e.cfgId);
+      const itemId = row ? C.num(row.produce_item_id) : 0;
+      if (!(itemId > 0)) return;
+      const last = C.num(e.lastCollectMs, C.num(e.occupySuccessTimeMs, t));
+      let elapsed = Math.max(0, Math.min(S2_PRODUCE_MAX_MS, t - last));
+      if (elapsed <= 0) return;
+      const amount = Math.floor(rate * elapsed / 3600000);
+      if (amount > 0) {
+        byItem[String(itemId)] = C.num(byItem[String(itemId)]) + amount;
+        // 只推进真正产出整数单位的时长，保留余数
+        const consumedMs = Math.ceil(amount * 3600000 / rate);
+        e.lastCollectMs = Math.min(t, last + consumedMs);
+        e.produceCollectedTotal = C.num(e.produceCollectedTotal) + amount;
+        e.updatedAtMs = t;
+      } else if (t - last > S2_PRODUCE_MAX_MS) {
+        e.lastCollectMs = t - S2_PRODUCE_MAX_MS;
+      }
+    });
+    const items = Object.keys(byItem).map(function (id) { return { ItemId: C.num(id), ItemNum: C.num(byItem[id]) }; })
+      .filter(function (it) { return it.ItemId > 0 && it.ItemNum > 0; });
+    if (items.length) {
+      C.grantItems(s, items).forEach(function (it) { granted.push(it); });
+      C.saveWorld();
+      C.save(s);
+    }
+    return granted;
+  }
+
+  function upgradeOccupy(s, persistId) {
+    const now = C.nowMs();
+    normalizeOccupy(now);
+    const st = s2State();
+    const rid = C.roleIdOf(s);
+    const pid = C.num(persistId);
+    const e = st.occupy[String(pid)] || Object.keys(st.occupy).map(function (k) { return st.occupy[k]; })
+      .find(function (x) { return x && C.num(x.persistId) === pid; }) || null;
+    if (!e) return { ok: false, error: "not_found" };
+    if (C.num(e.ownerRoleId) !== rid) return { ok: false, error: "not_owner" };
+    if (C.num(e.state) !== 2) return { ok: false, error: "not_occupied" };
+    const curRow = fieldRow(e.cfgId);
+    if (!curRow) return { ok: false, error: "invalid_field" };
+    const nextRow = fieldByTypeLevel(curRow.type, C.num(curRow.level, 1) + 1);
+    if (!nextRow) return { ok: false, error: "max_level" };
+    const fromCfgId = C.num(e.cfgId);
+    e.cfgId = C.num(nextRow.id);
+    e.level = C.num(nextRow.level, C.num(curRow.level, 1) + 1);
+    e.updatedAtMs = now;
+    C.saveWorld();
+    C.save(s);
+    return { ok: true, entry: e, fromCfgId: fromCfgId, toCfgId: C.num(e.cfgId) };
+  }
+
+  function garrisonOccupy(s, persistId, opts) {
+    const o = opts || {};
+    const now = C.nowMs();
+    normalizeOccupy(now);
+    const st = s2State();
+    const rid = C.roleIdOf(s);
+    const pid = C.num(persistId);
+    const e = st.occupy[String(pid)] || Object.keys(st.occupy).map(function (k) { return st.occupy[k]; })
+      .find(function (x) { return x && C.num(x.persistId) === pid; }) || null;
+    if (!e) return { ok: false, error: "not_found" };
+    if (C.num(e.state) !== 2 && C.num(e.state) !== 1) return { ok: false, error: "invalid_state" };
+    if (C.num(e.ownerRoleId) !== rid) return { ok: false, error: "not_owner" };
+    if (!Array.isArray(e.garrisonRoleIds)) e.garrisonRoleIds = [];
+    const gen = s2GeneralConfig();
+    const maxGarrison = Math.max(1, C.num(gen.resource_field_max_garrison_count, 5) || 5);
+    const action = String(o.action || "add");
+    const targetRid = C.num(o.targetRoleId, rid) || rid;
+    if (action === "remove" || action === "leave") {
+      if (o.targetRoleId && targetRid !== rid && C.num(e.ownerRoleId) !== rid) return { ok: false, error: "not_owner" };
+      e.garrisonRoleIds = e.garrisonRoleIds.filter(function (x) { return C.num(x) !== targetRid; });
+      e.updatedAtMs = now;
+      C.saveWorld();
+      return { ok: true, entry: e };
+    }
+    if (action === "set" && Array.isArray(o.roleIds)) {
+      const clean = [];
+      for (let i = 0; i < o.roleIds.length; i++) {
+        const tr = C.num(o.roleIds[i]);
+        if (!(tr > 0) || clean.indexOf(tr) >= 0) continue;
+        if (!C.realRoleEntry(tr)) return { ok: false, error: "target_not_found" };
+        clean.push(tr);
+        if (clean.length >= maxGarrison) break;
+      }
+      e.garrisonRoleIds = clean;
+      e.updatedAtMs = now;
+      C.saveWorld();
+      return { ok: true, entry: e };
+    }
+    if (targetRid !== rid) {
+      const targetEntry = C.realRoleEntry(targetRid);
+      if (!targetEntry) return { ok: false, error: "target_not_found" };
+    }
+    if (e.garrisonRoleIds.indexOf(targetRid) >= 0) return { ok: true, entry: e, alreadyGarrisoned: true };
+    if (e.garrisonRoleIds.length >= maxGarrison) return { ok: false, error: "garrison_full" };
+    e.garrisonRoleIds.push(targetRid);
+    e.updatedAtMs = now;
+    C.saveWorld();
+    return { ok: true, entry: e };
+  }
+
+  function transferOccupy(s, persistId, targetRoleId) {
+    const now = C.nowMs();
+    normalizeOccupy(now);
+    const st = s2State();
+    const rid = C.roleIdOf(s);
+    const pid = C.num(persistId);
+    const targetRid = C.num(targetRoleId);
+    const e = st.occupy[String(pid)] || Object.keys(st.occupy).map(function (k) { return st.occupy[k]; })
+      .find(function (x) { return x && C.num(x.persistId) === pid; }) || null;
+    if (!e) return { ok: false, error: "not_found" };
+    if (C.num(e.ownerRoleId) !== rid) return { ok: false, error: "not_owner" };
+    if (C.num(e.state) !== 2) return { ok: false, error: "not_occupied" };
+    if (!(targetRid > 0) || targetRid === rid) return { ok: false, error: "invalid_target" };
+    const entry = C.realRoleEntry(targetRid);
+    if (!entry) return { ok: false, error: "target_not_found" };
+    const gen = s2GeneralConfig();
+    const maxCount = Math.max(1, C.num(gen.resource_field_base_max_count, S2_DEFAULT_MAX_OCCUPY) || S2_DEFAULT_MAX_OCCUPY);
+    if (s2CountForRole(targetRid, 0) >= maxCount) return { ok: false, error: "target_limit" };
+    const history = Array.isArray(e.transferHistory) ? e.transferHistory : (e.transferHistory = []);
+    history.push({ fromRoleId: rid, toRoleId: targetRid, timeMs: now });
+    if (history.length > 20) history.splice(0, history.length - 20);
+    e.ownerRoleId = targetRid;
+    e.ownerName = (entry.state && entry.state.player && entry.state.player.name) || e.ownerName || ("道友" + targetRid);
+    e.serverId = C.num(entry.serverId, 1) || C.num(e.serverId, 1) || 1;
+    e.guildId = entry.state && entry.state.guild ? C.num(entry.state.guild.id) : 0;
+    e.garrisonRoleIds = [];
+    e.lastCollectMs = now;
+    e.updatedAtMs = now;
+    pushS2Notice(st, targetRid, { NodeId: C.num(e.persistId), CfgId: C.num(e.cfgId), IsFirstOccupy: true });
+    C.saveWorld();
+    C.save(s);
+    return { ok: true, entry: e, targetRoleId: targetRid };
+  }
+
+  function flushS2NoticesAndProduce(s, out, now) {
+    const st = s2State();
+    const rid = String(C.roleIdOf(s));
+    const notices = Array.isArray(st.notices[rid]) ? st.notices[rid].slice() : [];
+    if (notices.length) {
+      delete st.notices[rid];
+      notices.forEach(function (n) {
+        out.push(C.buildResponse("SCS2OccupyResTakenNtf", {
+          NodeId: C.num(n.NodeId),
+          CfgId: C.num(n.CfgId),
+          IsFirstOccupy: !!n.IsFirstOccupy
+        }));
+      });
+      C.saveWorld();
+    }
+    const produced = collectProduceInternal(s, now);
+    if (produced.length) {
+      // collectProduceInternal 已发放并落盘；这里补推当前道具列表
+      C.pushItems(s, out);
+    }
+    return { notices: notices, produced: produced };
+  }
+
+  function s2TickWorld(s, now) {
+    if (!s || !s.slg || !Array.isArray(s.slg.armies) || !s.slg.armies.length) return false;
+    let changed = false;
+    const keep = [];
+    s.slg.armies.forEach(function (a) {
+      const isS2March = a && (C.num(a.nodeType) === 53 || (C.num(a.nodeId) >= S2_NODE_ID_BASE && C.num(a.nodeId) < S2_NODE_ID_BASE + 100000));
+      if (!isS2March) { keep.push(a); return; }
+      if (a.state !== "march") { keep.push(a); return; }
+      if (now < C.num(a.arriveAt)) { keep.push(a); return; }
+      let cfgId = C.num(a.cfgId) || C.num(a.metaId);
+      if (!(cfgId > 0)) {
+        const node = (s.slg.nodes || []).find(function (n) { return C.num(n.id) === C.num(a.nodeId); });
+        cfgId = s2NodeFieldId(node);
+        if (!(cfgId > 0) && C.num(a.nodeId) >= S2_NODE_ID_BASE) cfgId = C.num(a.nodeId) - S2_NODE_ID_BASE;
+      }
+      const res = startOccupy(s, {
+        cfgId: cfgId,
+        persistId: C.num(a.persistId) || 0,
+        areaId: C.num(a.areaId) || 0,
+        pos: { X: C.num(a.toX), Y: C.num(a.toY) },
+        now: now,
+        skipSaveRole: true
+      });
+      if (res.ok && res.entry) {
+        pushS2Notice(s2State(), C.roleIdOf(s), {
+          NodeId: C.num(res.entry.persistId),
+          CfgId: C.num(res.entry.cfgId),
+          IsFirstOccupy: true
+        });
+      }
+      changed = true;
+    });
+    if (changed) {
+      s.slg.armies = keep;
+      C.saveWorld();
+      C.save(s);
+    }
+    return changed;
+  }
+
+  // =====================================================================
+  // 赛季悟道推演（Dao Deduction）
+  // =====================================================================
+  const DEDUCTION_ENLIGHTEN_SEC = 600;
+  const DEDUCTION_REWARD_CD_MS = 5 * 60 * 1000;
+  const DEDUCTION_MAX_COORD = 2000;
+
+  function deductionState() {
+    seasonWorld();
+    return C.seasonState().deduction;
+  }
+
+  function deductionRoleState(s) {
+    return C.ensureCross(s, "daoDeduction", function () {
+      return { completed: {}, lastRewardMs: {}, weeklyCount: 0 };
+    });
+  }
+
+  function ensureDeductionBookWindow(st, nowSec) {
+    let changed = false;
+    if (!(C.num(st.bookStartSec) > 0) || !(C.num(st.bookEndSec) > C.num(st.bookStartSec)) || nowSec >= C.num(st.bookEndSec)) {
+      const dayStart = Math.floor(nowSec / 86400) * 86400;
+      st.bookStartSec = dayStart;
+      st.bookEndSec = dayStart + 86400;
+      // 清理超过 24 小时且未在冥想的过期推演台
+      Object.keys(st.nodes).forEach(function (k) {
+        const n = st.nodes[k];
+        if (!n || typeof n !== "object") { delete st.nodes[k]; changed = true; return; }
+        if (C.num(n.enlightenEndTimeSec, 0) <= nowSec && nowSec - C.num(n.startTimeSec, nowSec) > 86400) {
+          delete st.nodes[k];
+          changed = true;
+        }
+      });
+      changed = true;
+    }
+    if (changed) C.saveWorld();
+  }
+
+  function deductionNodeStruct(n) {
+    const p = n.pos || {};
+    const host = C.realRoleEntry(n.hostRoleId);
+    const hostInfo = host && host.state ? C.roleSimpleOfState(host.state, false) : C.roleSimpleFrom({
+      roleId: C.num(n.hostRoleId),
+      name: n.hostName || ("道友" + C.num(n.hostRoleId)),
+      serverId: C.num(n.serverId, 1) || 1
+    });
+    return {
+      DaoId: C.num(n.daoId, 1) || 1,
+      VenueNodeId: C.num(n.venueNodeId),
+      HostInfo: hostInfo,
+      Position: { X: C.num(p.X), Y: C.num(p.Y) },
+      StartTimeSec: C.num(n.startTimeSec),
+      EnlightenEndTimeSec: C.num(n.enlightenEndTimeSec),
+      TotalCompletedCount: C.num(n.totalCompletedCount)
+    };
+  }
+
+  function findDeductionNode(nodeId) {
+    const st = deductionState();
+    const id = C.num(nodeId);
+    if (id > 0 && st.nodes[String(id)]) return st.nodes[String(id)];
+    return Object.keys(st.nodes).map(function (k) { return st.nodes[k]; }).find(function (n) {
+      return n && C.num(n.venueNodeId) === id;
+    }) || null;
+  }
+
+  function findDeductionNodeByHost(roleId) {
+    const st = deductionState();
+    const rid = C.num(roleId);
+    return Object.keys(st.nodes).map(function (k) { return st.nodes[k]; }).find(function (n) {
+      return n && C.num(n.hostRoleId) === rid;
+    }) || null;
+  }
+
+  function deductionRewardRow(completedCount) {
+    const rows = C.table("season_tbseasonrewards");
+    if (!rows.length) return null;
+    const idx = Math.max(0, Math.min(rows.length - 1, Math.max(0, C.num(completedCount, 1) - 1)));
+    return rows[idx] || rows[0];
   }
 
   // =====================================================================
@@ -613,6 +1128,79 @@ function createSeason(api, C) {
     },
 
     // ---- S2 资源田 ----
+    CSResourceZoneAttackInfoReq: function (ctx, body) {
+      const s = store.get();
+      const now = C.nowMs();
+      normalizeOccupy(now);
+      ensureS2MapNodes(s);
+      const b = body || {};
+      const action = String(b.Action || b.Op || "");
+      const out = [];
+      const s2Role = s2RoleState(s);
+      if (action === "occupy" || action === "startOccupy" || action === "create") {
+        const res = startOccupy(s, {
+          cfgId: C.num(b.CfgId || b.MetaId || b.ResourceFieldId),
+          persistId: C.num(b.NodeId || b.PersistId),
+          areaId: C.num(b.AreaId),
+          pos: (b.X > 0 && b.Y > 0) ? { X: C.num(b.X), Y: C.num(b.Y) } : null,
+          now: now
+        });
+        if (res.ok) {
+          pushS2Notice(s2State(), C.roleIdOf(s), {
+            NodeId: C.num(res.entry.persistId),
+            CfgId: C.num(res.entry.cfgId),
+            IsFirstOccupy: true
+          });
+        }
+        out.push(C.buildResponse("SCResourceZoneAttackInfoResp", {
+          WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0)
+        }));
+        if (res.ok) {
+          out.push(C.buildResponse("SCS2OccupyResTakenNtf", {
+            NodeId: C.num(res.entry.persistId),
+            CfgId: C.num(res.entry.cfgId),
+            IsFirstOccupy: true
+          }));
+          C.saveWorld();
+          C.save(s);
+        }
+        if (res.ok && res.firstRewards && res.firstRewards.length) C.pushItems(s, out);
+        return out;
+      }
+      if (action === "upgrade") {
+        const res = upgradeOccupy(s, C.num(b.NodeId || b.PersistId));
+        out.push(C.buildResponse("SCResourceZoneAttackInfoResp", { WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0) }));
+        if (!res.ok) out.push(C.buildResponse("SCError", { ErrCode: 1, ErrMessage: res.error, DebugMessage: "" }));
+        return out;
+      }
+      if (action === "garrison") {
+        const res = garrisonOccupy(s, C.num(b.NodeId || b.PersistId), {
+          action: b.GarrisonAction || b.SubAction || "add",
+          targetRoleId: C.num(b.TargetRoleId || b.RoleId),
+          roleIds: Array.isArray(b.RoleIds) ? b.RoleIds : null
+        });
+        out.push(C.buildResponse("SCResourceZoneAttackInfoResp", { WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0) }));
+        if (!res.ok) out.push(C.buildResponse("SCError", { ErrCode: 1, ErrMessage: res.error, DebugMessage: "" }));
+        return out;
+      }
+      if (action === "collect") {
+        const produced = collectProduceInternal(s, now);
+        out.push(C.buildResponse("SCResourceZoneAttackInfoResp", { WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0) }));
+        if (produced.length) C.pushItems(s, out);
+        return out;
+      }
+      if (action === "transfer") {
+        const res = transferOccupy(s, C.num(b.NodeId || b.PersistId), C.num(b.TargetRoleId));
+        out.push(C.buildResponse("SCResourceZoneAttackInfoResp", { WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0) }));
+        if (!res.ok) out.push(C.buildResponse("SCError", { ErrCode: 1, ErrMessage: res.error, DebugMessage: "" }));
+        return out;
+      }
+      out.push(C.buildResponse("SCResourceZoneAttackInfoResp", {
+        WeekChallengeCount: C.num(s2Role.weekChallengeCount, 0)
+      }));
+      return out;
+    },
+
     CSS2OccupyResAbandonReq: function (ctx, body) {
       const s = store.get();
       const rid = C.roleIdOf(s);
@@ -632,6 +1220,7 @@ function createSeason(api, C) {
           entry.state = 3;
           entry.abandonStartMs = now;
           entry.abandonSuccessTimeMs = now + durMs;
+          entry.updatedAtMs = now;
           C.saveWorld();
         }
       }
@@ -654,6 +1243,7 @@ function createSeason(api, C) {
         entry.state = 2;
         entry.abandonStartMs = 0;
         entry.abandonSuccessTimeMs = 0;
+        entry.updatedAtMs = now;
         C.saveWorld();
       }
       return [C.buildResponse("SCS2OccupyResCancelAbandonResp", {})];
@@ -663,12 +1253,17 @@ function createSeason(api, C) {
       const s = store.get();
       const now = C.nowMs();
       normalizeOccupy(now);
+      ensureS2MapNodes(s);
       const list = occupiedByRole(C.roleIdOf(s)).map(occupyBriefObj);
-      return [C.buildResponse("SCS2ResourceOverviewResp", { OccupyResList: list })];
+      const out = [C.buildResponse("SCS2ResourceOverviewResp", { OccupyResList: list })];
+      flushS2NoticesAndProduce(s, out, now);
+      return out;
     },
 
     CSS2GetNearestResourceZoneReq: function (ctx, body) {
       const s = store.get();
+      ensureS2MapNodes(s);
+      normalizeOccupy(C.nowMs());
       return [C.buildResponse("SCS2GetNearestResourceZoneResp", { Pos: nearestResourcePoint(s).Pos })];
     },
 
@@ -760,6 +1355,206 @@ function createSeason(api, C) {
       const info = noviceInfoObj(s);
       C.save(s);
       return [C.buildResponse("SCS2NoviceExploreInfoResp", info)];
+    },
+
+    // ---- 赛季悟道推演 ----
+    CSSeasonDaoDeductionInfoReq: function (ctx, body) {
+      const s = store.get();
+      const nowSec = C.nowSec();
+      const st = deductionState();
+      ensureDeductionBookWindow(st, nowSec);
+      const roleSt = deductionRoleState(s);
+      const infos = Object.keys(st.nodes).map(function (k) { return st.nodes[k]; })
+        .filter(function (n) { return n && typeof n === "object"; })
+        .map(deductionNodeStruct);
+      const counts = {};
+      Object.keys(roleSt.completed || {}).forEach(function (k) {
+        if (C.num(roleSt.completed[k]) > 0) counts[String(k)] = C.num(roleSt.completed[k]);
+      });
+      C.save(s);
+      return [C.buildResponse("SCSeasonDaoDeductionInfoResp", {
+        Vwid: C.serverIdOf(s),
+        BookStartTimeSec: C.num(st.bookStartSec),
+        BookEndTimeSec: C.num(st.bookEndSec),
+        Infos: infos.slice(0, 50),
+        MyCompletedCounts: counts
+      })];
+    },
+
+    CSSeasonDaoDeductionCheckPositionReq: function (ctx, body) {
+      const pos = (body && body.Position) || {};
+      const x = C.num(pos.X, C.num(body && body.X, 0));
+      const y = C.num(pos.Y, C.num(body && body.Y, 0));
+      const valid = x >= 0 && y >= 0 && x <= DEDUCTION_MAX_COORD && y <= DEDUCTION_MAX_COORD;
+      return [C.buildResponse("SCSeasonDaoDeductionCheckPositionResp", {
+        Position: valid ? { X: x, Y: y } : { X: 0, Y: 0 }
+      })];
+    },
+
+    CSSeasonDaoDeductionBookReq: function (ctx, body) {
+      const s = store.get();
+      const nowMs = C.nowMs();
+      const nowSec = Math.floor(nowMs / 1000);
+      const st = deductionState();
+      ensureDeductionBookWindow(st, nowSec);
+      const daoId = C.num(body && body.DaoId);
+      if (!(daoId >= 1 && daoId <= 9)) {
+        return [C.buildResponse("SCSeasonDaoDeductionBookResp", {})];
+      }
+      const pos = (body && body.Position) || {};
+      const x = C.num(pos.X, C.num(body && body.X, -1));
+      const y = C.num(pos.Y, C.num(body && body.Y, -1));
+      if (!(x >= 0 && y >= 0 && x <= DEDUCTION_MAX_COORD && y <= DEDUCTION_MAX_COORD)) {
+        return [C.buildResponse("SCSeasonDaoDeductionBookResp", {})];
+      }
+      let startSec = C.num(body && body.StartTimeSec);
+      if (!(startSec > 0)) startSec = nowSec;
+      if (startSec > nowSec + 86400 || startSec < nowSec - 86400) {
+        return [C.buildResponse("SCSeasonDaoDeductionBookResp", {})];
+      }
+      const rid = C.roleIdOf(s);
+      const roleSt = deductionRoleState(s);
+      // 同一角色只允许拥有一个进行中的推演台（幂等返回已有台）
+      const own = findDeductionNodeByHost(rid);
+      if (own) {
+        return [
+          C.buildResponse("SCSeasonDaoDeductionBookResp", { Info: deductionNodeStruct(own) }),
+          C.buildResponse("SCSeasonDaoDeductionChangedNtf", { Vwid: C.serverIdOf(s), Info: deductionNodeStruct(own) })
+        ];
+      }
+      // 同一坐标不允许重叠占位
+      const overlap = Object.keys(st.nodes).map(function (k) { return st.nodes[k]; }).find(function (n) {
+        return n && C.num(n.pos && n.pos.X) === x && C.num(n.pos && n.pos.Y) === y;
+      });
+      if (overlap) {
+        return [C.buildResponse("SCSeasonDaoDeductionBookResp", {})];
+      }
+      let venueNodeId = Math.max(910001, C.num(st.nextNodeId, 910001));
+      while (st.nodes[String(venueNodeId)]) venueNodeId++;
+      st.nextNodeId = venueNodeId + 1;
+      const node = {
+        venueNodeId: venueNodeId,
+        hostRoleId: rid,
+        hostName: (s.player && s.player.name) || ("道友" + rid),
+        serverId: C.serverIdOf(s),
+        daoId: daoId,
+        pos: { X: x, Y: y },
+        startTimeSec: startSec,
+        enlightenEndTimeSec: 0,
+        totalCompletedCount: 0,
+        members: {},
+        createdAtMs: nowMs
+      };
+      node.members[String(rid)] = { roleId: rid, joinedAtMs: nowMs };
+      st.nodes[String(venueNodeId)] = node;
+      if (!roleSt.completed) roleSt.completed = {};
+      if (!roleSt.lastRewardMs) roleSt.lastRewardMs = {};
+      if (roleSt.completed[String(venueNodeId)] === undefined) roleSt.completed[String(venueNodeId)] = 0;
+      C.saveWorld();
+      C.save(s);
+      const info = deductionNodeStruct(node);
+      return [
+        C.buildResponse("SCSeasonDaoDeductionBookResp", { Info: info }),
+        C.buildResponse("SCSeasonDaoDeductionChangedNtf", { Vwid: C.serverIdOf(s), Info: info })
+      ];
+    },
+
+    CSSeasonDaoDeductionCancelReq: function (ctx, body) {
+      const s = store.get();
+      const nodeId = C.num(body && body.VenueNodeId);
+      const st = deductionState();
+      const node = findDeductionNode(nodeId);
+      if (!node) return [C.buildResponse("SCSeasonDaoDeductionCancelResp", {})];
+      const rid = C.roleIdOf(s);
+      const info = deductionNodeStruct(node);
+      if (C.num(node.hostRoleId) === rid) {
+        delete st.nodes[String(node.venueNodeId)];
+        C.saveWorld();
+        return [
+          C.buildResponse("SCSeasonDaoDeductionCancelResp", { Info: info }),
+          C.buildResponse("SCSeasonDaoDeductionChangedNtf", { Vwid: C.serverIdOf(s), Info: {} })
+        ];
+      }
+      if (node.members && node.members[String(rid)]) {
+        delete node.members[String(rid)];
+        C.saveWorld();
+      }
+      return [
+        C.buildResponse("SCSeasonDaoDeductionCancelResp", { Info: info }),
+        C.buildResponse("SCSeasonDaoDeductionChangedNtf", { Vwid: C.serverIdOf(s), Info: info })
+      ];
+    },
+
+    CSSeasonDaoDeductionEnlightenReq: function (ctx, body) {
+      const s = store.get();
+      const nowMs = C.nowMs();
+      const nowSec = Math.floor(nowMs / 1000);
+      const nodeId = C.num(body && body.VenueNodeId);
+      const node = findDeductionNode(nodeId);
+      if (!node) return [C.buildResponse("SCSeasonDaoDeductionEnlightenResp", {})];
+      const rid = C.roleIdOf(s);
+      if (!node.members || typeof node.members !== "object") node.members = {};
+      if (!node.members[String(rid)]) node.members[String(rid)] = { roleId: rid, joinedAtMs: nowMs };
+      const key = String(node.venueNodeId);
+      const roleSt = deductionRoleState(s);
+      if (!roleSt.completed) roleSt.completed = {};
+      if (!roleSt.lastRewardMs) roleSt.lastRewardMs = {};
+      const lastMs = C.num(roleSt.lastRewardMs[key], 0);
+      const onCooldown = lastMs > 0 && (nowMs - lastMs) < DEDUCTION_REWARD_CD_MS;
+      let count = C.num(roleSt.completed[key], 0);
+      const rewardList = [];
+      if (!onCooldown) {
+        count += 1;
+        roleSt.completed[key] = count;
+        node.totalCompletedCount = C.num(node.totalCompletedCount, 0) + 1;
+        node.enlightenEndTimeSec = nowSec + DEDUCTION_ENLIGHTEN_SEC;
+        roleSt.lastRewardMs[key] = nowMs;
+        const row = deductionRewardRow(count);
+        const pairs = row && Array.isArray(row.reward) ? row.reward : [[2, 200]];
+        C.pairsToItems(pairs).forEach(function (it) {
+          rewardList.push(it);
+        });
+        if (rewardList.length) C.grantItems(s, rewardList);
+        C.saveWorld();
+        C.save(s);
+      }
+      const info = deductionNodeStruct(node);
+      const out = [C.buildResponse("SCSeasonDaoDeductionEnlightenResp", { Info: info })];
+      if (rewardList.length) {
+        out.push(C.buildResponse("SCSeasonDaoDeductionRewardNtf", {
+          Vwid: C.serverIdOf(s),
+          VenueNodeId: C.num(node.venueNodeId),
+          CompletedCount: count,
+          Rewards: rewardList
+        }));
+        C.pushItems(s, out);
+      }
+      return out;
+    },
+
+    CSSeasonDaoDeductionPlatformInfoReq: function (ctx, body) {
+      const s = store.get();
+      const nowSec = C.nowSec();
+      const nodeId = C.num(body && body.NodeId);
+      const node = findDeductionNode(nodeId);
+      const members = [];
+      if (node && node.members && typeof node.members === "object") {
+        const meditating = C.num(node.enlightenEndTimeSec) > nowSec;
+        Object.keys(node.members).forEach(function (ridKey) {
+          const rid = C.num(ridKey);
+          if (!(rid > 0)) return;
+          const entry = C.realRoleEntry(rid);
+          const name = entry && entry.state && entry.state.player ? (entry.state.player.name || "") : (C.num(node.hostRoleId) === rid ? (node.hostName || "") : ("道友" + rid));
+          members.push({
+            RoleInfo: { RoleId: rid, Name: name, Icon: "", Skins: [] },
+            IsMeditating: meditating
+          });
+        });
+      }
+      return [C.buildResponse("SCSeasonDaoDeductionPlatformInfoResp", {
+        NodeId: node ? C.num(node.venueNodeId) : nodeId,
+        Members: members
+      })];
     },
 
     // ---- 终赛季预演 ----
@@ -899,7 +1694,76 @@ function createSeason(api, C) {
     }
   };
 
-  return { handlers: handlers, responseNames: {} };
+  function tickWorld(s, now) {
+    if (!s) return false;
+    const t = C.num(now, C.nowMs());
+    let changed = s2TickWorld(s, t);
+    normalizeOccupy(t);
+    return changed;
+  }
+
+  function loginPushes(s) {
+    const out = [];
+    try {
+      const now = C.nowMs();
+      normalizeOccupy(now);
+      ensureS2MapNodes(s);
+      const list = occupiedByRole(C.roleIdOf(s)).map(occupyBriefObj);
+      out.push(C.buildResponse("SCS2ResourceOverviewResp", { OccupyResList: list }));
+      out.push(C.buildResponse("SCS2NoviceExploreInfoNtf", noviceInfoObj(s)));
+      const coldRes = ensureColdResistExp(s);
+      const lvl = coldResistLevelInfo(coldRes.exp);
+      out.push(C.buildResponse("SCFinalSeasonColdResistInfoResp", {
+        TotalExp: coldRes.exp,
+        Level: lvl.level,
+        ColdResist: lvl.cold_resist
+      }));
+      const t = preActTimes();
+      out.push(C.buildResponse("SCFinalSeasonPreActInfoResp", {
+        EndTime: t.EndTime,
+        PartServerIds: [1, 2],
+        ServerRankList: preActServerRankList(),
+        ActStartTime: t.ActStartTime,
+        MigrateEndTime: t.MigrateEndTime,
+        SeasonId: t.SeasonId
+      }));
+      const st = deductionState();
+      ensureDeductionBookWindow(st, C.nowSec());
+      const roleSt = deductionRoleState(s);
+      const counts = {};
+      Object.keys(roleSt.completed || {}).forEach(function (k) {
+        if (C.num(roleSt.completed[k]) > 0) counts[String(k)] = C.num(roleSt.completed[k]);
+      });
+      out.push(C.buildResponse("SCSeasonDaoDeductionInfoResp", {
+        Vwid: C.serverIdOf(s),
+        BookStartTimeSec: C.num(st.bookStartSec),
+        BookEndTimeSec: C.num(st.bookEndSec),
+        Infos: Object.keys(st.nodes).map(function (k) { return st.nodes[k]; }).filter(Boolean).slice(0, 50).map(deductionNodeStruct),
+        MyCompletedCounts: counts
+      }));
+    } catch (e) {
+      console.warn("[cross_season] loginPushes failed:", e && e.message ? e.message : e);
+    }
+    return out;
+  }
+
+  return {
+    handlers: handlers,
+    responseNames: {
+      CSResourceZoneAttackInfoReq: "SCResourceZoneAttackInfoResp"
+    },
+    tickWorld: tickWorld,
+    loginPushes: loginPushes,
+    s2: {
+      startOccupy: startOccupy,
+      upgradeOccupy: upgradeOccupy,
+      garrisonOccupy: garrisonOccupy,
+      collectProduce: collectProduceInternal,
+      transferOccupy: transferOccupy,
+      ensureS2MapNodes: ensureS2MapNodes,
+      normalizeOccupy: normalizeOccupy
+    }
+  };
 }
 
 module.exports = createSeason;

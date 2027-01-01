@@ -1061,6 +1061,9 @@ module.exports = function createEquipHandlers(api, C) {
     responseNames: {
       CSZhiBaoChargeEnergyReq: "SCZhiBaoEnergyUpdateResp"
     },
-    infoObj: faBaoInfoObj
+    infoObj: faBaoInfoObj,
+    zhibaoBaseInfoObj: function (s) {
+      return { RoleId: num(s.player.roleId), ZhiBaoList: zhibaoListObj(s), Lottery: lotteryObj(s) };
+    }
   };
 };

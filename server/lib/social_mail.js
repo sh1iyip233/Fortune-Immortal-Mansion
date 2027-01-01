@@ -213,6 +213,15 @@ module.exports = function createMailHandlers(api, C) {
         const type = num(body && body.Mail2Type);
         const oneKey = !!(body && body.IsOneKey);
         const ids = Array.isArray(body && body.OpMailIds) ? body.OpMailIds.map(Number) : [];
+        if (!oneKey && !ids.length) {
+          return [C.build("SCMail2OperateResp", {
+            IsOneKey: false,
+            Mail2Type: type,
+            OpRespMailIds: [],
+            QueryMailIds: [],
+            QueryMails: []
+          }), mailListResp(s), { name: "SCMailNxNotify", obj: mailNxNotify(s) }];
+        }
         const changed = [];
         alive(s).forEach(function (m) {
           if (!mailMatchesType(m, type)) return;
@@ -237,6 +246,15 @@ module.exports = function createMailHandlers(api, C) {
         const type = num(body && body.Mail2Type);
         const oneKey = !!(body && body.IsOneKey);
         const ids = Array.isArray(body && body.OpMailIds) ? body.OpMailIds.map(Number) : [];
+        if (!oneKey && !ids.length) {
+          return [C.build("SCMail2OperateResp", {
+            IsOneKey: false,
+            Mail2Type: type,
+            OpRespMailIds: [],
+            QueryMailIds: [],
+            QueryMails: []
+          }), mailListResp(s), { name: "SCMailNxNotify", obj: mailNxNotify(s) }];
+        }
         const deleted = [];
         alive(s).forEach(function (m) {
           if (!mailMatchesType(m, type)) return;
@@ -263,6 +281,17 @@ module.exports = function createMailHandlers(api, C) {
         const type = num(body && body.Mail2Type);
         const oneKey = !!(body && body.IsOneKey);
         const ids = Array.isArray(body && body.OpMailIds) ? body.OpMailIds.map(Number) : [];
+        if (!oneKey && !ids.length) {
+          const emptyOut = [C.build("SCMail2OperateResp", {
+            IsOneKey: false,
+            Mail2Type: type,
+            OpRespMailIds: [],
+            QueryMailIds: [],
+            QueryMails: []
+          })];
+          notifyPush(emptyOut, s);
+          return emptyOut;
+        }
         const taken = [];
         const mailsProcessed = [];
         alive(s).forEach(function (m) {
@@ -296,15 +325,16 @@ module.exports = function createMailHandlers(api, C) {
         const s = store.get();
         const ids = Array.isArray(body && body.MailIds) ? body.MailIds.map(Number) : [];
         const autoDelete = !!(body && body.AutoDelete);
+        if (!ids.length) {
+          const emptyOut = [C.build("SCReceiveMailAttachmentResp", { RoleId: num(s.player && s.player.roleId), Mails: [] }), mailListResp(s)];
+          notifyPush(emptyOut, s);
+          return emptyOut;
+        }
         const updated = [];
         const anyClaimed = [];
         alive(s).forEach(function (m) {
           const uid = num(m.mailUid);
-          if (ids.length && ids.indexOf(uid) < 0) return;
-          if (!ids.length) {
-            // 空列表只处理带附件的邮件，避免把普通邮件全部误判为已读。
-            if (!Object.keys(attachmentsMapFor(m)).length) return;
-          }
+          if (ids.indexOf(uid) < 0) return;
           const granted = claimAttachments(s, m);
           if (granted.length) anyClaimed.push(uid);
           if (autoDelete) m.delStatus = 1;
@@ -323,10 +353,15 @@ module.exports = function createMailHandlers(api, C) {
       CSMailDeleteReq: function (ctx, body) {
         const s = store.get();
         const ids = Array.isArray(body && body.MailIds) ? body.MailIds.map(Number) : [];
+        if (!ids.length) {
+          const emptyOut = [C.build("SCMailDeleteResp", { RoleId: num(s.player && s.player.roleId), MailIds: [] }), mailListResp(s)];
+          notifyPush(emptyOut, s);
+          return emptyOut;
+        }
         const deleted = [];
         alive(s).forEach(function (m) {
           const uid = num(m.mailUid);
-          if (ids.length && ids.indexOf(uid) < 0) return;
+          if (ids.indexOf(uid) < 0) return;
           if (!m.attachStatus && Object.keys(attachmentsMapFor(m)).length > 0) return;
           m.delStatus = 1;
           deleted.push(uid);
@@ -343,10 +378,15 @@ module.exports = function createMailHandlers(api, C) {
       CSMailReadReq: function (ctx, body) {
         const s = store.get();
         const ids = Array.isArray(body && body.MailIds) ? body.MailIds.map(Number) : [];
+        if (!ids.length) {
+          const emptyOut = [C.build("SCMailReadResp", { RoleId: num(s.player && s.player.roleId), MailIds: [] }), mailListResp(s)];
+          notifyPush(emptyOut, s);
+          return emptyOut;
+        }
         const read = [];
         alive(s).forEach(function (m) {
           const uid = num(m.mailUid);
-          if (ids.length && ids.indexOf(uid) < 0) return;
+          if (ids.indexOf(uid) < 0) return;
           if (!m.readStatus) read.push(uid);
           m.readStatus = 1;
         });
@@ -411,11 +451,13 @@ module.exports = function createMailHandlers(api, C) {
           const m = mails(targetSt).find(function (x) { return num(x.mailUid) === uid && !x.delStatus; });
           if (!m) return;
           if (!m.shared && queryRoleId !== selfId && queryRoleId !== 0) return;
-          if (!m.complexLoadBase64 && m.shared) {
+          // 纯只读查询：不修改对端邮件对象，按需在本地生成分享数据。
+          const info = mailNxInfo(m);
+          if ((!info.ComplextLoadBytes || !info.ComplextLoadBytes.length) && m.shared) {
             const b64 = encodeBarrenRecord(targetSt);
-            if (b64) m.complexLoadBase64 = b64;
+            if (b64) info.ComplextLoadBytes = Buffer.from(b64, "base64");
           }
-          list.push(mailNxInfo(m));
+          list.push(info);
         });
         return [C.build("SCMailNxQueryOtherMail", { Mails: list, QueryRoleId: queryRoleId })];
       },

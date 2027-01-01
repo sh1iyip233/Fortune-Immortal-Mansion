@@ -30,6 +30,8 @@ function createTransfer(api, C) {
     if (!tr.invites || typeof tr.invites !== "object") tr.invites = {};
     if (!tr.applies || typeof tr.applies !== "object") tr.applies = {};
     if (!tr.transferred || typeof tr.transferred !== "object") tr.transferred = {};
+    if (!tr.cooldowns || typeof tr.cooldowns !== "object") tr.cooldowns = {};
+    if (!Array.isArray(tr.history)) tr.history = [];
     if (!tr.timeline || typeof tr.timeline !== "object") tr.timeline = null;
     return tr;
   }
@@ -157,6 +159,75 @@ function createTransfer(api, C) {
     const tr = transferWorld();
     const rec = tr.transferred[String(C.num(roleId))];
     return !!(rec && C.num(rec.periodId) === periodId());
+  }
+
+  function transferCooldownRemainMs(s) {
+    const tr = transferWorld();
+    const rid = C.roleIdOf(s);
+    const cd = tr.cooldowns[String(rid)] || null;
+    if (!cd) return 0;
+    const until = C.num(cd.untilMs);
+    const now = C.nowMs();
+    return until > now ? (until - now) : 0;
+  }
+
+  function inTransferCooldown(s) {
+    return transferCooldownRemainMs(s) > 0;
+  }
+
+  function leaveGuildSafely(ctx, s) {
+    if (!s || !s.guild || typeof s.guild !== "object") return { left: false, guildId: 0 };
+    const rid = C.roleIdOf(s);
+    const gid = C.num(s.guild.id);
+    const leaveTime = C.nowMs();
+    let left = false;
+    try {
+      const handlersMod = require("./handlers");
+      const ex = handlersMod && handlersMod.explicit;
+      if (ex && typeof ex.CSGuildMainInfoReq === "function") {
+        try { ex.CSGuildMainInfoReq(ctx || { log: function () {}, journal: function () {} }, {}); } catch (e) {}
+      }
+      const liveGuild = typeof api.guildById === "function" ? api.guildById(gid) : null;
+      const g = liveGuild || s.guild;
+      const members = (g && Array.isArray(g.members)) ? g.members : [];
+      const me = members.find(function (m) { return C.num(m && m.roleId) === rid; }) || null;
+      const others = members.filter(function (m) { return C.num(m && m.roleId) > 0 && C.num(m.roleId) !== rid; });
+      const isPres = (me && C.num(me.position) === 1) || C.num(g && g.presidentRoleId) === rid;
+      if (ex && typeof ex.CSGuildLeaveReq === "function") {
+        if (isPres && others.length > 0 && typeof ex.CSGuildTransferPresidentReq === "function") {
+          try { ex.CSGuildTransferPresidentReq(ctx || { log: function () {}, journal: function () {} }, { TargetPlayerId: C.num(others[0].roleId) }); } catch (e) {}
+        }
+        try {
+          ex.CSGuildLeaveReq(ctx || { log: function () {}, journal: function () {} }, {});
+        } catch (e) {}
+      }
+      if (!s.guild) {
+        left = true;
+      } else {
+        // 兜底：直接同步仙门成员列表，避免幽灵成员残留
+        const targetG = (typeof api.guildById === "function" ? api.guildById(gid) : null) || s.guild;
+        if (targetG && Array.isArray(targetG.members)) {
+          targetG.members = targetG.members.filter(function (m) { return C.num(m && m.roleId) !== rid; });
+          if (targetG.members.length && C.num(targetG.presidentRoleId) === rid) {
+            const nextPres = targetG.members.find(function (m) { return C.num(m.position) === 1; }) || targetG.members[0];
+            targetG.presidentRoleId = C.num(nextPres.roleId);
+            if (nextPres && typeof nextPres === "object") nextPres.position = 1;
+          }
+        }
+        s.lastLeaveGuildId = gid;
+        s.lastLeaveGuildTime = leaveTime;
+        s.guild = null;
+        left = true;
+      }
+    } catch (e) {
+      const targetG = s.guild;
+      if (targetG && Array.isArray(targetG.members)) {
+        targetG.members = targetG.members.filter(function (m) { return C.num(m && m.roleId) !== rid; });
+      }
+      s.guild = null;
+      left = true;
+    }
+    return { left: left, guildId: gid };
   }
 
   function hasTransferred(s) {
@@ -380,6 +451,7 @@ function createTransfer(api, C) {
       const targetSid = C.num(body && body.TargetServerId);
       if (!(targetSid > 0) || targetSid === mySid) return [errorResp(1, "目标服务器无效")];
       if (hasTransferred(s)) return [errorResp(3, "本期已迁移")];
+      if (inTransferCooldown(s)) return [errorResp(10, "迁服冷却中")];
       const condErr = checkTransferConditions(s, targetSid);
       if (condErr) return [condErr];
       const sv = ensureServerState(targetSid);
@@ -418,6 +490,7 @@ function createTransfer(api, C) {
       const inviteMap = tr.invites && tr.invites[String(targetSid)];
       const rec = inviteMap && inviteMap[String(rid)];
       if (!rec) return [errorResp(1, "邀请不存在")];
+      if (inTransferCooldown(s)) return [errorResp(10, "迁服冷却中")];
       if (rec.status !== "invited" && rec.status !== "joining") {
         return [errorResp(2, "邀请已失效")];
       }
@@ -475,6 +548,7 @@ function createTransfer(api, C) {
       const targetSid = C.num(body && body.TargetServerId);
       if (!(targetSid > 0) || targetSid === mySid) return [errorResp(1, "目标服务器无效")];
       if (hasTransferred(s)) return [errorResp(3, "本期已迁移")];
+      if (inTransferCooldown(s)) return [errorResp(10, "迁服冷却中")];
       const tr = transferWorld();
       const applyMap = ensureSlotMap(tr.applies, targetSid);
       const inviteMap = ensureSlotMap(tr.invites, targetSid);
@@ -493,23 +567,59 @@ function createTransfer(api, C) {
       }
       cost.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
       sv.leftHeadCount[headType] = C.num(sv.leftHeadCount[headType]) - 1;
-      if (applyRec) { applyRec.status = "joined"; applyRec.updateTimeMs = C.nowMs(); }
-      if (inviteRec) { inviteRec.status = "joined"; inviteRec.updateTimeMs = C.nowMs(); }
-      tr.transferred[String(rid)] = {
+      const now = C.nowMs();
+      const per = periodId();
+      if (applyRec) { applyRec.status = "joined"; applyRec.updateTimeMs = now; }
+      if (inviteRec) { inviteRec.status = "joined"; inviteRec.updateTimeMs = now; }
+
+      // 真实迁服：安全退出原仙门 -> 更新玩家服 ID -> 记录迁服历史与冷却
+      const oldGuildId = s.guild ? C.num(s.guild.id) : 0;
+      const leaveRes = leaveGuildSafely(ctx, s);
+      if (!s.player || typeof s.player !== "object") s.player = {};
+      s.player.serverId = targetSid;
+      s.player.migratedServerId = targetSid;
+      s.player.lastMigrateMs = now;
+      s.player.originServerId = C.num(s.player.originServerId, mySid) || mySid;
+
+      const cooldownDays = Math.max(1, C.num(generalConfigRow().migration_duration_days, 3) || 3);
+      const cooldownUntilMs = now + cooldownDays * 86400 * 1000;
+      const record = {
         roleId: rid,
         fromServerId: mySid,
         toServerId: targetSid,
         headCountType: headType,
-        periodId: periodId(),
-        timeMs: C.nowMs()
+        periodId: per,
+        timeMs: now,
+        leftGuildId: leaveRes.left ? leaveRes.guildId : 0
       };
+      tr.transferred[String(rid)] = record;
+      if (!Array.isArray(tr.history)) tr.history = [];
+      tr.history.push(record);
+      if (tr.history.length > 200) tr.history = tr.history.slice(-200);
+      tr.cooldowns[String(rid)] = {
+        untilMs: cooldownUntilMs,
+        fromServerId: mySid,
+        toServerId: targetSid,
+        periodId: per,
+        timeMs: now
+      };
+
       const cs = C.ensureCross(s, "transfer", function () { return { hasTransfered: false, periodId: 0, targetServerId: 0, timeMs: 0 }; });
       cs.hasTransfered = true;
-      cs.periodId = periodId();
+      cs.periodId = per;
+      cs.fromServerId = mySid;
       cs.targetServerId = targetSid;
-      cs.timeMs = C.nowMs();
-      if (!s.player) s.player = {};
-      s.player.migratedServerId = targetSid;
+      cs.serverId = targetSid;
+      cs.timeMs = now;
+      cs.cooldownUntilMs = cooldownUntilMs;
+      if (!Array.isArray(cs.history)) cs.history = [];
+      cs.history.push(record);
+      if (cs.history.length > 20) cs.history = cs.history.slice(-20);
+      s.migrateHistory = Array.isArray(s.migrateHistory) ? s.migrateHistory : [];
+      s.migrateHistory.push(record);
+      if (s.migrateHistory.length > 20) s.migrateHistory = s.migrateHistory.slice(-20);
+      if (typeof s.lastLeaveGuildId !== "number" && oldGuildId > 0 && !leaveRes.left) s.lastLeaveGuildId = oldGuildId;
+
       C.saveWorld();
       C.save(s);
       return [
@@ -519,11 +629,32 @@ function createTransfer(api, C) {
     }
   };
 
+  function loginPushes(s) {
+    const out = [];
+    try {
+      out.push(mainInfoResp(s));
+      out.push(C.buildResponse("SCSeasonServerTransferListForNormalResp", normalListObj(s)));
+      C.saveWorld();
+    } catch (e) {
+      console.warn("[cross_transfer] loginPushes failed:", e && e.message ? e.message : e);
+    }
+    return out;
+  }
+
   return {
     handlers: handlers,
     mainInfoObj: mainInfoObj,
+    loginPushes: loginPushes,
     responseNames: {
+      CSSeasonServerTransferMainInfoReq: "SCSeasonServerTransferMainInfoResp",
+      CSSeasonServerTransferListForPresidentReq: "SCSeasonServerTransferListForPresidentResp",
       CSSeasonServerTransferListNormalReq: "SCSeasonServerTransferListForNormalResp",
+      CSSeasonServerTransferSetConditionReq: "SCSeasonServerTransferMainInfoResp",
+      CSSeasonServerTransferDealApplyReq: "SCSeasonServerTransferListForPresidentResp",
+      CSSeasonServerTransferInviteReq: "SCSeasonServerTransferListForPresidentResp",
+      CSSeasonServerTransferSendApplyReq: "SCSeasonServerTransferListForNormalResp",
+      CSSeasonServerTransferAcceptInviteReq: "SCSeasonServerTransferListForNormalResp",
+      CSSeasonServerTransferRejectInviteReq: "SCSeasonServerTransferListForNormalResp",
       CSSeaonServerTransferConfirmReq: "SCSeaonServerTransferConfirmResp"
     }
   };

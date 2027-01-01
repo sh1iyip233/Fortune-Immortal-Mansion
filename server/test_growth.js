@@ -1088,6 +1088,238 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Loyalty.LoyaltyMilli > 0, "loyalty info");
   log("弟子信件/求助/好友/图鉴/忠诚度");
 
+  // ================= Batch B: 皮肤与博物馆 / 古宝图鉴 / 传承 / loginPushes =================
+  // ---- 皮肤与皮肤博物馆 ----
+  s.items["510002"] = 0;
+  s.items["510003"] = 1;
+  s.items["520001"] = 1;
+  r = call("CSSkinInfoReq", { RoleId: s.player.roleId });
+  assert(first(r).SkinStructList.length >= 1, "skin info includes default skins");
+  assert((first(r).SkinStructList || []).some(function (x) { return Number(x.CfgId) === 10001 && Number(x.Status) === 2; }), "default skin 10001 selected by default");
+  // 负向：无道具激活 10002 拒绝
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  assert(!(first(r).Delta && Number(first(r).Delta.CfgId) === 10002), "skin active without item must reject");
+  // 正向：消耗 510002 激活 10002
+  s.items["510002"] = 1;
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  assert(Number(first(r).Delta.CfgId) === 10002 && Number(first(r).Delta.Status) === 1 && (Number(s.items["510002"]) || 0) === 0, "skin active consumes item and sets actived");
+  assert(find(r, "SCItemListResp"), "skin active consumes item pushes SCItemListResp");
+  // 重复激活幂等不再扣道具
+  s.items["510002"] = 1;
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  assert(Number((s.items["510002"]) || 0) === 1, "already-owned skin active must not consume again");
+  // 非法 CfgId 拒绝
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 999999 });
+  assert((first(r).Delta || {}).CfgId === undefined, "invalid skin cfg active must reject");
+  // 佩戴 10002：同类型默认 10001 退回 Actived
+  r = call("CSSkinSelectReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  const selDeltas = first(r).DeltaList || [];
+  assert(selDeltas.some(function (d) { return Number(d.CfgId) === 10002 && Number(d.Status) === 2; }), "skin select sets selected delta");
+  assert(selDeltas.some(function (d) { return Number(d.CfgId) === 10001 && Number(d.Status) === 1; }), "skin select unselects default same-type skin");
+  // 未拥有佩戴拒绝
+  r = call("CSSkinSelectReq", { RoleId: s.player.roleId, CfgId: 10003 });
+  assert((first(r).DeltaList || []).length === 0, "skin select unowned must reject");
+  // 卸下与重复卸下
+  r = call("CSSkinUnSelectReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  assert((first(r).DeltaList || []).some(function (d) { return Number(d.CfgId) === 10002 && Number(d.Status) === 1; }), "skin unselect works");
+  r = call("CSSkinUnSelectReq", { RoleId: s.player.roleId, CfgId: 10002 });
+  assert((first(r).DeltaList || []).length === 0, "skin unselect non-selected rejects");
+  // 特效外观选择：需拥有且配置 effect_wear 非空，可切换
+  r = call("CSSkinEffectSelectReq", { CfgId: 10003 });
+  assert(!(first(r).EffectSkinIds || []).includes(10003), "effect select unowned must reject");
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 10003 });
+  assert(Number(first(r).Delta.CfgId) === 10003 && (Number(s.items["510003"]) || 0) === 0, "activate 10003 with 510003");
+  r = call("CSSkinEffectSelectReq", { CfgId: 10003 });
+  assert((first(r).EffectSkinIds || []).includes(10003), "effect select adds owned effect skin");
+  r = call("CSSkinEffectSelectReq", { CfgId: 10003 });
+  assert(!(first(r).EffectSkinIds || []).includes(10003), "effect select toggles off");
+  r = call("CSSkinEffectSelectReq", { CfgId: 10001 });
+  assert(!(first(r).EffectSkinIds || []).includes(10001), "effect select without effect_wear ignored");
+  // 点赞信息与去重
+  r = call("CSSkinLikeInfoReq", { CfgId: 20001 });
+  assert(Number(first(r).Info.CfgId) === 20001 && Number(first(r).Info.LikeCount) === 0 && first(r).Info.IsLiked === false, "skin like info initial");
+  r = call("CSSkinLikeReq", { CfgId: 20001 });
+  assert(Number(first(r).Info.LikeCount) === 1 && first(r).Info.IsLiked === true, "skin like increments once");
+  r = call("CSSkinLikeReq", { CfgId: 20001 });
+  assert(Number(first(r).Info.LikeCount) === 1, "skin like duplicate must not increment");
+  r = call("CSSkinLikeInfoReq", { CfgId: 20001 });
+  assert(Number(first(r).Info.LikeCount) === 1 && first(r).Info.IsLiked === true, "skin like info after like");
+  r = call("CSSkinLikeReq", { CfgId: 999999 });
+  assert(first(r).Info.IsLiked === false && Number(first(r).Info.LikeCount) === 0, "invalid skin like rejects");
+  // 博物馆与等级奖励/隐藏状态
+  r = call("CSSkinMuseumInfoReq", { RoleId: s.player.roleId });
+  let museum = first(r).Info;
+  assert(Number(museum.RoleId) === Number(s.player.roleId) && Array.isArray(museum.SkinIds), "museum info basic");
+  const scoreBefore = Number(museum.Score);
+  s.items["520001"] = 1;
+  r = call("CSSkinActiveReq", { RoleId: s.player.roleId, CfgId: 20001 });
+  assert(Number(first(r).Delta.CfgId) === 20001 && (Number(s.items["520001"]) || 0) === 0, "activate 20001 with 520001");
+  r = call("CSSkinMuseumInfoReq", { RoleId: s.player.roleId });
+  museum = first(r).Info;
+  assert(Number(museum.Score) >= scoreBefore + 1000 && museum.SkinIds.includes(20001), "museum score increases on badge hall skin");
+  // 负向：未达成等级奖励不可领
+  r = call("CSSkinMuseumLevelRewardClaimReq", { Level: 2 });
+  assert((first(r).Rewards || []).length === 0 && !(first(r).ClaimedRewardLevels || []).includes(2), "museum level 2 claim before score must reject");
+  // 注入高分配置皮肤、仙友皮肤与表情，推满 20000 分测试博物馆 2 级奖励
+  const skinSt = s.skinData || (s.skinData = {});
+  skinSt.owned = skinSt.owned || {};
+  [140002, 120002, 130002].forEach(function (sid) { skinSt.owned[String(sid)] = { status: 1, expireTime: -1 }; });
+  const f810 = s.fairies.find(function (f) { return Number(f.cfgId) === 81000; });
+  if (f810) { f810.skinIds = f810.skinIds || []; if (!f810.skinIds.includes(840902)) f810.skinIds.push(840902); }
+  s.items["1010001"] = 1;
+  r = call("CSSkinMuseumInfoReq", { RoleId: s.player.roleId });
+  museum = first(r).Info;
+  assert(Number(museum.Score) >= 21000 && Number(museum.Level) >= 2 && museum.FairySkinIds.includes(840902) && museum.EmojiIds.includes(201), "museum score/level/fairy/emoji computed");
+  assert(museum.Attrs && Number(museum.Attrs["32002"]) >= 300, "museum tier attrs computed");
+  const before41 = Number(s.items["41"]) || 0;
+  const before2Museum = Number(s.items["2"]) || 0;
+  r = call("CSSkinMuseumLevelRewardClaimReq", { Level: 2 });
+  assert((first(r).Rewards || []).length > 0 && (first(r).ClaimedRewardLevels || []).includes(2), "museum level 2 claim succeeds");
+  assert(Number(s.items["41"]) === before41 + 2 && Number(s.items["2"]) === before2Museum + 1000, "museum level 2 reward granted");
+  assert(find(r, "SCItemListResp"), "museum reward claim pushes SCItemListResp");
+  // 去重与非法等级
+  r = call("CSSkinMuseumLevelRewardClaimReq", { Level: 2 });
+  assert((first(r).Rewards || []).length === 0 && Number(s.items["41"]) === before41 + 2, "museum level 2 duplicate claim must reject");
+  r = call("CSSkinMuseumLevelRewardClaimReq", { Level: 999 });
+  assert((first(r).Rewards || []).length === 0, "museum invalid level claim must reject");
+  // 隐藏状态
+  r = call("CSSkinMuseumHideStatusQueryReq", {});
+  assert(Number(first(r).HideStatus) === 0, "museum hide status initial 0");
+  r = call("CSSkinMuseumHideStatusSetReq", { HideStatus: 1 });
+  assert(Number(first(r).HideStatus) === 1, "museum hide status set 1");
+  r = call("CSSkinMuseumHideStatusQueryReq", {});
+  assert(Number(first(r).HideStatus) === 1, "museum hide status persisted");
+  r = call("CSSkinMuseumHideStatusSetReq", { HideStatus: -5 });
+  assert(Number(first(r).HideStatus) === 1, "museum hide status invalid rejected");
+  r = call("CSSkinMuseumHideStatusSetReq", { HideStatus: 0 });
+  assert(Number(first(r).HideStatus) === 0, "museum hide status reset 0");
+  log("皮肤/激活/佩戴/特效/点赞/博物馆");
+
+  // ---- 古宝与古宝图鉴 ----
+  s.items["841001"] = 1000; s.items["841002"] = 1000; s.items["841003"] = 0;
+  s.items["842001"] = 0; s.items["800000"] = 10;
+  // 负向：碎片不足不可激活
+  s.items["841001"] = 0;
+  r = call("CSTreasureInitReq", { TreasureId: 821001 });
+  assert((first(r).Change || {}).Id === undefined, "treasure init insufficient debris must reject");
+  s.items["841001"] = 1000;
+  r = call("CSTreasureInitReq", { TreasureId: 821001 });
+  assert(Number(first(r).Change.Id) === 821001 && Number(first(r).Change.OldStarLv) === 0 && Number(first(r).Change.NewStarLv) === 1, "treasure init 821001 succeeds");
+  assert(Number(s.items["841001"]) === 970 && find(r, "SCItemListResp"), "treasure init consumes 841001x30");
+  // 重复激活拒绝
+  r = call("CSTreasureInitReq", { TreasureId: 821001 });
+  assert((first(r).Change || {}).Id === undefined && Number(s.items["841001"]) === 970, "duplicate treasure init must reject");
+  // 升星不足以拒绝，足够升星扣费
+  s.items["841001"] = 0;
+  r = call("CSTreasureUpgrade", { TreasureId: 821001, CurStarLvl: 1 });
+  assert((first(r).Change || {}).Id === undefined, "treasure star up insufficient must reject");
+  s.items["841001"] = 1000;
+  r = call("CSTreasureUpgrade", { TreasureId: 821001, CurStarLvl: 1 });
+  assert(Number(first(r).Change.Id) === 821001 && Number(first(r).Change.OldStarLv) === 1 && Number(first(r).Change.NewStarLv) === 2, "treasure upgrade 1->2");
+  assert(Number(s.items["841001"]) === 970, "treasure upgrade 1->2 consumes 841001x30");
+  // 打造路径：CurStarLvl = -1 初始化 821002
+  r = call("CSTreasureUpgrade", { TreasureId: 821002, CurStarLvl: -1 });
+  assert(Number(first(r).Change.Id) === 821002 && Number(first(r).Change.NewStarLv) === 1 && Number(s.items["841002"]) === 970, "treasure upgrade CurStarLvl=-1 crafts 821002");
+  // 一键升级：821003 激活并一键升至 5 星（消耗 30+30+60+120+180=420），并激活图鉴 201 到 lvl 1
+  s.items["841003"] = 500;
+  r = call("CSTreasureOneKeyUpgradeReq", { TreasureIds: [821003], BookIds: [201] });
+  const oneKeyTre = (first(r).TreasureChanges || []).find(function (c) { return Number(c.Id) === 821003; });
+  const oneKeyBook = (first(r).BookChanges || []).find(function (c) { return Number(c.BookId) === 201; });
+  assert(oneKeyTre && Number(oneKeyTre.OldStarLv) === 0 && Number(oneKeyTre.NewStarLv) === 5, "treasure one-key crafts & stars 821003 to 5");
+  assert(oneKeyBook && Number(oneKeyBook.OldBookLv) === 0 && Number(oneKeyBook.NewBookLv) === 1, "treasure one-key activates book 201 lvl 1");
+  assert(Number(s.items["841003"]) === 80, "treasure one-key consumes 420 debris for 5 stars, left=" + s.items["841003"]);
+  // 负向：图鉴 201 lvl 2 需每件 >=3 星，当前 821001=2、821002=1 不满足 -> 拒绝
+  r = call("CSTreasureBookLvUpReq", { BookId: 201 });
+  assert(Number((s.treasureData.books || {})["201"]) === 1, "treasure book 201 lvl2 must reject when stars < 3");
+  // 未达标的 book 202 初始化拒绝（无 821004..821006）
+  r = call("CSTreasureBookInitReq", { BookId: 202 });
+  assert(!(s.treasureData.books || {})["202"], "treasure book 202 init unmet must reject");
+  // 一键升星 821001/821002 到 5
+  s.items["841001"] = 1000; s.items["841002"] = 1000;
+  r = call("CSTreasureStarUpOneKey", { TreasureIds: [821001, 821002] });
+  const upChanges = first(r).Changes || [];
+  assert(upChanges.some(function (c) { return Number(c.Id) === 821001 && Number(c.NewStarLv) === 5; }) && upChanges.some(function (c) { return Number(c.Id) === 821002 && Number(c.NewStarLv) === 5; }), "treasure star-up one-key reaches 5 for 821001/821002");
+  // 图鉴 201 单步升到 lvl 2 再升到 lvl 3
+  r = call("CSTreasureBookLvUpReq", { BookId: 201 });
+  assert(Number(s.treasureData.books["201"]) === 2 && Number(first(r).BookId) === 201, "treasure book 201 lvl 1->2");
+  r = call("CSTreasureBookLvUpReq", { BookId: 201 });
+  assert(Number(s.treasureData.books["201"]) === 3, "treasure book 201 lvl 2->3");
+  // 已满级（book 201 仅 3 级）一键升级不变
+  r = call("CSTreasureBookLvUpOneKeyReq", { BookIds: [201] });
+  assert(find(r, "SCTreasureBookLvUpOneKeyResp") && Number(s.treasureData.books["201"]) === 3, "treasure book 201 max level unchanged");
+  // 万能古宝碎片兑换（822001 debris_convert=2 -> 2 万能换 1 碎片）
+  s.items["800000"] = 3;
+  r = call("CSTreasureRedeemDebrisReq", { TreasureId: 822001, DebrisNum: 2 });
+  assert(Number(s.items["800000"]) === 3 && !(Number(s.items["842001"]) > 0), "redeem debris insufficient universal must reject");
+  s.items["800000"] = 10;
+  r = call("CSTreasureRedeemDebrisReq", { TreasureId: 822001, DebrisNum: 2 });
+  assert(Number(s.items["800000"]) === 6 && Number(s.items["842001"]) === 2 && find(r, "SCItemListResp"), "redeem debris consumes 4 universal and grants 2x842001");
+  r = call("CSTreasureRedeemDebrisReq", { TreasureId: 822001, DebrisNum: 0 });
+  assert(Number(s.items["800000"]) === 6 && Number(s.items["842001"]) === 2, "redeem debris non-positive must reject");
+  log("古宝激活/升星/一键/兑换/图鉴");
+
+  // ---- 传承系统 ----
+  r = call("CSShowChuanChengReq", { IsShow: true });
+  assert(first(r).IsShow === true && s.chuanChengData && s.chuanChengData.isShow === true, "chuan cheng show true");
+  r = call("CSShowChuanChengReq", { IsShow: false });
+  assert(first(r).IsShow === false && s.chuanChengData.isShow === false, "chuan cheng show false");
+  // 非法 ID
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 999999 });
+  assert(Number(first(r).ChuanChengId) === 0 && Number(first(r).CombatPower) === 0, "chuan cheng invalid id rejects");
+  // 越级/初始行不可升级
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1401 });
+  assert(Number(first(r).ChuanChengId) !== 1401, "chuan cheng out-of-order target rejects");
+  // 材料不足拒绝
+  s.items["78"] = 0; s.items["79"] = 0; s.items["80"] = 0; s.items["110"] = 0;
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1302 });
+  assert(Number(first(r).ChuanChengId) === 1301 && Number(first(r).CombatPower) >= 40000, "chuan cheng insufficient cost rejects keeping 1301");
+  // 充足材料升级 1301->1302
+  s.items["78"] = 100000; s.items["79"] = 1000; s.items["80"] = 100; s.items["110"] = 50;
+  const cpBefore1302 = Number(first(r).CombatPower);
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1302 });
+  assert(Number(first(r).ChuanChengId) === 1302 && Number(first(r).CombatPower) > cpBefore1302 && Number(s.items["78"]) === 100000 - 3800 && Number(s.items["79"]) === 1000 - 40, "chuan cheng upgrade 1301->1302 consumes cost and boosts cp");
+  assert(find(r, "SCItemListResp"), "chuan cheng upgrade pushes SCItemListResp");
+  // 连续升级 1302->1303
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1303 });
+  assert(Number(first(r).ChuanChengId) === 1303 && Number(s.items["78"]) === 100000 - 3800 - 7000, "chuan cheng upgrade 1302->1303");
+  // 跳级到 1401 仍拒绝
+  r = call("CSChuanChengUpgradeReq", { ChuanChengId: 1401 });
+  assert(Number(first(r).ChuanChengId) === 1303, "chuan cheng skip-level 1401 must reject");
+  log("传承展示/升级/越级拒绝/扣材料");
+
+  // ---- growth_handlers.loginPushes ----
+  const createGrowthHandlers = require("./lib/growth_handlers");
+  const probeGrowth = createGrowthHandlers({
+    store: store,
+    config: config,
+    proto: proto,
+    fairyListObj: function(s) { return (s.fairies || []).map(function(f) { return { CfgId: Number(f.cfgId) || 0, Level: Number(f.level) || 1, Star: Number(f.star) || 0 }; }); },
+    playerCombatScore: function() { return 10000; },
+    fairyCfgById: function(id) { return config.table("character_tbfairy").find(function(x) { return Number(x.id) === Number(id); }) || null; },
+    itemListObj: function() { return []; },
+    itemListPush: function(s) { return { name: "SCItemListResp", obj: { RoleId: s && s.player ? s.player.roleId : 0, ItemList: [] } }; }
+  });
+  const pushes = probeGrowth.loginPushes(s, ctx);
+  assert(pushes.length >= 19, "loginPushes should push full growth state frames, got " + pushes.length);
+  const pushNames = pushes.map(function (x) { return x.name; });
+  ["SCFairyQuery","SCPetResp","SCPetPatrolResp","SCQuerySingleBuildingDuJieResp","SCBattleFormation","SCFightQueueQueryResp","SCSkinInfoResp","SCSkinMuseumInfoResp","SCSkinMuseumHideStatusQueryResp","SCTreasureListResp","SCShowChuanChengResp","SCZhiBaoBaseInfoResp"].forEach(function (nm) {
+    assert(pushNames.indexOf(nm) >= 0, "loginPushes missing " + nm);
+  });
+  pushes.forEach(function (frame) {
+    assert(!!proto.idByName(frame.name), "loginPushes invalid proto frame " + frame.name);
+    const buf = proto.encodeMessage(frame.name, frame.obj || {});
+    const back = proto.decodeMessage(frame.name, buf);
+    assert(back && typeof back === "object", "loginPushes frame encode/decode failed: " + frame.name);
+  });
+  // safePush catches errors with console.warn instead of throwing
+  const origWarn = console.warn;
+  let warnCount = 0;
+  console.warn = function () { warnCount += 1; };
+  let badPushes = null;
+  try { badPushes = probeGrowth.loginPushes(null, ctx); } finally { console.warn = origWarn; }
+  assert(Array.isArray(badPushes) && badPushes.length === 0 && warnCount > 0, "loginPushes should catch errors and console.warn");
+  log("loginPushes 全量登录帧与容错日志");
+
   // 所有目标子系统至少保存过一次
   try { store.save(); } catch (e) { console.log("  [warn] save failed: " + e.message); }
   console.log("\nALL GROWTH / PROGRESSION CHECKS PASSED (" + saveKey + ")");

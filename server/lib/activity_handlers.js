@@ -104,6 +104,17 @@ function createActivityHandlers(api) {
     return [];
   }
 
+  function rankRowsFor(activityId) {
+    for (let i = 0; i < modules.length; i++) {
+      const mod = modules[i];
+      if (mod && typeof mod.rankRows === "function") {
+        const rows = mod.rankRows(Number(activityId) || 0);
+        if (Array.isArray(rows) && rows.length) return rows;
+      }
+    }
+    return [];
+  }
+
   return {
     handlers: handlers,
     responseNames: responseNames,
@@ -111,7 +122,8 @@ function createActivityHandlers(api) {
     rewardFor: rewardFor,
     scoreFor: scoreFor,
     progressExtra: progressExtra,
-    grantIdsFor: grantIdsFor
+    grantIdsFor: grantIdsFor,
+    rankRowsFor: rankRowsFor
   };
 }
 
