@@ -153,12 +153,38 @@ function createTransfer(api, C) {
     });
   }
 
+  function hasTransferredRoleId(roleId) {
+    const tr = transferWorld();
+    const rec = tr.transferred[String(C.num(roleId))];
+    return !!(rec && C.num(rec.periodId) === periodId());
+  }
+
   function hasTransferred(s) {
     const tr = transferWorld();
     const rec = tr.transferred[String(C.roleIdOf(s))];
     if (rec && C.num(rec.periodId) === periodId()) return true;
     const cs = C.ensureCross(s, "transfer", function () { return { hasTransfered: false, periodId: 0, targetServerId: 0, timeMs: 0 }; });
     return !!cs.hasTransfered && C.num(cs.periodId) === periodId();
+  }
+
+  function checkTransferConditions(s, targetSid) {
+    const sv = ensureServerState(targetSid);
+    const power = Math.max(1, C.num(api.playerCombatScore ? api.playerCombatScore(s) : 1, 1));
+    if (C.num(sv.julingZhenLvLimit) > 0) {
+      const lv = typeof api.buildingLevel === "function" ? C.num(api.buildingLevel(s, 1001), 1) : 1;
+      if (lv < C.num(sv.julingZhenLvLimit)) return errorResp(4, "聚灵阵等级不足");
+    }
+    if (C.num(sv.powerLimit) > 0 && power < C.num(sv.powerLimit)) {
+      return errorResp(5, "战力不足");
+    }
+    return null;
+  }
+
+  function checkTransferQuota(s, targetSid) {
+    const sv = ensureServerState(targetSid);
+    const headType = headCountTypeForState(s, targetSid);
+    if (C.num(sv.leftHeadCount[headType]) <= 0) return errorResp(7, "目标服名额已满");
+    return null;
   }
 
   function mainInfoObj(s) {
@@ -292,6 +318,7 @@ function createTransfer(api, C) {
 
     CSSeasonServerTransferSetConditionReq: function (ctx, body) {
       const s = store.get();
+      if (!isPresident(s)) return [errorResp(403, "仅本服天尊可设置转服条件")];
       const mySid = C.serverIdOf(s);
       const sv = ensureServerState(mySid);
       sv.autoApprove = !!(body && body.AutoApprove);
@@ -303,13 +330,16 @@ function createTransfer(api, C) {
 
     CSSeasonServerTransferDealApplyReq: function (ctx, body) {
       const s = store.get();
+      if (!isPresident(s)) return [errorResp(403, "仅本服天尊可审批转服申请")];
       const mySid = C.serverIdOf(s);
       const tr = transferWorld();
       const targetRoleId = C.num(body && body.RoleId);
+      if (!(targetRoleId > 0)) return [errorResp(1, "目标角色无效")];
       const pass = !!(body && body.Pass);
-      const applyMap = ensureSlotMap(tr.applies, mySid);
-      const rec = applyMap[String(targetRoleId)];
+      const applyMap = tr.applies && tr.applies[String(mySid)];
+      const rec = applyMap && applyMap[String(targetRoleId)];
       if (!rec) return [errorResp(1, "申请不存在")];
+      if (rec.status === "joined") return [errorResp(2, "该申请已完成迁移")];
       rec.status = pass ? "joining" : "rejected";
       rec.rejected = !pass;
       rec.updateTimeMs = C.nowMs();
@@ -319,13 +349,16 @@ function createTransfer(api, C) {
 
     CSSeasonServerTransferInviteReq: function (ctx, body) {
       const s = store.get();
+      if (!isPresident(s)) return [errorResp(403, "仅本服天尊可发送转服邀请")];
       const mySid = C.serverIdOf(s);
       const tr = transferWorld();
       const targetRoleId = C.num(body && body.RoleId);
       if (!(targetRoleId > 0)) return [errorResp(1, "目标角色无效")];
       const targetEntry = C.realRoleEntry(targetRoleId);
-      const targetSid = targetEntry ? C.num(targetEntry.serverId, 1) : 1;
+      if (!targetEntry) return [errorResp(1, "目标角色不存在")];
+      const targetSid = C.num(targetEntry.serverId, 1) || 1;
       if (targetSid === mySid) return [errorResp(2, "不能邀请本服玩家")];
+      if (hasTransferredRoleId(targetRoleId)) return [errorResp(3, "对方本期已迁移")];
       const inviteMap = ensureSlotMap(tr.invites, mySid);
       let headType = 4;
       if (targetEntry && targetEntry.state) headType = headCountTypeForState(targetEntry.state, mySid);
@@ -347,15 +380,9 @@ function createTransfer(api, C) {
       const targetSid = C.num(body && body.TargetServerId);
       if (!(targetSid > 0) || targetSid === mySid) return [errorResp(1, "目标服务器无效")];
       if (hasTransferred(s)) return [errorResp(3, "本期已迁移")];
+      const condErr = checkTransferConditions(s, targetSid);
+      if (condErr) return [condErr];
       const sv = ensureServerState(targetSid);
-      const power = Math.max(1, C.num(api.playerCombatScore ? api.playerCombatScore(s) : 1, 1));
-      if (C.num(sv.julingZhenLvLimit) > 0) {
-        const lv = typeof api.buildingLevel === "function" ? C.num(api.buildingLevel(s, 1001), 1) : 1;
-        if (lv < C.num(sv.julingZhenLvLimit)) return [errorResp(4, "聚灵阵等级不足")];
-      }
-      if (C.num(sv.powerLimit) > 0 && power < C.num(sv.powerLimit)) {
-        return [errorResp(5, "战力不足")];
-      }
       const tr = transferWorld();
       const applyMap = ensureSlotMap(tr.applies, targetSid);
       const snap = roleSnapshot(s);
@@ -384,13 +411,27 @@ function createTransfer(api, C) {
       const rid = C.roleIdOf(s);
       const mySid = C.serverIdOf(s);
       const targetSid = C.num(body && body.TargetServerId);
-      const tr = transferWorld();
-      const inviteMap = ensureSlotMap(tr.invites, targetSid);
-      const rec = inviteMap[String(rid)];
-      if (!rec) return [errorResp(1, "邀请不存在")];
+      if (!(targetSid > 0)) return [errorResp(1, "目标服务器无效")];
       if (targetSid === mySid) return [errorResp(2, "无需迁移")];
+      if (hasTransferred(s)) return [errorResp(3, "本期已迁移")];
+      const tr = transferWorld();
+      const inviteMap = tr.invites && tr.invites[String(targetSid)];
+      const rec = inviteMap && inviteMap[String(rid)];
+      if (!rec) return [errorResp(1, "邀请不存在")];
+      if (rec.status !== "invited" && rec.status !== "joining") {
+        return [errorResp(2, "邀请已失效")];
+      }
+      const tl = ensureTimeline();
+      const now = C.nowMs();
+      if (now < C.num(tl.actTransferStartTimeMs) || now > C.num(tl.actEndTimeMs)) {
+        return [errorResp(9, "转服活动未开启或已结束")];
+      }
+      const condErr = checkTransferConditions(s, targetSid);
+      if (condErr) return [condErr];
+      const quotaErr = checkTransferQuota(s, targetSid);
+      if (quotaErr) return [quotaErr];
       rec.status = "joining";
-      rec.updateTimeMs = C.nowMs();
+      rec.updateTimeMs = now;
       const snap = roleSnapshot(s);
       const applyMap = ensureSlotMap(tr.applies, targetSid);
       applyMap[String(rid)] = {
@@ -401,7 +442,7 @@ function createTransfer(api, C) {
         headCountType: headCountTypeForState(s, targetSid),
         status: "joining",
         rejected: false,
-        updateTimeMs: C.nowMs()
+        updateTimeMs: now
       };
       C.saveWorld();
       return [normalResp(s)];
@@ -411,14 +452,15 @@ function createTransfer(api, C) {
       const s = store.get();
       const rid = C.roleIdOf(s);
       const targetSid = C.num(body && body.TargetServerId);
+      if (!(targetSid > 0)) return [normalResp(s)];
       const tr = transferWorld();
-      const inviteMap = ensureSlotMap(tr.invites, targetSid);
-      const rec = inviteMap[String(rid)];
+      const inviteMap = tr.invites && tr.invites[String(targetSid)];
+      const rec = inviteMap && inviteMap[String(rid)];
       if (rec) {
         rec.status = "rejected";
         rec.updateTimeMs = C.nowMs();
-        const applyMap = ensureSlotMap(tr.applies, targetSid);
-        if (applyMap[String(rid)] && applyMap[String(rid)].status !== "joined") {
+        const applyMap = tr.applies && tr.applies[String(targetSid)];
+        if (applyMap && applyMap[String(rid)] && applyMap[String(rid)].status !== "joined") {
           delete applyMap[String(rid)];
         }
         C.saveWorld();
@@ -440,6 +482,8 @@ function createTransfer(api, C) {
       const inviteRec = inviteMap[String(rid)] || null;
       const waiting = (applyRec && applyRec.status === "joining") || (inviteRec && inviteRec.status === "joining");
       if (!waiting) return [errorResp(6, "尚未通过审核")];
+      const condErr = checkTransferConditions(s, targetSid);
+      if (condErr) return [condErr];
       const sv = ensureServerState(targetSid);
       const headType = headCountTypeForState(s, targetSid);
       if (C.num(sv.leftHeadCount[headType]) <= 0) return [errorResp(7, "目标服名额已满")];

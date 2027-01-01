@@ -43,7 +43,15 @@ module.exports = function createCultivationHandlers(api, C) {
 
   function refreshTalentPoints(s, tree) {
     const pp = C.playerPath(s);
-    if (tree.points === undefined) tree.points = 0;
+    if (!tree.nodes || typeof tree.nodes !== "object") tree.nodes = {};
+    if (tree.points === undefined || tree.points === null || !Number.isFinite(Number(tree.points))) {
+      tree.points = num(pp.curTalentPoint, 0);
+    } else if (num(tree.points) === 0 && Object.keys(tree.nodes).length === 0 && num(pp.curTalentPoint, 0) > 0) {
+      // 旧存档 pathTree 初始 points=0，与 playerPath.curTalentPoint 同步，不额外白送点数。
+      tree.points = num(pp.curTalentPoint, 0);
+    } else {
+      tree.points = Math.max(0, num(tree.points));
+    }
     return tree;
   }
 
@@ -101,14 +109,14 @@ module.exports = function createCultivationHandlers(api, C) {
     const item = st.list.find(function (x) { return num(x.id) === num(sutraId); });
     if (!item) return null;
     const row = sutraRow(sutraId);
-    const debris = row ? num(row.debris) : 0;
-    const cost = nextSutraStarCost(row, item.starLvl);
-    if (debris > 0) {
-      // 碎片不足时也允许升级一次（本地体验优先）；有碎片则真实扣除。
-      if (C.hasItem(s, debris, cost)) C.consumeItem(s, debris, cost);
-      else C.consumeItem(s, debris, Math.min(num(s.items && s.items[String(debris)]), cost));
-    }
-    const old = num(item.starLvl, 1);
+    if (!row) return null;
+    const old = Math.max(1, num(item.starLvl, 1));
+    const maxLv = Math.max(1, num(row.lv_max, 5));
+    if (old >= maxLv) return null;
+    const debris = num(row.debris, 0);
+    const cost = nextSutraStarCost(row, old);
+    if (!(debris > 0) || !(cost > 0) || !C.hasItem(s, debris, cost)) return null;
+    if (!C.consumeItem(s, debris, cost)) return null;
     item.starLvl = old + 1;
     return { SutraId: num(sutraId), OldLevel: old, NewLevel: old + 1 };
   }
@@ -247,6 +255,29 @@ module.exports = function createCultivationHandlers(api, C) {
     return Math.max(1, Math.min(best, 5));
   }
 
+  function sendItemsToRole(targetRoleId, items) {
+    const rid = num(targetRoleId);
+    if (!(rid > 0)) return false;
+    const keys = store.listSaveKeys ? store.listSaveKeys() : [];
+    let foundKey = null;
+    for (let i = 0; i < keys.length; i++) {
+      const st = store.peekSave ? store.peekSave(keys[i]) : null;
+      if (st && st.player && num(st.player.roleId) === rid) { foundKey = keys[i]; break; }
+    }
+    if (!foundKey) return false;
+    const list = (Array.isArray(items) ? items : []).map(function (it) {
+      return { ItemId: num(it.ItemId), ItemNum: num(it.ItemNum) };
+    }).filter(function (it) { return it.ItemId > 0 && it.ItemNum > 0; });
+    if (!list.length) return false;
+    return store.runWithSave(foundKey, function () {
+      const st = store.get();
+      if (!st) return false;
+      C.grantItems(st, list);
+      store.save();
+      return true;
+    });
+  }
+
   return {
     pathInfoObj: pathInfoObj,
     talentTreeObj: talentTreeObj,
@@ -274,24 +305,36 @@ module.exports = function createCultivationHandlers(api, C) {
         const nodeId = num(body && body.NodeId);
         const tree = C.pathTree(s, pp.curPathId);
         refreshTalentPoints(s, tree);
-        let points = tree.points !== undefined ? num(tree.points) : num(pp.curTalentPoint);
-        // 新手/测试账号没有天赋点时自动补一点，保证加点功能可用。
-        if (points <= 0 && !Object.keys(tree.nodes).length) {
-          points = 1;
-          pp.maxTalentPoint = Math.max(num(pp.maxTalentPoint), 1);
-        }
-        if (nodeId > 0 && points > 0) {
-          const maxLv = 10;
+        let points = Math.max(0, num(tree.points));
+        const allRows = C.table("talent_tbtalent");
+        const rows = nodeId > 0 ? allRows.filter(function (r) {
+          return num(r.group) === nodeId || num(r.id) === nodeId;
+        }) : [];
+        if (nodeId > 0 && rows.length && points > 0) {
+          const maxLv = rows.reduce(function (m, r) { return Math.max(m, num(r.level, 1)); }, 1);
           const cur = num(tree.nodes[String(nodeId)]);
-          if (cur < maxLv) {
+          const nextRow = rows.find(function (r) { return num(r.level) === cur + 1; }) || null;
+          let prereqOk = !!nextRow;
+          if (nextRow) {
+            (Array.isArray(nextRow.unlock_talent) ? nextRow.unlock_talent : []).forEach(function (rawId) {
+              const pre = allRows.find(function (r) { return num(r.id) === num(rawId); });
+              if (!pre) return;
+              if (num(pre.group) === nodeId) {
+                if (cur < num(pre.level, 0)) prereqOk = false;
+              } else if (num(tree.nodes[String(num(pre.group))]) < num(pre.level, 0)) {
+                prereqOk = false;
+              }
+            });
+          }
+          if (cur < maxLv && prereqOk) {
             tree.nodes[String(nodeId)] = cur + 1;
             points -= 1;
+            tree.points = points;
+            pp.curTalentPoint = points;
+            pp.maxTalentPoint = Math.max(num(pp.maxTalentPoint), points);
+            store.save();
           }
         }
-        tree.points = points;
-        pp.curTalentPoint = points;
-        pp.maxTalentPoint = Math.max(num(pp.maxTalentPoint), num(pp.curTalentPoint));
-        store.save();
         return [
           { name: "SCPlayerPathTalentTreeResp", obj: talentTreeObj(s, pp.curPathId) },
           { name: "SCPlayerPathInfoResp", obj: { PathInfo: pathInfoObj(s) } }
@@ -303,16 +346,37 @@ module.exports = function createCultivationHandlers(api, C) {
         const pp = C.playerPath(s);
         const tree = C.pathTree(s, pp.curPathId);
         refreshTalentPoints(s, tree);
-        let used = 0;
-        Object.keys(tree.nodes).forEach(function (k) { used += num(tree.nodes[k]); });
+        const used = Object.keys(tree.nodes || {}).reduce(function (sum, k) { return sum + num(tree.nodes[k]); }, 0);
+        const retNoChange = function () {
+          return [
+            { name: "SCPlayerPathTalentTreeResp", obj: talentTreeObj(s, pp.curPathId) },
+            { name: "SCPlayerPathInfoResp", obj: { PathInfo: pathInfoObj(s) } }
+          ];
+        };
+        if (used <= 0) return retNoChange();
+        const nowSec = Math.floor(Date.now() / 1000);
+        if (num(pp.talentResetCdEndTimeSec) > nowSec) return retNoChange();
+        const constRows = C.table("constant_tbconstant");
+        const constRow = Array.isArray(constRows) ? (constRows[0] || {}) : (constRows || {});
+        const costItems = C.pairListToItems(constRow.major_remake_cost_item || constRow.majorRemakeCostItem || []);
+        if (!costItems.length || !costItems.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
+          return [
+            { name: "SCPlayerPathTalentTreeResp", obj: talentTreeObj(s, pp.curPathId) },
+            { name: "SCPlayerPathInfoResp", obj: { PathInfo: pathInfoObj(s) } },
+            C.api.itemListPush(s)
+          ];
+        }
+        costItems.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
         tree.nodes = {};
         tree.points = num(tree.points) + used;
-        pp.curTalentPoint = num(pp.curTalentPoint) + used;
-        pp.talentResetCdEndTimeSec = 0;
+        pp.curTalentPoint = num(tree.points);
+        const cdSec = Math.max(0, num(constRow.major_remake_cd_time, num(constRow.majorRemakeCdTime, 43200)));
+        pp.talentResetCdEndTimeSec = nowSec + cdSec;
         store.save();
         return [
           { name: "SCPlayerPathTalentTreeResp", obj: talentTreeObj(s, pp.curPathId) },
-          { name: "SCPlayerPathInfoResp", obj: { PathInfo: pathInfoObj(s) } }
+          { name: "SCPlayerPathInfoResp", obj: { PathInfo: pathInfoObj(s) } },
+          C.api.itemListPush(s)
         ];
       },
 
@@ -453,48 +517,69 @@ module.exports = function createCultivationHandlers(api, C) {
         const s = store.get();
         const target = num(body && body.TargetRoleId);
         const map = (body && body.PillId2Count) || {};
-        const consumed = C.consumeItemMap(s, map);
         const sent = {};
+        const payload = [];
         let total = 0;
         Object.keys(map).forEach(function (k) {
-          const n = num(map[k]);
-          if (n > 0) { sent[num(k)] = (sent[num(k)] || 0) + n; total += n; }
+          const n = Math.floor(num(map[k]));
+          const id = num(k);
+          if (id > 0 && n > 0) {
+            sent[id] = (sent[id] || 0) + n;
+            payload.push({ ItemId: id, ItemNum: n });
+            total += n;
+          }
         });
-        if (target > 0 && total > 0 && consumed.ok) {
-          C.playerPath(s).sendPillCount = num(C.playerPath(s).sendPillCount) + total;
-          store.save();
-        } else if (total > 0 && !consumed.ok) {
-          Object.keys(sent).forEach(function (k) { delete sent[k]; });
-          total = 0;
+        if (!(target > 0) || target === num(s.player.roleId) || !payload.length || !payload.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
+          return [{ name: "SCPlayerPathSendPillResp", obj: { SendPillCount: 0, PillId2Count: {}, TargetRoleId: target } }];
         }
-        return [{
-          name: "SCPlayerPathSendPillResp",
-          obj: { SendPillCount: total, PillId2Count: sent, TargetRoleId: target }
-        }];
+        if (!sendItemsToRole(target, payload)) {
+          return [{ name: "SCPlayerPathSendPillResp", obj: { SendPillCount: 0, PillId2Count: {}, TargetRoleId: target } }];
+        }
+        payload.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+        C.playerPath(s).sendPillCount = num(C.playerPath(s).sendPillCount) + total;
+        store.save();
+        return [
+          { name: "SCPlayerPathSendPillResp", obj: { SendPillCount: total, PillId2Count: sent, TargetRoleId: target } },
+          api.itemListPush(s)
+        ];
       },
 
       CSPlayerPathSendPillBySkillReq: function (ctx, body) {
         const s = store.get();
         const itemId = num(body && body.PillItemId);
-        const targets = Array.isArray(body && body.TargetRoleId) ? body.TargetRoleId.map(num).filter(function (n) { return n > 0; }) : [];
+        const selfId = num(s.player.roleId);
+        const targets = Array.isArray(body && body.TargetRoleId)
+          ? body.TargetRoleId.map(num).filter(function (n) { return n > 0 && n !== selfId; })
+          : [];
         let count = 0;
+        const deliveredTargets = [];
         if (itemId > 0 && targets.length) {
           const have = num(s.items && s.items[String(itemId)]);
-          count = Math.min(have, targets.length);
+          const maxSend = Math.min(have, targets.length);
+          for (let i = 0; i < targets.length && count < maxSend; i++) {
+            const tid = targets[i];
+            if (deliveredTargets.indexOf(tid) >= 0) continue;
+            if (sendItemsToRole(tid, [{ ItemId: itemId, ItemNum: 1 }])) {
+              count += 1;
+              deliveredTargets.push(tid);
+            }
+          }
           if (count > 0) {
             C.consumeItem(s, itemId, count);
             C.playerPath(s).sendPillCount = num(C.playerPath(s).sendPillCount) + count;
             store.save();
           }
         }
-        return [{
+        const out = [{
           name: "SCPlayerPathSendPillBySkillResp",
           obj: {
             SendPillCount: count,
             PillId2Count: count > 0 ? (function () { const o = {}; o[itemId] = count; return o; })() : {},
-            TargetRoleId: targets.slice(0, count)
+            TargetRoleId: deliveredTargets
           }
         }];
+        if (count > 0) C.pushItems(s, out);
+        return out;
       },
 
       // ================= 神通 =================
@@ -505,11 +590,17 @@ module.exports = function createCultivationHandlers(api, C) {
           const st = api.ensureShentong(s);
           if (!st.list.some(function (x) { return num(x.shenTongId) === id; })) {
             const row = shenTongRows().find(function (r) { return num(r.id) === id; });
-            const debris = row ? num(row.debris_id) : 0;
-            const need = row ? num(row.debris_num, 10) : 0;
-            if (debris > 0 && need > 0 && C.hasItem(s, debris, need)) C.consumeItem(s, debris, need);
-            st.list.push({ shenTongId: id, level: 1 });
-            store.save();
+            if (row) {
+              const debris = num(row.debris_id);
+              const need = Math.max(0, num(row.debris_num, 10));
+              const costOk = debris > 0 && need > 0
+                ? (C.hasItem(s, debris, need) && C.consumeItem(s, debris, need))
+                : (debris <= 0 || need <= 0);
+              if (costOk) {
+                st.list.push({ shenTongId: id, level: 1 });
+                store.save();
+              }
+            }
           }
         }
         const st = api.ensureShentong(s);
@@ -531,12 +622,12 @@ module.exports = function createCultivationHandlers(api, C) {
           const next = rows.find(function (r) { return num(r.level) === cur + 1; })
             || rows.find(function (r) { return num(r.level) > cur; });
           if (next) {
-            const costs = C.pairListToItems(next.cost);
-            costs.forEach(function (c) {
-              if (C.hasItem(s, c.ItemId, c.ItemNum)) C.consumeItem(s, c.ItemId, c.ItemNum);
-            });
-            item.level = num(next.level, cur + 1);
-            store.save();
+            const costs = C.pairListToItems(next.cost || []);
+            if (costs.length && costs.every(function (c) { return C.hasItem(s, c.ItemId, c.ItemNum); })) {
+              costs.forEach(function (c) { C.consumeItem(s, c.ItemId, c.ItemNum); });
+              item.level = num(next.level, cur + 1);
+              store.save();
+            }
           }
         }
         return [
@@ -631,16 +722,29 @@ module.exports = function createCultivationHandlers(api, C) {
       CSSutraBookUpgradeReq: function (ctx, body) {
         const s = store.get();
         const st = C.sutraState(s);
-        const bookId = num(body && body.BookId) || 1;
+        const bookId = num(body && body.BookId) || 201;
         let book = st.books.find(function (b) { return num(b.bookId) === bookId; });
-        const nextLvl = Math.max(1, num(body && body.Nextlvl) || (book ? num(book.lvl, 1) + 1 : 1));
-        if (!book) {
-          book = { bookId: bookId, lvl: nextLvl };
-          st.books.push(book);
-        } else {
-          book.lvl = nextLvl;
+        const curLvl = book ? Math.max(1, num(book.lvl, 1)) : 0;
+        const nextLvl = curLvl + 1;
+        const targetRow = C.table("treasure_tbtreasurebook").find(function (r) {
+          return num(r.book_id) === bookId && num(r.book_lv) === nextLvl;
+        }) || null;
+        if (targetRow) {
+          const reqIds = Array.isArray(targetRow.treasure) ? targetRow.treasure.map(num) : [];
+          const starSum = st.list.reduce(function (sum, x) {
+            if (reqIds.indexOf(num(x.id)) >= 0) return sum + Math.max(0, num(x.starLvl, 1));
+            return sum;
+          }, 0);
+          if (starSum >= num(targetRow.num_min, 0)) {
+            if (!book) {
+              book = { bookId: bookId, lvl: nextLvl };
+              st.books.push(book);
+            } else {
+              book.lvl = nextLvl;
+            }
+            store.save();
+          }
         }
-        store.save();
         return [
           { name: "SCSutraBookUpdateResp", obj: { RoleId: s.player.roleId, Books: st.books.map(function (b) { return { BookId: num(b.bookId), Lvl: num(b.lvl, 1) }; }) } },
           { name: "SCRoleSutraListResp", obj: sutraListObj(s) }
@@ -653,9 +757,26 @@ module.exports = function createCultivationHandlers(api, C) {
         const lotteryId = num(body && body.LotteryId) || 1;
         const multi = !!(body && body.Multi);
         const cnt = multi ? 10 : 1;
-        // 优先消耗抽卡券/灵玉，资源不足时仍允许一次抽取以保证流程可玩。
-        if (C.hasItem(s, 70, cnt)) C.consumeItem(s, 70, cnt);
-        else if (C.hasItem(s, 2, 100 * cnt)) C.consumeItem(s, 2, 100 * cnt);
+        // 优先消耗配置抽卡材料/抽卡券/灵玉，材料不足时拒绝抽奖。
+        const constRows = C.table("constant_tbconstant");
+        const constRow = Array.isArray(constRows) ? (constRows[0] || {}) : (constRows || {});
+        const cfgCost = C.pairListToItems(cnt >= 10 ? (constRow.sutra_lottery_10_consume || []) : (constRow.sutra_lottery_1_cosume || []));
+        const canPayCfg = cfgCost.length && cfgCost.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); });
+        const canPay70 = C.hasItem(s, 70, cnt);
+        const canPay2 = C.hasItem(s, 2, 100 * cnt);
+        if (canPayCfg) {
+          cfgCost.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+        } else if (canPay70) {
+          C.consumeItem(s, 70, cnt);
+        } else if (canPay2) {
+          C.consumeItem(s, 2, 100 * cnt);
+        } else {
+          return [
+            { name: "SCSutraLotteryResp", obj: { RoleId: s.player.roleId, RewardIds: [], Items: [] } },
+            { name: "SCRoleSutraListResp", obj: sutraListObj(s) },
+            C.api.itemListPush(s)
+          ];
+        }
         const pool = C.table("treasure_tbtreasure").filter(function (r) { return num(r.id) > 0; });
         const rewardIds = [];
         const items = [];
@@ -686,10 +807,12 @@ module.exports = function createCultivationHandlers(api, C) {
         st.lotteryInfo.totalCount = num(st.lotteryInfo.totalCount) + cnt;
         st.lotteryInfo.levelCount = num(st.lotteryInfo.levelCount) + cnt;
         store.save();
-        return [
+        const out = [
           { name: "SCSutraLotteryResp", obj: { RoleId: s.player.roleId, RewardIds: rewardIds, Items: items } },
           { name: "SCRoleSutraListResp", obj: sutraListObj(s) }
         ];
+        if (items.length) C.pushItems(s, out);
+        return out;
       },
 
       CSSetSutraSlotReq: function (ctx, body) {

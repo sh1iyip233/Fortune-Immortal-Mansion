@@ -27,6 +27,24 @@ function createGuildManage(api, C) {
     if (!me) return false;
     return Number(me.position) === 1 || Number(g.presidentRoleId) === roleIdOf(s);
   }
+  function canManage(g, s) {
+    if (isLeader(g, s)) return true;
+    const me = meOf(g, s);
+    if (!me) return false;
+    const pos = Number(me.position) || 0;
+    return pos >= 5 && pos <= 11;
+  }
+  function validSectIds() {
+    const rows = C.table("guild_force_tbsect");
+    const ids = rows.map(function (r) { return Number(r.id); }).filter(function (n) { return n >= 0; });
+    return ids.length ? ids : [0, 1, 2, 3, 4];
+  }
+  function validBannerColor(sect) {
+    const rows = C.table("guild_banner_color_tbguildbannercolor");
+    const ids = rows.map(function (r) { return Number(r.id); }).filter(function (n) { return n > 0; });
+    const max = ids.length ? Math.max.apply(null, ids) : 4;
+    return ((Math.max(0, Number(sect) || 1) - 1) % Math.max(1, max)) + 1;
+  }
 
   function ensureManage(g) {
     if (!g) return null;
@@ -409,10 +427,12 @@ function createGuildManage(api, C) {
       const g = C.ensureGuild(s);
       const sect = Number(body && body.GuildSect) || 0;
       if (!g) return [{ name: "SCGuildSetInitialSectResp", obj: { GuildSect: 0, GuildBannerColor: 0 } }];
-      if (sect > 0) {
+      const valid = validSectIds().indexOf(sect) >= 0;
+      const alreadySet = Number(g.sect || g.sectId) > 0;
+      if (sect > 0 && valid && !alreadySet && canManage(g, s)) {
         g.sect = sect;
         g.sectId = sect;
-        if (!Number(g.bannerColor)) g.bannerColor = ((sect - 1) % 5) + 1;
+        if (!Number(g.bannerColor)) g.bannerColor = validBannerColor(sect);
         saveAll();
       }
       return [{
@@ -425,7 +445,7 @@ function createGuildManage(api, C) {
       const s = store.get();
       const g = C.ensureGuild(s);
       const sect = Number(body && body.GuildSect) || 0;
-      if (!g || !isLeader(g, s) || !(sect > 0)) {
+      if (!g || !isLeader(g, s) || !(sect > 0) || validSectIds().indexOf(sect) < 0) {
         return [{ name: "SCGuildChangeSectResp", obj: { Result: 1 } }];
       }
       g.sect = sect;
@@ -582,8 +602,17 @@ function createGuildManage(api, C) {
       const s = store.get();
       const g = C.ensureGuild(s);
       const target = Number(body && body.TargetRoleId) || 0;
-      if (!g || !(target > 0) || target === roleIdOf(s) || membersOf(g, s).some(function (m) { return Number(m.roleId) === target; })) {
+      if (!g || !canManage(g, s) || !(target > 0) || target === roleIdOf(s) || membersOf(g, s).some(function (m) { return Number(m.roleId) === target; })) {
         return [{ name: "SCGuildInvitePlayerResp", obj: { Result: 1, TargetRoleId: target } }];
+      }
+      if (typeof api.offlinePlayerInfo === "function") {
+        const info = api.offlinePlayerInfo(target);
+        if (!info || !info.state || !info.state.player) {
+          return [{ name: "SCGuildInvitePlayerResp", obj: { Result: 1, TargetRoleId: target } }];
+        }
+        if (info.state.guild && Number(info.state.guild.id) !== Number(g.id)) {
+          return [{ name: "SCGuildInvitePlayerResp", obj: { Result: 1, TargetRoleId: target } }];
+        }
       }
       ensureManage(g);
       g.invites[String(target)] = {
@@ -622,22 +651,29 @@ function createGuildManage(api, C) {
       const g = gid > 0 && typeof api.guildById === "function" ? api.guildById(gid) : null;
       if (!g) return [{ name: "SCGuildAcceptInviteResp", obj: { Result: 2 } }];
       if (typeof api.guildState === "function") api.guildState({ player: s.player, guild: g });
+      ensureManage(g);
+      const roleId = roleIdOf(s);
+      const inv = g.invites[String(roleId)];
+      const stInv = s.guildInvite && Number(s.guildInvite.guildId) === Number(g.id) ? s.guildInvite : null;
+      if (!inv && !stInv) {
+        return [{ name: "SCGuildAcceptInviteResp", obj: { Result: 2 } }];
+      }
       const maxRow = api.config.guildLevelRow(Math.max(0, (Number(g.level) || 1) - 1)) || {};
       const maxMember = Number(maxRow.member) || 50;
-      if (membersOf(g, s).length >= maxMember && !g.invites[String(roleIdOf(s))]) {
+      // 接受邀请必须同样受仙门人数上限限制，不允许凭邀请绕过满员校验。
+      if (membersOf(g, s).length >= maxMember) {
         return [{ name: "SCGuildAcceptInviteResp", obj: { Result: 3 } }];
       }
-      ensureManage(g);
-      if (!membersOf(g, s).some(function (m) { return Number(m.roleId) === roleIdOf(s); })) {
+      if (!membersOf(g, s).some(function (m) { return Number(m.roleId) === roleId; })) {
         membersOf(g, s).push({
-          roleId: roleIdOf(s), position: 12, joinTimestamp: Date.now(),
+          roleId: roleId, position: 12, joinTimestamp: Date.now(),
           name: (s.player && s.player.name) || "道友",
           professionId: s.player && s.player.professionId,
           sex: s.player && s.player.sex,
           battleScore: api.playerCombatScore ? api.playerCombatScore(s) : 1
         });
       }
-      delete g.invites[String(roleIdOf(s))];
+      delete g.invites[String(roleId)];
       s.guild = g;
       s.guildApply = null;
       s.guildInvite = null;
@@ -666,7 +702,7 @@ function createGuildManage(api, C) {
       }
       ensureManage(g);
       const applies = typeof api.guildApplyList === "function" ? api.guildApplyList(s) : (g.applies || []);
-      if (!isLeader(g, s)) {
+      if (!canManage(g, s)) {
         return [{
           name: "SCGuildHandleApplyPlayerBatchResp",
           obj: { Result: 1, ApplyInfos: (g.applies || []).map(function (a) { return api.guildApplyInfoObj ? api.guildApplyInfoObj(s, a) : {}; }) }
@@ -674,8 +710,16 @@ function createGuildManage(api, C) {
       }
       const maxRow = api.config.guildLevelRow(Math.max(0, (Number(g.level) || 1) - 1)) || {};
       const maxMember = Number(maxRow.member) || 50;
-      const pending = (g.applies || []).slice();
+      const pending = (Array.isArray(applies) ? applies : (g.applies || [])).slice();
       if (!accept) {
+        pending.forEach(function (a) {
+          const rid = Number(a && a.roleId) || 0;
+          if (rid > 0 && typeof api.applyToOtherPlayer === "function") {
+            api.applyToOtherPlayer(rid, function (st) {
+              if (st.guildApply && (!st.guildApply.guildId || Number(st.guildApply.guildId) === Number(g.id))) st.guildApply = null;
+            });
+          }
+        });
         g.applies = [];
       } else {
         g.applies = [];
@@ -691,7 +735,7 @@ function createGuildManage(api, C) {
               name: a.name, professionId: a.professionId, sex: a.sex, battleScore: a.battleScore
             });
           }
-          if (a.userId > 0 && typeof api.applyToOtherPlayer === "function") {
+          if (rid > 0 && typeof api.applyToOtherPlayer === "function") {
             api.applyToOtherPlayer(rid, function (st) { st.guild = g; st.guildApply = null; });
           }
           if (typeof api.guildLogPush === "function") api.guildLogPush(g, s, 10, a.name || "道友", "加入");
@@ -750,10 +794,11 @@ function createGuildManage(api, C) {
         const rid = Number(st.player.roleId) || 0;
         if (!rid || rid === selfId || memberIds.has(rid)) return;
         if (list.some(function (x) { return Number(x.RoleId) === rid; })) return;
+        const combat = api.playerCombatScore ? api.playerCombatScore(st) : (Number(st.player && st.player.combat) || 1);
         list.push({
           RoleId: rid,
           InviteTimestamp: 0,
-          BattleScore: st.player.combatScore || 1,
+          BattleScore: Math.max(1, Number(combat) || 1),
           Name: st.player.name || "道友",
           Icon: "",
           LastUpdateTime: Date.now(),

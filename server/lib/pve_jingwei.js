@@ -130,14 +130,24 @@ module.exports = function createJingweiHandlers(api, C) {
         const st = jingweiState(s);
         const cfg = jingweiCfg(st) || {};
         const b = body || {};
-        const itemId = num(b.ItemId, num(cfg.zhaohuan_item, 88)) || num(cfg.zhaohuan_item, 88);
-        C.consumeItem(s, itemId, 1);
+        const cfgItemId = num(cfg.zhaohuan_item, 88) || 88;
+        const reqItemId = num(b.ItemId);
+        const rejectResp = [{ name: "SCGenJingweiNodeResp", obj: { point: { X: 0, Y: 0, Vwid: 0 } } }];
+        if (!(cfgItemId > 0)) return rejectResp;
+        if (reqItemId > 0 && reqItemId !== cfgItemId) return rejectResp;
+        if (reqItemId > 0) {
+          const itemRows = C.table("item_tbitems");
+          if (itemRows.length && !itemRows.some(function (r) { return num(r.id) === reqItemId; })) {
+            return rejectResp;
+          }
+        }
+        if (!C.consumeItem(s, cfgItemId, 1)) return rejectResp;
         st.summonItemReceiveCount = num(st.summonItemReceiveCount) + 1;
         const nowSec = Math.floor(C.now() / 1000);
         const idx = st.monsters.length;
         const point = { X: 18 + (idx % 8), Y: 18 + Math.floor(idx / 8), Vwid: num(s.player.roleId) };
         st.monsters.push({
-          CfgId: num(b.ItemId && num(cfg.zhaohuan_boss) === 0 ? b.ItemId : num(cfg.zhaohuan_boss, 30001), 30001),
+          CfgId: num(cfg.zhaohuan_boss, 30001) || 30001,
           Point: point,
           EndTimeSec: nowSec + 3600
         });
@@ -149,26 +159,39 @@ module.exports = function createJingweiHandlers(api, C) {
       CSGetJingweiProcessRewardReq: function (ctx, body) {
         const s = store.get();
         const st = jingweiState(s);
-        const cfg = jingweiCfg(st) || {};
         const b = body || {};
         const rows = C.table("jingwei_tbjingweireward");
-        let rewardId = num(b.RewardId);
-        let row = rows.find(function (r) { return num(r.key) === rewardId || num(r.reward_lv) === rewardId; }) || null;
-        let actualId = rewardId;
-        if (!row) {
-          row = rows.find(function (r) { return st.processRewardIds.indexOf(num(r.key)) < 0; }) || rows[0] || null;
-          if (row) actualId = num(row.key);
-        }
+        const reqRewardId = num(b.RewardId);
         const out = [];
         let items = [];
-        if (row && st.processRewardIds.indexOf(actualId) < 0 && num(row.reward_lv) <= Math.max(1, num(st.historyAttackCount) + 1)) {
-          items = C.grantItems(s, row.reward);
-          st.processRewardIds.push(actualId);
-          st.rewardIdList.push(actualId);
-          st.itemReceiveCount = num(st.itemReceiveCount) + 1;
+        // 需要存在有效召唤怪物才能攻击/结算，防止无限空刷攻击数与奖励
+        if (st.monsters.length > 0) {
+          let row = null;
+          if (reqRewardId > 0) {
+            row = rows.find(function (r) { return num(r.key) === reqRewardId; }) ||
+              rows.find(function (r) { return num(r.reward_lv) === reqRewardId; }) || null;
+          }
+          st.monsters.shift();
+          st.historyAttackCount = num(st.historyAttackCount) + 1;
+          st.todayRallyCount = num(st.todayRallyCount) + 1;
+          if (!row && reqRewardId <= 0) {
+            row = rows.filter(function (r) {
+              return st.processRewardIds.indexOf(num(r.key)) < 0 && num(r.reward_lv) <= num(st.historyAttackCount);
+            }).sort(function (a, b) { return num(a.reward_lv) - num(b.reward_lv); })[0] || null;
+          }
+          if (row) {
+            const actualId = num(row.key);
+            if (st.processRewardIds.indexOf(actualId) < 0 &&
+                num(row.reward_lv) <= num(st.historyAttackCount)) {
+              items = C.grantItems(s, row.reward);
+              st.processRewardIds.push(actualId);
+              st.rewardIdList.push(actualId);
+              st.itemReceiveCount = num(st.itemReceiveCount) + 1;
+            }
+          }
+          if (items.length) C.pushItems(s, out);
+          C.save(s);
         }
-        if (items.length) C.pushItems(s, out);
-        C.save(s);
         out.unshift({
           name: "SCGetJingweiProcessRewardResp",
           obj: { Items: items, RewardIdList: st.rewardIdList.map(num) }
@@ -213,24 +236,27 @@ module.exports = function createJingweiHandlers(api, C) {
         const st = meteoState(s);
         const b = body || {};
         const rows = C.table("meteo_tbmeteosinglereward");
-        let rewardId = num(b.RewardId);
-        let row = rows.find(function (r) { return num(r.id) === rewardId; }) || null;
-        if (!row) {
-          row = rows.find(function (r) {
-            return st.gainedRewardIds.indexOf(num(r.id)) < 0 && num(r.point_need) <= Math.max(num(st.totalScore), 0);
-          }) || rows.find(function (r) { return st.gainedRewardIds.indexOf(num(r.id)) < 0; }) || rows[0] || null;
+        const reqId = num(b.RewardId);
+        const totalScore = Math.max(0, num(st.totalScore));
+        let row = null;
+        if (reqId > 0) {
+          row = rows.find(function (r) { return num(r.id) === reqId; }) || null;
+        } else {
+          row = rows.filter(function (r) {
+            return st.gainedRewardIds.indexOf(num(r.id)) < 0 && num(r.point_need) <= totalScore;
+          }).sort(function (a, b) { return num(a.point_need) - num(b.point_need); })[0] || null;
         }
         const out = [];
         let rewards = [];
         if (row) {
-          rewardId = num(row.id);
-          if (st.gainedRewardIds.indexOf(rewardId) < 0) {
+          const rid = num(row.id);
+          if (st.gainedRewardIds.indexOf(rid) < 0 && totalScore >= num(row.point_need)) {
             rewards = C.grantItems(s, row.point_reward);
-            st.gainedRewardIds.push(rewardId);
+            st.gainedRewardIds.push(rid);
             if (rewards.length) C.pushItems(s, out);
+            C.save(s);
           }
         }
-        C.save(s);
         out.unshift({
           name: "SCMeteoGetSelfRewardResp",
           obj: { Result: rewards.length ? 1 : 0, Rewards: rewards, GainedRewardIds: st.gainedRewardIds.map(num) }
@@ -355,24 +381,35 @@ module.exports = function createJingweiHandlers(api, C) {
         const s = store.get();
         const st = mingxiaoState(s);
         const b = body || {};
+        if (num(b.ActId) > 0) st.actId = num(b.ActId);
         const rows = C.table("world_invader_tbinvaderhunt");
         const requested = Array.isArray(b.RewardIdList) ? b.RewardIdList.map(num).filter(function (n) { return n > 0; }) : [];
-        const ids = requested.length ? requested : rows.map(function (r) { return num(r.reward_id || r.id); });
+        const ids = requested.length ? requested : rows.map(function (r) { return num(r.reward_id || r.id); }).filter(function (n) { return n > 0; });
         const rewarded = [];
         const rewards = [];
+        const huntCount = num(st.weekHuntCount);
         ids.forEach(function (rid) {
-          if (st.actRewarded.indexOf(rid) >= 0) return;
-          const row = rows.find(function (r) { return num(r.reward_id) === rid || num(r.id) === rid; }) || rows[Math.max(0, (rid - 1) % Math.max(1, rows.length))];
+          // 精确匹配档位，禁止取模兑底发奖
+          const row = rows.find(function (r) {
+            return num(r.reward_id) === rid || num(r.id) === rid;
+          }) || null;
           if (!row) return;
+          const canonicalId = num(row.reward_id) || num(row.id);
+          if (st.actRewarded.indexOf(canonicalId) >= 0) return;
+          // 校验真实狩猎积分/次数门槛
+          if (huntCount < num(row.hunt_count)) return;
           const granted = C.grantItems(s, row.reward_config);
+          if (!granted.length) return;
           granted.forEach(function (it) { rewards.push(it); });
-          st.actRewarded.push(rid);
-          if (st.rewardedIdList.indexOf(rid) < 0) st.rewardedIdList.push(rid);
-          rewarded.push(rid);
+          st.actRewarded.push(canonicalId);
+          if (st.rewardedIdList.indexOf(canonicalId) < 0) st.rewardedIdList.push(canonicalId);
+          rewarded.push(canonicalId);
         });
         const out = [];
-        if (rewards.length) C.pushItems(s, out);
-        C.save(s);
+        if (rewards.length) {
+          C.pushItems(s, out);
+          C.save(s);
+        }
         out.unshift({
           name: "SCGetMingXiaoActProgressRewardResp",
           obj: { RewardedIdList: rewarded, rewards: rewards }

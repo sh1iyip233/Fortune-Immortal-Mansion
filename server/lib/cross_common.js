@@ -240,9 +240,33 @@ function createCrossCommon(api) {
 
   function saveWorld() {
     try {
-      if (world && typeof world.save === "function") world.save();
-      else if (world && typeof world.saveNow === "function") world.saveNow();
+      if (world && typeof world.saveNow === "function") world.saveNow();
+      else if (world && typeof world.save === "function") world.save();
     } catch (e) {}
+  }
+
+  function presidentRoleSimple(sid) {
+    const sidN = num(sid, 1) || 1;
+    const totals = serverTotals();
+    const info = totals.byServer[sidN] || {};
+    if (info.topRole && info.topRole.state) return roleSimpleOfState(info.topRole.state, false);
+    if (info.topGuild && typeof api.guildById === "function") {
+      const g = api.guildById(info.topGuild.guildId);
+      const presId = g && num(g.presidentRoleId);
+      if (presId) return realRoleSimple(presId);
+      if (g && Array.isArray(g.members)) {
+        const m = g.members.find(function (x) { return num(x.position) === 1; });
+        if (m) return realRoleSimple(m.roleId);
+      }
+    }
+    return placeholderSimple(0, "暂无天尊", { CombatScore: 1, ServerId: sidN, OrgServerId: sidN });
+  }
+
+  function isPresident(s) {
+    const rid = roleIdOf(s);
+    if (!(rid > 0)) return false;
+    const pres = presidentRoleSimple(serverIdOf(s));
+    return num(pres && pres.RoleId) === rid;
   }
 
   function todayKey(ts) {
@@ -278,6 +302,7 @@ function createCrossCommon(api) {
     allRoleEntries: allRoleEntries, serverTotals: serverTotals,
     guildSimple: guildSimple,
     save: save, saveWorld: saveWorld, todayKey: todayKey, seasonState: seasonState,
+    presidentRoleSimple: presidentRoleSimple, isPresident: isPresident,
     buildResponse: buildResponse
   };
 }

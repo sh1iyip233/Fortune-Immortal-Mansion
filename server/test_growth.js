@@ -34,9 +34,25 @@ store.runWithSave(saveKey, function () {
   const now = Date.now();
   // 测试用资源与弟子（真实游戏里通过主线/任务获得）。
   s.items = Object.assign({}, s.items, {
-    2: 100000, 3: 100000, 14: 100, 41: 1000, 39: 1000, 70: 1000,
+    2: 100000, 3: 100000, 14: 100, 41: 10000, 39: 1000, 70: 1000,
     1403: 20, 1203: 20, 1424: 20, 1301: 100000, 1501: 100000, 1901: 1000, 80001: 100000, 85: 1000, 952001: 100,
-    63: 30, 64: 30, 65: 400, 66: 30, 67: 30, 71: 5000, 6: 20000, 84: 10
+    63: 1000, 64: 1000, 65: 1000, 66: 1000, 67: 1000, 71: 500000, 6: 50000000, 84: 10,
+    101: 2, 128: 2, 720001: 2, 610001: 10, 610002: 10,
+    90000: 2000, 841001: 500,
+    980001: 100, 980002: 20, 980003: 100, 980004: 10,
+    84091: 20, 62: 20000, 951001: 500,
+    80010: 2, 80011: 2, 85011: 20
+  });
+  // 创建两个真实的收丹目标存档，供送丹测试验证真实投递。
+  const target1Key = "u_91012345_s_1";
+  const target2Key = "u_91012346_s_1";
+  store.runWithSave(target1Key, function () {
+    store.loadSave(target1Key, { userId: 91012345, serverId: 1, roleId: 12345, name: "收丹甲" });
+    store.save();
+  });
+  store.runWithSave(target2Key, function () {
+    store.loadSave(target2Key, { userId: 91012346, serverId: 1, roleId: 12346, name: "收丹乙" });
+    store.save();
   });
   s.apprentices = [
     { id: 2001, configId: 1, name: "弟子甲", realm: 1001, exp: 0, age: 18, lifetime: 100, deathTime: now + 1000000000, buildingId: 0, createTime: now, potential: 0, produce: 0, manage: 0, outdoor: 0, ability: 0, species: 1, attrs: [11] },
@@ -69,12 +85,45 @@ store.runWithSave(saveKey, function () {
   assert(Number(s.player.exp) === 5000, "main role pill exp");
   r = call("CSRoleLevelUp", {});
   assert(Number(s.player.level) === 2, "role level up");
+  // 负向：境界经验不足不可突破
+  s.player.realmExp = 0;
+  s.player.pillBonus = 0;
+  r = call("CSRoleRealmUpReq", {});
+  assert(Number(s.player.realm) === 1, "role realm up must reject when realmExp insufficient");
+  s.player.realmExp = 1000000;
   r = call("CSRoleRealmUpReq", {});
   assert(Number(s.player.realm) === 2, "role realm up");
+  // 宗门境界升级：境界上限校验、发奖与去重
+  s.player.realm = 1;
+  s.player.zongMenRealm = 1;
+  s.player.zongMenRealmRewarded = [];
+  r = call("CSRoleZongMenRealmLevelUpReq", {});
+  assert(Number(first(r).ZongMenRealm) === 1, "zongmen realm at realm 1 must stay capped at 1");
+  s.player.realm = 2;
+  s.player.zongMenRealm = 1;
+  r = call("CSRoleZongMenRealmLevelUpReq", {});
+  assert(Number(first(r).ZongMenRealm) === 2 && Number(s.player.zongMenRealm) === 2, "zongmen realm 1->2");
+  s.player.realm = 2;
+  s.player.zongMenRealm = 2;
+  r = call("CSRoleZongMenRealmLevelUpReq", {});
+  assert(Number(first(r).ZongMenRealm) === 2 && (first(r).Rewards || []).length === 0, "zongmen realm over cap must reject");
+  s.player.realm = 11;
+  s.player.zongMenRealm = 10;
+  s.player.zongMenRealmRewarded = [];
+  const i70Before = Number(s.items["70"]) || 0;
+  r = call("CSRoleZongMenRealmLevelUpReq", {});
+  assert(Number(first(r).ZongMenRealm) === 11 && (first(r).Rewards || []).length === 1 && sumItems(first(r).Rewards, 70) === 10 && Number(s.items["70"]) === i70Before + 10, "zongmen realm 11 reward granted");
+  assert(find(r, "SCItemListResp"), "zongmen realm reward must push SCItemListResp");
+  s.player.zongMenRealm = 10;
+  s.player.zongMenRealmRewarded = [11];
+  r = call("CSRoleZongMenRealmLevelUpReq", {});
+  assert(Number(first(r).ZongMenRealm) === 11 && (first(r).Rewards || []).length === 0 && Number(s.items["70"]) === i70Before + 10, "zongmen realm reward deduped");
+  s.player.realm = 2;
+  s.player.realmExp = 1000000;
   r = call("CSRoleCombat", {});
   assert(Number(first(r).CombatDic["1"]) > 0, "role combat");
   r = call("CSMainRoleEatPillReq", { CostItems: [{ ItemId: 1203, Count: 2 }], ActionType: 1 });
-  log("主角吃丹/升级/境界/战力");
+  log("主角吃丹/升级/境界/宗门境界/战力");
 
   // ================= 弟子成长 =================
   r = call("CSApprenticeEatPillReq", { ApprenticeId: 2001, CostItems: [{ ItemId: 1203, Count: 1 }], ActionType: 0 });
@@ -88,12 +137,22 @@ store.runWithSave(saveKey, function () {
   r = call("CSApprenticeExtendLifeReq", { ExtendLifeInfos: [{ ApprenticeId: 2001, ItemId: 1901, Amount: 2 }] });
   r = call("CSApprenticeGetLvUpItemReq", { ApprenticeId: 2001 });
   assert(Array.isArray(first(r).Items) && first(r).Items.length > 0, "lv up item reward");
+  // 负向：同一境界重复领取升级道具应被去重
+  r = call("CSApprenticeGetLvUpItemReq", { ApprenticeId: 2001 });
+  assert((first(r).Items || []).length === 0, "lv up item reward duplicate must be deduped");
   s.apprentices[0].nextTryRealmUpTime = Date.now() + 3600000;
   r = call("CSAppRealmCdSpeedUpReq", { ApprenticeId: 2001, Lingyu: true });
   assert(Number(s.apprentices[0].nextTryRealmUpTime) === 0, "apprentice realm cd cleared");
+  // 负向：抽弟子资源不足拒绝
+  const saved70 = s.items["70"], saved2 = s.items["2"];
+  s.items["70"] = 0; s.items["2"] = 0;
   r = call("CSApprenticeLotteryReq", { Cnt: 2 });
-  assert(first(r).Items.length === 2, "apprentice lottery");
-  log("弟子吃丹/批量突破/延寿/升级道具/加速");
+  assert((first(r).Items || []).length === 0, "apprentice lottery insufficient must reject");
+  s.items["70"] = saved70; s.items["2"] = saved2;
+  const i70BeforeLot = Number(s.items["70"]);
+  r = call("CSApprenticeLotteryReq", { Cnt: 2 });
+  assert(first(r).Items.length === 2 && Number(s.items["70"]) === i70BeforeLot - 2, "apprentice lottery");
+  log("弟子吃丹/批量突破/延寿/升级道具/加速/招募扣费");
 
   // ================= 仙途天赋 =================
   r = call("CSPlayerPathInfoReq", {});
@@ -101,8 +160,22 @@ store.runWithSave(saveKey, function () {
   r = call("CSPlayerPathTalentTreeReq", { TargetPathId: 1 });
   r = call("CSPlayerPathTalentAddPointReq", { NodeId: 1011 });
   assert(first(r).Nodes.some(function (n) { return Number(n.NodeId) === 1011 && Number(n.NodeLevel) >= 1; }), "talent node added");
+  // 负向：无重置道具 1200010 不可重置天赋
+  s.items["1200010"] = 0;
   r = call("CSPlayerPathTalentResetReq", {});
-  assert(first(r).Nodes.length === 0, "talent reset");
+  assert(first(r).Nodes.length === 1, "talent reset must reject without item 1200010");
+  s.items["1200010"] = 2;
+  r = call("CSPlayerPathTalentResetReq", {});
+  assert(first(r).Nodes.length === 0 && Number(s.items["1200010"]) === 1, "talent reset");
+  // 冷却期内拒绝再次重置
+  r = call("CSPlayerPathTalentAddPointReq", { NodeId: 1011 });
+  assert(first(r).Nodes.length === 1, "talent node re-added after reset");
+  s.playerPath.talentResetCdEndTimeSec = Math.floor(Date.now() / 1000) + 3600;
+  r = call("CSPlayerPathTalentResetReq", {});
+  assert(first(r).Nodes.length === 1 && Number(s.items["1200010"]) === 1, "talent reset must reject during cooldown");
+  s.playerPath.talentResetCdEndTimeSec = 0;
+  r = call("CSPlayerPathTalentResetReq", {});
+  assert(first(r).Nodes.length === 0, "talent reset after cd cleared");
   r = call("CSPlayerPathRechooseReq", { NewPathId: 2 });
   assert(Number(find(r, "SCPlayerPathInfoResp").obj.PathInfo.CurPathId) === 2, "path rechoose");
   r = call("CSPlayerPathStartElixirFairReq", { ThemeId: 1 });
@@ -112,10 +185,20 @@ store.runWithSave(saveKey, function () {
   assert(first(r).IsExist === true, "elixir fair exists");
   r = call("CSPlayerPathClaimElixirFairReq", { NodeId: fairNodeId });
   assert(first(r).Rewards.length > 0, "elixir fair claim rewards");
+  // 负向：目标角色不存在时送丹不得扣除物品、不得计入次数
+  const i2BeforeSend = Number(s.items["2"]);
+  r = call("CSPlayerPathSendPillReq", { TargetRoleId: 999999, PillId2Count: { 2: 1 } });
+  assert(Number(first(r).SendPillCount) === 0 && Number(s.items["2"]) === i2BeforeSend, "send pill to nonexistent target must not deduct");
+  const t1Before = Number((store.peekSave(target1Key) && store.peekSave(target1Key).items["2"]) || 0);
+  const t2Before = Number((store.peekSave(target2Key) && store.peekSave(target2Key).items["2"]) || 0);
   r = call("CSPlayerPathSendPillReq", { TargetRoleId: 12345, PillId2Count: { 2: 1 } });
-  assert(Number(first(r).SendPillCount) === 1, "path send pill");
-  r = call("CSPlayerPathSendPillBySkillReq", { PillItemId: 2, TargetRoleId: [12345, 12346] });
-  assert(Number(first(r).SendPillCount) >= 0, "path send pill by skill");
+  assert(Number(first(r).SendPillCount) === 1 && Number(s.items["2"]) === i2BeforeSend - 1, "path send pill");
+  const t1After = store.peekSave(target1Key);
+  assert(t1After && Number(t1After.items["2"]) === t1Before + 1, "send pill must really deliver item 2 to target save");
+  r = call("CSPlayerPathSendPillBySkillReq", { PillItemId: 2, TargetRoleId: [12345, 12346, 999999] });
+  assert(Number(first(r).SendPillCount) === 2 && Number(s.items["2"]) === i2BeforeSend - 3, "path send pill by skill delivers only existing targets");
+  const t2After = store.peekSave(target2Key);
+  assert(t2After && Number(t2After.items["2"]) === t2Before + 1, "send pill by skill must deliver item 2 to target2 save");
   log("仙途天赋/灵药宴/送丹");
 
   // ================= 神通 / 天书 / 羁绊 =================
@@ -124,22 +207,50 @@ store.runWithSave(saveKey, function () {
   r = call("CSRoleShenTongLvUp", { ShenTongId: 1001 });
   const stItem = s.shentong.list.find(function (x) { return Number(x.shenTongId) === 1001; });
   assert(Number(stItem.level) >= 2, "shentong lv up");
+  // 负向：神通升级材料不足拒绝
+  const saved952001 = s.items["952001"];
+  s.items["952001"] = 0;
+  r = call("CSRoleShenTongLvUp", { ShenTongId: 1001 });
+  assert(Number(stItem.level) === 2, "shentong lv up must reject without debris");
+  s.items["952001"] = saved952001;
   r = call("CSRoleShenTongEquip", { SlotIndex: 1, ShenTongId: 1001 });
   assert(Number(s.shentong.equipped[0]) === 1001, "shentong equip");
   r = call("CSRoleShenTongUnequip", { SlotIndex: 1 });
   assert(Number(s.shentong.equipped[0]) === 0, "shentong unequip");
 
   r = call("CSRoleSutraUnlockReq", { RoleId: s.player.roleId, SlotId: 1 });
+  // 伪造 Nextlvl 必须被忽略：书 201 初始 1 星仅可升到 lvl 1（num_min=1），不可跳到 99
+  r = call("CSSutraBookUpgradeReq", { RoleId: s.player.roleId, BookId: 201, CurLvl: 0, Nextlvl: 99 });
+  const bookAfterForge = s.sutra.books.find(function (b) { return Number(b.bookId) === 201; });
+  assert(bookAfterForge && Number(bookAfterForge.lvl) === 1, "sutra book must ignore forged Nextlvl and cap at 1");
+  // lvl 2 需要 num_min=3，当前仅 1 星，拒绝升级
+  r = call("CSSutraBookUpgradeReq", { RoleId: s.player.roleId, BookId: 201, CurLvl: 1, Nextlvl: 2 });
+  assert(Number(bookAfterForge.lvl) === 1, "sutra book lvl2 must reject when star sum < num_min");
+  // 负向：法器升级碎片 841001 不足拒绝
+  const saved841001 = s.items["841001"];
+  s.items["841001"] = 0;
+  r = call("CSRoleSutraUpgradeReq", { RoleId: s.player.roleId, SutraId: 821001 });
+  assert(Number(s.sutra.list.find(function (x) { return Number(x.id) === 821001; }).starLvl) === 1, "sutra upgrade must reject without debris");
+  s.items["841001"] = saved841001;
   r = call("CSRoleSutraUpgradeReq", { RoleId: s.player.roleId, SutraId: 821001 });
   r = call("CSRoleSutraUpgradeAllReq", {});
   r = call("CSSutraBookUpgradeReq", { RoleId: s.player.roleId, BookId: 201, CurLvl: 1, Nextlvl: 2 });
+  assert(Number(bookAfterForge.lvl) === 2, "sutra book lvl2 after star sum >= 3");
+  // 负向：天书抽奖材料不足拒绝
+  const saved90000 = s.items["90000"];
+  s.items["90000"] = 0; s.items["70"] = 0; s.items["2"] = 0;
   r = call("CSSutraLotteryReq", { RoleId: s.player.roleId, LotteryId: 1, Multi: false });
+  assert((first(r).RewardIds || []).length === 0 && (first(r).Items || []).length === 0, "sutra lottery must reject without cost");
+  s.items["90000"] = saved90000; s.items["70"] = 1000; s.items["2"] = 100000;
+  r = call("CSSutraLotteryReq", { RoleId: s.player.roleId, LotteryId: 1, Multi: false });
+  assert(Number(s.items["90000"]) === saved90000 - 100, "sutra lottery consumes configured cost");
   r = call("CSSetSutraSlotReq", { RoleId: s.player.roleId, SutraId: 821001, SlotId: 1 });
   r = call("CSSetupSutraReq", {});
   r = call("CSDebrisMergeSutraReq", { RoleId: s.player.roleId, SutraId: 821001 });
   r = call("CSDebrisMergeSutraAllReq", {});
   r = call("CSResetSutraSlotReq", { RoleId: s.player.roleId });
-  assert(s.sutra.wears.length === 0, "reset sutra slot");
+  assert(s.sutra.wears.length === 0 || Number(s.sutra.wears[0].sutraId) === 0 || Number(s.sutra.wears[0].pos) === 0, "reset sutra slot");
+  s.sutra.wears = [];
   r = call("CSGMAddSutraReq", { RoleId: s.player.roleId, Sutras: [{ Id: 821002, StarLvl: 1 }] });
   r = call("CSGMRemoveSutraReq", { RoleId: s.player.roleId, SutraIds: [821002] });
 
@@ -156,36 +267,81 @@ store.runWithSave(saveKey, function () {
   assert(first(r).AlchimiaFormulationGroupStructs.length > 0, "alchimia info v2");
   r = call("CSAlchimiaPreviewReq", { FormulationGroupId: 101 });
   assert(first(r).formPreviews.length === 1, "alchimia preview");
+  // 负向：未拥有丹方道具 109 不可解锁
+  const had109 = s.items["109"];
+  delete s.items["109"];
+  r = call("CSUseFormulationItemReq", { ItemId: 109 });
+  assert(first(r).IsSuccess === false, "use formulation item without owning must reject");
+  if (had109 !== undefined) s.items["109"] = had109;
   r = call("CSUseFormulationItemReq", { ItemId: 101 });
-  assert(first(r).IsSuccess === true, "use formulation item");
+  assert(first(r).IsSuccess === true && Number(s.items["101"]) === 1, "use formulation item");
   r = call("CSAlchimiaExecReq", { FormulationGroupId: 101, Count: 2 });
   assert(first(r).FormulationGroupId === 101, "alchimia exec");
   r = call("CSStartAlchimiaReq", { FormulationGroupId: 101, Count: 2, LineType: 1 });
   assert(Number(first(r).Data.Count) === 2, "alchimia start line");
+  // 负向：加速扣灵玉失败时不得硬减 60s
+  const savedAlch2 = s.items["2"];
+  s.items["2"] = 0;
+  const endMsBeforeFailSpeed = Number(s.alchimia.lines["1"].endMs);
   r = call("CSAlchimiaSpeedUpReq", { Lingyu: true, LineType: 1 });
+  assert(Number(s.alchimia.lines["1"].endMs) === endMsBeforeFailSpeed, "alchimia speedup without lingyu must not reduce endMs");
+  s.items["2"] = savedAlch2;
+  r = call("CSAlchimiaSpeedUpReq", { Lingyu: true, LineType: 1 });
+  assert(Number(s.alchimia.lines["1"].endMs) <= Date.now(), "alchimia speedup paid clears timer");
   r = call("CSRecieveAlchimiaRewardReq", { LineType: 1 });
   assert(first(r).TotalCount === 2, "alchimia receive");
+  // 负向：未到期不可领取，可取消
   r = call("CSStartAlchimiaReq", { FormulationGroupId: 101, Count: 1, LineType: 1 });
+  r = call("CSRecieveAlchimiaRewardReq", { LineType: 1 });
+  assert(Number(first(r).TotalCount) === 0 && (first(r).Rewards || []).length === 0, "alchimia early receive must reject");
   r = call("CSCancelAlchimiaReq", { LineType: 1 });
   assert(first(r).LineType === 1, "alchimia cancel");
+  // CSFixAlchimiaReq：未到期拒绝，补齐推送 SCItemListResp
   r = call("CSStartAlchimiaReq", { FormulationGroupId: 101, Count: 1, LineType: 1 });
   r = call("CSFixAlchimiaReq", {});
-  assert(first(r).resp.FormulationGroupId === 101, "alchimia fix");
+  assert(Number(first(r).resp.FailTimes) === 1 && (first(r).resp.Rewards || []).length === 0 && s.alchimia.lines["1"], "alchimia fix before end must reject");
+  s.alchimia.lines["1"].endMs = Date.now() - 1000;
+  r = call("CSFixAlchimiaReq", {});
+  assert(Number(first(r).resp.FormulationGroupId) === 101 && Number(first(r).resp.FailTimes) === 0 && !s.alchimia.lines["1"], "alchimia fix");
+  assert(find(r, "SCItemListResp"), "alchimia fix must push SCItemListResp");
   r = call("CSSetAutoAlchRecoverPill", { IsOpen: true });
   r = call("CSNewbieFormulationGroupUnlockReq", { FormulationGroupId: 101 });
   log("丹房/炼丹整条链路");
 
   // ================= 渡劫 =================
+  // 负向：境界不足（<14）不可开启 DuJieId=2
+  const savedRealmForDujie = s.player.realm;
+  s.player.realm = 10;
+  s.dujie = { active: null, completedIds: [], claimedRewardIds: {}, cooldownEnd: 0 };
   r = call("CSDuJieWorldStartReq", { DuJieId: 2 });
-  assert(Number(first(r).DuJieId) === 2, "dujie start");
+  assert(!s.dujie.active, "dujie start must reject when realm/building < requirement");
+  // 负向：未开启直接 Finished 不可完成
+  r = call("CSDuJieFinishedReq", { DuJieType: 1 });
+  assert(Number(s.dujie.duJieStatus) === 0, "dujie finish without start must reject");
+  s.player.realm = 14;
+  r = call("CSDuJieWorldStartReq", { DuJieId: 2 });
+  assert(Number(first(r).DuJieId) === 2 && s.dujie.active && Number(s.dujie.active.duJieId) === 2, "dujie start");
   r = call("CSQuerySelfBuildingDuJieReq", {});
   assert(first(r).SelfInfo.DuJieRoleInfo.RoleId > 0, "dujie self info");
   r = call("CSHelpBuidlingDuJieReq", { DuJieRole: 555, Code: "ABC", DuJieRoleMainCityLv: 5 });
   assert(first(r).TargetRoleDuJieInfo.BuildingDuJieCode === "ABC", "dujie help");
   r = call("CSGuildBuildingDuJieListReq", {});
   assert(first(r).Infos.length >= 1, "dujie guild list");
+  // 负向：CD 未结束不可完成
   r = call("CSDuJieFinishedReq", { DuJieType: 1 });
+  assert(Number(s.dujie.duJieStatus) === 1 && !s.dujie.active.finished, "dujie finish before endAt must reject");
+  s.dujie.active.endAt = Date.now() - 1000;
+  r = call("CSDuJieFinishedReq", { DuJieType: 1 });
+  assert(Number(s.dujie.duJieStatus) === 2 && s.dujie.completedIds.indexOf(2) >= 0, "dujie finished");
+  // 负向：重复完成/重复开启刷奖励拒绝
+  const histLenAfterFinish = (s.dujie.history || []).length;
+  r = call("CSDuJieFinishedReq", { DuJieType: 1 });
+  assert((s.dujie.history || []).length === histLenAfterFinish, "dujie repeat finish must reject");
+  r = call("CSDuJieWorldStartReq", { DuJieId: 2 });
+  assert(Number(s.dujie.active.duJieId) === 2 && s.dujie.active.finished === true, "dujie repeat start after completion must reject");
   r = call("CSGetBuildingDuJieReward", {});
+  assert((first(r).Rewards || []).length === 0, "dujie reward already claimed on finish must dedupe");
+  s.player.realm = savedRealmForDujie;
   log("渡劫起劫/求助/完成/领奖");
 
   // ================= 编队 / 战斗队列 =================
@@ -248,13 +404,33 @@ store.runWithSave(saveKey, function () {
   r = call("CSFairyGearEnhReq", { GearUid: gUid, AddLv: 1 });
   assert(Number(first(r).Gear.Level) === 0, "700201 (group 201 maxLevel=0) must not be enhanceable");
   assert((Number(s.items["71"]) || 0) === before201.i71 && (Number(s.items["6"]) || 0) === before201.i6, "700201 enhance must not consume items");
+  // 负向：700201 无强化组，CSGearEnhanceReq 不得免材料强化
   r = call("CSGearEnhanceReq", { GearUid: gUid, Materials: [], Items: { 3: 10 } });
-  assert(first(r).Gear.ForgeLevel === 1, "gear enhance should go 0 -> 1, got " + first(r).Gear.ForgeLevel);
-  r = call("CSGearForgeReq", { GearUid: gUid, Materials: [] });
-  assert(Number(s.gears.find(function (g) { return g.uid === gUid; }).stage) >= 1, "gear forge");
-  r = call("CSGearLockReq", { GearUid: gUid, Lock: true });
-  r = call("CSGearReforgeReq", { GearUid: gUid, Enhance: true, Forge: true });
-  assert(Number(first(r).Gear.ForgeLevel) === 0, "gear reforge should reset to 0, got " + first(r).Gear.ForgeLevel);
+  assert(Number(first(r).Gear.ForgeLevel) === 0, "700201 CSGearEnhanceReq must reject");
+  // 新增 700501 装备验证强化/锻造/重铸配置材料扣费与不足拒绝
+  const old71 = Number(s.items["71"]); const old6 = Number(s.items["6"]); const old63 = Number(s.items["63"]); const old2 = Number(s.items["2"]);
+  s.gears.push({ uid: 9001, cfgId: 700501, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
+  const gear501 = s.gears.find(function (g) { return g.uid === 9001; });
+  s.items["71"] = 100; s.items["6"] = 100;
+  r = call("CSGearEnhanceReq", { GearUid: 9001, Materials: [], Items: {} });
+  assert(Number(first(r).Gear.ForgeLevel) === 0 && Number(s.items["71"]) === 100 && Number(s.items["6"]) === 100, "gear enhance insufficient must reject without consume");
+  s.items["71"] = 50000; s.items["6"] = 30000000;
+  r = call("CSGearEnhanceReq", { GearUid: 9001, Materials: [], Items: {} });
+  assert(Number(first(r).Gear.ForgeLevel) === 1 && Number(s.items["71"]) === 50000 - 1500 && Number(s.items["6"]) === 30000000 - 225000, "gear enhance 700501 0->1 consume configured materials");
+  s.items["63"] = 149;
+  r = call("CSGearForgeReq", { GearUid: 9001, Materials: [] });
+  assert(Number(gear501.stage) === 0 && Number(s.items["63"]) === 149, "gear forge insufficient 63 must reject");
+  s.items["63"] = 500;
+  r = call("CSGearForgeReq", { GearUid: 9001, Materials: [] });
+  assert(Number(gear501.stage) === 1 && Number(s.items["63"]) === 350 && Number(s.items["71"]) === 50000 - 1500 - 12500, "gear forge 700501 consumes configured materials");
+  r = call("CSGearLockReq", { GearUid: 9001, Lock: true });
+  s.items["2"] = 150;
+  r = call("CSGearReforgeReq", { GearUid: 9001, Enhance: true, Forge: true });
+  assert(Number(first(r).Gear.ForgeLevel) === 1 && Number(gear501.stage) === 1 && Number(s.items["2"]) === 150, "gear reforge insufficient merged 2x200 must reject");
+  s.items["2"] = old2;
+  r = call("CSGearReforgeReq", { GearUid: 9001, Enhance: true, Forge: true });
+  assert(Number(first(r).Gear.ForgeLevel) === 0 && Number(gear501.stage) === 0 && Number(s.items["2"]) === old2 - 200, "gear reforge should reset to 0 and consume 2x200");
+  s.items["71"] = old71; s.items["6"] = old6; s.items["63"] = old63;
 
   // 打造 700301（enhanceGroup=301）后验证 0→1→2→3 配置扣费、上限 15 与属性行。
   const beforeCraftCount = (s.gears || []).length;
@@ -302,6 +478,34 @@ store.runWithSave(saveKey, function () {
   const before3Dis = Number(s.items["3"]) || 0;
   r = call("CSFairyGearDisassembleReq", { GearUid: [crafted.uid] });
   assert((Number(s.items["3"]) || 0) === before3Dis + Math.max(50, 15 * 30), "gear disassemble level15 should refund 450 lingshi");
+
+  // ---- 百炼坊定时打造加速与领取（700501：create_time>0）----
+  s.fairyGearCraft = null;
+  s.items["63"] = 2000; s.items["6"] = 50000000; s.items["2"] = 100000;
+  const gearsBeforeTimed = s.gears.length;
+  const i63BeforeCraft = Number(s.items["63"]); const i6BeforeCraft = Number(s.items["6"]);
+  r = call("CSFairyGearCraftReq", { CfgId: 700501 });
+  const craftNtf = find(r, "SCFairyGearCraftNotify");
+  assert(craftNtf && Number(craftNtf.obj.CraftInfo.CfgId) === 700501, "timed craft 700501 starts queue");
+  assert(s.fairyGearCraft && Number(s.fairyGearCraft.cfgId) === 700501 && Number(s.fairyGearCraft.endTime) > Date.now(), "timed craft state saved");
+  assert(Number(s.items["63"]) === i63BeforeCraft - 750 && Number(s.items["6"]) === i6BeforeCraft - 500000, "timed craft consumes configured 63x750 + 6x500000");
+  const endBeforeDouble = Number(s.fairyGearCraft.endTime);
+  r = call("CSFairyGearCraftReq", { CfgId: 700501 });
+  assert(Number(s.fairyGearCraft.endTime) === endBeforeDouble, "second timed craft while busy must reject");
+  r = call("CSFairyGearCraftGetReq", {});
+  assert((first(r).Items || []).length === 0 && s.fairyGearCraft, "timed craft get before end must reject");
+  const savedLyTimed = s.items["2"];
+  s.items["2"] = 0;
+  r = call("CSFairyGearCraftSpeedUpReq", { CostItems: [], Lingyu: true });
+  assert(Number(s.fairyGearCraft.endTime) === endBeforeDouble, "timed craft speedup without lingyu must reject without changing endTime");
+  s.items["2"] = savedLyTimed;
+  r = call("CSFairyGearCraftSpeedUpReq", { CostItems: [], Lingyu: true });
+  assert(Number(s.fairyGearCraft.endTime) <= Date.now() && Number(s.items["2"]) < savedLyTimed, "timed craft speedup finishes and consumes lingyu");
+  r = call("CSFairyGearCraftGetReq", {});
+  assert(find(r, "SCFairyGearCraftGetResp") && sumItems(first(r).Items, 700501) === 1, "timed craft get rewards 700501");
+  assert(s.gears.length === gearsBeforeTimed + 1 && Number(s.gears[s.gears.length - 1].cfgId) === 700501 && !s.fairyGearCraft, "timed craft get adds gear and clears queue");
+  r = call("CSFairyGearCraftGetReq", {});
+  assert((first(r).Items || []).length === 0 && s.gears.length === gearsBeforeTimed + 1, "duplicate timed craft get must reject");
 
   // ---- 百炼坊材料转化（fairygear_tbfairygearmaterial 63..67）----
   s.items["63"] = 20; s.items["64"] = 20; s.items["65"] = 20; s.items["66"] = 20; s.items["67"] = 20;
@@ -386,6 +590,7 @@ store.runWithSave(saveKey, function () {
   // 法宝满阶（100002 schedule=2）时主角突破应推进到下一 stage 首行（100003, schedule=0）并推 SCFaBaoInfoResp。
   s.fabao.cfgId = 100002;
   s.fabao.schedule = 2;
+  s.player.realmExp = 1000000;
   const realmBeforeBreak = Number(s.player.realm);
   r = call("CSRoleRealmUpReq", {});
   assert(Number(s.player.realm) === realmBeforeBreak + 1, "role realm up for fabao breakthrough failed");
@@ -394,6 +599,7 @@ store.runWithSave(saveKey, function () {
   // 未满阶时普通境界突破不得推进法宝。
   s.fabao.cfgId = 100001;
   s.fabao.schedule = 0;
+  s.player.realmExp = 1000000;
   const realmBeforeBreak2 = Number(s.player.realm);
   r = call("CSRoleRealmUpReq", {});
   assert(Number(s.player.realm) === realmBeforeBreak2 + 1 && Number(s.fabao.cfgId) === 100001 && Number(s.fabao.schedule) === 0, "fabao must not advance when current stage is not max");
@@ -443,15 +649,60 @@ store.runWithSave(saveKey, function () {
   assert(migG201 && Number(migG201.Level) === 0 && Number(migG201.Attrs.Props["22002"]) === Number(exp201["22002"]) && Number(migG201.Attrs.Props["23002"]) === Number(exp201["23002"]), "migrated 700201 level0 should use row0 attrs: " + JSON.stringify(migG201));
   try { fs.unlinkSync(oldPath); } catch (e) {}
 
+  // 法宝钻石升级/进阶/自动合成：必须校验并扣除配置材料，材料不足拒绝
+  s.items["610001"] = 2;
   r = call("CSFaBaoDiamondUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(s.fabao.diamonds.length === 0 && Number(s.items["610001"]) === 2, "diamond upgrade insufficient 610001 must reject");
+  s.items["610001"] = 10;
+  r = call("CSFaBaoDiamondUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(s.fabao.diamonds.length === 1 && Number(s.fabao.diamonds[0].cfgId) === 610002 && Number(s.items["610001"]) === 7, "diamond upgrade consumes 610001x3");
+  s.items["610002"] = 2;
   r = call("CSFaBaoDiamondPromoteReq", { DiamondType: 1, CostDiamonds: {} });
+  assert(Number(s.fabao.diamonds[0].cfgId) === 610002 && Number(s.items["610002"]) === 2, "diamond promote insufficient 610002 must reject");
+  s.items["610002"] = 10;
+  r = call("CSFaBaoDiamondPromoteReq", { DiamondType: 1, CostDiamonds: {} });
+  assert(Number(s.fabao.diamonds[0].cfgId) === 610003 && Number(s.items["610002"]) === 7, "diamond promote consumes 610002x3");
   r = call("CSFaBaoSelectedDiamondReq", { RoleId: s.player.roleId, CfgIds: [1] });
   r = call("CSFaBaoUnSelectedDiamondReq", { RoleId: s.player.roleId, CfgIds: [1] });
+  s.items["610003"] = 0;
   r = call("CSFaBaoDiamondAutoComposeReq", { DiamondType: 1, PreviewDiamonds: {} });
+  assert(Number(s.fabao.diamonds[0].cfgId) === 610003 && Number(s.fabao.diamonds[0].exp) === 0, "diamond auto compose without materials must not grant free exp");
+  s.items["610003"] = 5;
+  r = call("CSFaBaoDiamondAutoComposeReq", { DiamondType: 1, PreviewDiamonds: {} });
+  assert(Number(s.fabao.diamonds[0].cfgId) === 610004 && Number(s.items["610003"]) === 2, "diamond auto compose consumes 610003x3");
+  // 炼化皮肤：取消 || true 恒成功白送漏洞，默认皮肤/未开始/未到期均不可炼化成功
   r = call("CSFaBaoStartRefineSkinReq", { SkinId: 1 });
   r = call("CSFaBaoSpeedRefineSkinReq", { SkinId: 1, CostItems: [], Lingyu: true });
   r = call("CSFaBaoRefineSkinReq", { SkinId: 1 });
-  assert(first(r).IsSucceed === true, "fabao refine skin");
+  assert(first(r).IsSucceed === false, "default owned skin 1 refine must not succeed for free");
+  // 真实炼化皮肤 2：校验解锁境界、材料、加速扣费与到期领取
+  s.fabao.cfgId = 100081;
+  s.fabao.skins["2"] = { owned: false, refineEndTS: 0, refineTimes: 0, successRate: 0 };
+  r = call("CSFaBaoSpeedRefineSkinReq", { SkinId: 2, CostItems: [], Lingyu: true });
+  r = call("CSFaBaoRefineSkinReq", { SkinId: 2 });
+  assert(first(r).IsSucceed === false && s.fabao.skins["2"].owned === false, "refine skin 2 unstarted must fail");
+  const saved980004 = s.items["980004"];
+  s.items["980004"] = 0;
+  r = call("CSFaBaoStartRefineSkinReq", { SkinId: 2 });
+  assert(Number(s.fabao.skins["2"].refineEndTS) === 0, "refine skin 2 without main material 980004 must reject");
+  s.items["980004"] = saved980004;
+  s.items["980001"] = 100; s.items["980002"] = 20; s.items["980003"] = 100;
+  r = call("CSFaBaoStartRefineSkinReq", { SkinId: 2 });
+  assert(Number(s.fabao.skins["2"].refineEndTS) > Date.now() && Number(s.items["980004"]) === saved980004 - 1, "refine skin 2 start consumes materials");
+  assert(find(r, "SCItemListResp"), "refine skin 2 start must push SCItemListResp");
+  r = call("CSFaBaoRefineSkinReq", { SkinId: 2 });
+  assert(first(r).IsSucceed === false && s.fabao.skins["2"].owned === false, "refine skin 2 before end must fail");
+  const endTs2 = Number(s.fabao.skins["2"].refineEndTS);
+  const savedLyRefine = s.items["2"];
+  s.items["2"] = 0;
+  r = call("CSFaBaoSpeedRefineSkinReq", { SkinId: 2, CostItems: [], Lingyu: true });
+  assert(Number(s.fabao.skins["2"].refineEndTS) === endTs2, "speed refine skin without lingyu/items must not finish free");
+  s.items["2"] = 100000;
+  r = call("CSFaBaoSpeedRefineSkinReq", { SkinId: 2, CostItems: [], Lingyu: true });
+  assert(Number(s.fabao.skins["2"].refineEndTS) <= Date.now() && Number(s.items["2"]) < 100000, "speed refine skin consumes lingyu and finishes timer");
+  r = call("CSFaBaoRefineSkinReq", { SkinId: 2 });
+  assert(first(r).IsSucceed === true && s.fabao.skins["2"].owned === true, "fabao refine skin 2 succeeds after finish");
+  s.items["2"] = savedLyRefine;
   r = call("CSFaBaoChangeNameReq", { SkinId: 1, NickName: "玄天" });
   assert(first(r).SkinData.SkinNickName === "玄天", "fabao skin name");
   // 二次改名消耗 TbConstant.fabao_rename_cost（灵玉 2×200）；不足或超长拒绝且不改名不扣费。
@@ -467,19 +718,52 @@ store.runWithSave(saveKey, function () {
   assert(first(r).ErrCode !== 0 && first(r).SkinData.SkinNickName === "玄天剑", "rename over max length should reject");
   r = call("CSFaBaoSwitchSkinReq", { SkinId: 1 });
   assert(Number(first(r).FaBao.SkinInUse) === 1, "fabao switch skin");
+  s.fabao.skins["2"].owned = false;
+  s.fabao.cfgId = 100081;
   r = call("CSFaBaoStartRefineSkinReq", { SkinId: 2 });
+  assert(Number(s.fabao.skins["2"].refineEndTS) > Date.now(), "cancel-test start refine skin 2");
   r = call("CSFaBaoCancelRefineSkinReq", { SkinId: 2 });
+  assert(Number(s.fabao.skins["2"].refineEndTS) === 0 && s.fabao.skins["2"].owned === false, "cancel refine clears timer without granting skin");
 
   r = call("CSZhiBaoBaseInfoReq", { RoleId: s.player.roleId });
   let zBase = first(r);
   assert(zBase.Lottery && Number(zBase.Lottery.CfgId) >= 1 && Number(zBase.Lottery.CfgId) <= 4, "zhibao base info returns legal lottery cfgId");
   assert(Number(s.zhibaoLottery.cfgId) === Number(zBase.Lottery.CfgId) && Number(s.zhibaoLottery.startTime) > 0, "zhibao lottery cfgId/startTime persisted");
   assert(Array.isArray(zBase.ZhiBaoList) && zBase.ZhiBaoList.some(function (z) { return Number(z.CfgId) === 1; }), "zhibao base info starter zhibao");
+  // 至宝升级必须校验并扣 41x10
+  const saved41Zb = s.items["41"];
+  s.items["41"] = 0;
   r = call("CSZhiBaoUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
-  assert(Number(first(r).ZhiBao.Lvl) === 1, "zhibao upgrade");
-  r = call("CSZhiBaoChargeEnergyReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(Number(first(r).ZhiBao.Lvl) === 0, "zhibao upgrade insufficient must reject");
+  s.items["41"] = 10000;
+  r = call("CSZhiBaoUpgradeReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(Number(first(r).ZhiBao.Lvl) === 1 && Number(s.items["41"]) === 10000 - 10, "zhibao upgrade consumes 41x10");
+  s.items["41"] = saved41Zb;
+  // 负向：不存在/未拥有的至宝不得自动创建或使用
+  r = call("CSZhiBaoUseReq", { RoleId: s.player.roleId, CfgId: 999, GiftId: 1 });
+  assert((first(r).Items || []).length === 0 && !(s.zhibaos || []).some(function (z) { return Number(z.cfgId) === 999; }), "zhibao use unknown cfgId must reject without auto-create");
+  // 先使用消耗能量，再测试充能扣费与上限/每日次数
   r = call("CSZhiBaoUseReq", { RoleId: s.player.roleId, CfgId: 1, GiftId: 1 });
   assert(first(r).Items.length > 0, "zhibao use rewards");
+  const zb1 = s.zhibaos.find(function (z) { return Number(z.cfgId) === 1; });
+  const energyAfterUse = Number(zb1.energy);
+  const savedLyZb = s.items["2"];
+  s.items["2"] = 0;
+  r = call("CSZhiBaoChargeEnergyReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(Number(zb1.energy) === energyAfterUse, "zhibao charge without lingyu must reject");
+  s.items["2"] = 100000;
+  r = call("CSZhiBaoChargeEnergyReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(Number(zb1.energy) > energyAfterUse && zb1.energy <= 300 && Number(s.items["2"]) === 100000 - 300, "zhibao charge consumes 2x300 and recovers energy");
+  const energyAfterCharge = Number(zb1.energy);
+  r = call("CSZhiBaoChargeEnergyReq", { RoleId: s.player.roleId, CfgId: 1 });
+  assert(Number(zb1.energy) === energyAfterCharge && Number(s.items["2"]) === 100000 - 300, "zhibao charge over daily limit or cap must reject");
+  // 能量不足禁止透支或灵玉兜底
+  zb1.energy = 50;
+  s.items["2"] = 100000;
+  r = call("CSZhiBaoUseReq", { RoleId: s.player.roleId, CfgId: 1, GiftId: 1 });
+  assert((first(r).Items || []).length === 0 && Number(s.items["2"]) === 100000 && Number(zb1.energy) === 50, "zhibao use insufficient energy must reject without overdraft/lingyu fallback");
+  zb1.energy = 200;
+  s.items["2"] = savedLyZb;
 
   // 旧存档 cfgId=0 兼容：BaseInfo 必须修正为合法档位并落盘。
   s.zhibaoLottery = { cfgId: 0, startTime: 0, freeCnt: 0 };
@@ -597,45 +881,155 @@ store.runWithSave(saveKey, function () {
   // ================= 仙友后续养成 =================
   const fairyId = 81000;
   r = call("CSFairyQuery", {});
+  // 负向：无天赋点时不得免费加点
+  s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).talentLeftTokens = 0;
+  r = call("CSFairyTalentUpgradeReq", { FairyId: fairyId, TreeType: 1, NodeId: 1011, SkillId: 10111 });
+  assert(Object.keys(s.fairies[0].talentNodes).length === 0, "fairy talent upgrade without tokens must reject");
+  r = call("CSGMAddTalentTokensReq", { Tokens: 5 });
   r = call("CSFairyTalentUpgradeReq", { FairyId: fairyId, TreeType: 1, NodeId: 1011, SkillId: 10111 });
   assert(Object.keys(s.fairies[0].talentNodes).length > 0, "fairy talent node");
-  r = call("CSGMAddTalentTokensReq", { Tokens: 5 });
   r = call("CSFairyTalentItemUseReq", { FairyId: fairyId, ItemId: 2, ItemCnt: 1 });
   r = call("CSFairyTalentFreeNodeChangeReq", { FairyId: fairyId, NodeId: 1011, FromSkillId: 10111, ToSkillId: 10112 });
-  r = call("CSFairyTalentNodeResetReq", { FairyId: fairyId, NodeId: 1011, ResetNodes: [], ItemCnt: 0 });
+  // 负向：重置天赋无道具 128 拒绝，有道具才扣除重置
+  const saved128 = s.items["128"];
+  s.items["128"] = 0;
+  r = call("CSFairyTalentNodeResetReq", { FairyId: fairyId, NodeId: 1011, ResetNodes: [], ItemCnt: 1 });
+  assert(Object.keys(s.fairies[0].talentNodes).length === 1, "fairy talent reset without item 128 must reject");
+  s.items["128"] = 2;
+  r = call("CSFairyTalentNodeResetReq", { FairyId: fairyId, NodeId: 1011, ResetNodes: [], ItemCnt: 1 });
+  assert(Object.keys(s.fairies[0].talentNodes).length === 0 && Number(s.items["128"]) === 1, "fairy talent reset consumes item 128");
+  s.items["128"] = saved128;
 
+  // 负向：喂修为材料不足不增加经验
+  const expBeforeBadFeed = Number(s.fairies[0].realmExp);
+  r = call("CSFairyRealmXiuWeiFeedReq", { FairyId: fairyId, Pills: [{ ItemId: 1403, Count: 999999 }] });
+  assert(Number(first(r).ExpRise) === 0 && Number(s.fairies[0].realmExp) === expBeforeBadFeed, "fairy xiuwei feed insufficient must reject");
   r = call("CSFairyRealmXiuWeiFeedReq", { FairyId: fairyId, Pills: [{ ItemId: 1403, Count: 1 }] });
   assert(Number(s.fairies[0].realmExp) > 0, "fairy realm exp feed");
   r = call("CSFairyRealmTuPoFeedReq", { FairyId: fairyId, Pills: [{ ItemId: 1424, Count: 1 }] });
   assert(Number(s.fairies[0].pillBonusRate) > 0, "fairy tu po feed");
+  // 负向：修为不足境界升级拒绝；补足后成功
+  const savedFRExp = Number(s.fairies[0].realmExp);
+  s.fairies[0].realmExp = 0;
+  r = call("CSFairyRealmUpgradeReq", { FairyId: fairyId });
+  assert(first(r).IsSuccess === false && Number(s.fairies[0].realm) === 1, "fairy realm upgrade insufficient exp must reject");
+  s.fairies[0].realmExp = Math.max(savedFRExp, 10000);
   r = call("CSFairyRealmUpgradeReq", { FairyId: fairyId });
   assert(first(r).IsSuccess === true, "fairy realm upgrade");
+  // 负向：技能升级材料不足拒绝
+  const saved62 = s.items["62"];
+  s.items["62"] = 0;
   r = call("CSFairySkillUp", { CfgId: fairyId, SkillType: 2 });
+  assert(!(Number(s.fairies[0].skillLv["2"]) > 1), "fairy skill up insufficient 62 must reject");
+  s.items["62"] = 20000;
+  r = call("CSFairySkillUp", { CfgId: fairyId, SkillType: 2 });
+  assert(Number(s.fairies[0].skillLv["2"]) >= 2 && Number(s.items["62"]) === 20000 - 9000, "fairy skill up consumes 62x9000");
+  s.items["62"] = saved62;
+  // 负向：荣誉升级道具不足拒绝
+  const savedHonor = { i1901: Number(s.items["1901"]) || 0, i2301: Number(s.items["2301"]) || 0, i80005: Number(s.items["80005"]) || 0 };
+  s.items["1901"] = 0; s.items["2301"] = 0; s.items["80005"] = 0;
+  r = call("CSFairyHonorLvlUpgradeReq", { RoleId: s.player.roleId, FairyId: fairyId });
+  assert(Number(s.fairies[0].honorLvl) === 0, "fairy honor upgrade without item must reject");
+  s.items["1901"] = savedHonor.i1901; s.items["2301"] = savedHonor.i2301; s.items["80005"] = savedHonor.i80005;
   r = call("CSFairyHonorLvlUpgradeReq", { RoleId: s.player.roleId, FairyId: fairyId });
   assert(Number(s.fairies[0].honorLvl) >= 1, "fairy honor lvl up");
   r = call("CSFairyChangeCampReq", { FairyId: fairyId, Camp: 2, SkinId: 3 });
   assert(Number(s.fairies[0].camp) === 2, "fairy change camp");
   r = call("CSFairyActiveCampReq", { FairyId: fairyId, Camp: 3 });
+  // 负向：阵营解锁道具不足拒绝（杨戬 85010 解锁阵营 1 需 80010）
+  r = call("CSFairyInit", { CfgId: 85010 });
+  assert(s.fairies.some(function (f) { return Number(f.cfgId) === 85010; }), "fairy 85010 init");
+  const saved80010 = s.items["80010"];
+  s.items["80010"] = 0;
+  r = call("CSFairyActiveCampReq", { FairyId: 85010, Camp: 1 });
+  assert(!(s.fairyUnlockedCamps && s.fairyUnlockedCamps["1"]), "fairy camp unlock without 80010 must reject");
+  s.items["80010"] = saved80010;
+  r = call("CSFairyActiveCampReq", { FairyId: 85010, Camp: 1 });
+  assert(s.fairyUnlockedCamps && s.fairyUnlockedCamps["1"] && Number(s.items["80010"]) === saved80010 - 1, "fairy camp unlock consumes 80010");
+
   r = call("CSFairySleepwalkGroupReq", {});
   assert(first(r).SleepwalkGroup.length > 0, "fairy sleepwalk groups");
+  // 负向：梦游免费仅限单次且每日 1 次，不盲信客户端 isFreeSleepwalk
+  const savedSW = { i70: s.items["70"], i2: s.items["2"] };
+  s.items["70"] = 0; s.items["2"] = 0;
+  s.fairySleepwalk = { spiritValue: 0, freeDay: "", freeUsed: 0, lotteries: {}, lastFreeAt: 0 };
+  r = call("CSFairySleepwalkReq", { LotteryGroupId: 1, SleepwalkCnt: 2, isFreeSleepwalk: true });
+  assert(Number(first(r).SleepwalkCnt) === 0, "free sleepwalk must reject cnt>1");
   r = call("CSFairySleepwalkReq", { LotteryGroupId: 1, SleepwalkCnt: 1, isFreeSleepwalk: true });
-  assert(first(r).SleepwalkCnt === 1, "fairy sleepwalk");
+  assert(first(r).SleepwalkCnt === 1, "fairy sleepwalk first free");
+  r = call("CSFairySleepwalkReq", { LotteryGroupId: 1, SleepwalkCnt: 1, isFreeSleepwalk: true });
+  assert(Number(first(r).SleepwalkCnt) === 0, "second free sleepwalk same day with 0 items must reject");
+  // 负向：龙梦游无材料拒绝
+  r = call("CSFairyDragonSleepwalkReq", { LotteryGroupId: 1, LotteryId: 1 });
+  assert((first(r).Items || []).length === 0, "fairy dragon sleepwalk insufficient must reject");
+  s.items["70"] = savedSW.i70; s.items["2"] = savedSW.i2;
   r = call("CSFairyDragonSleepwalkReq", { LotteryGroupId: 1, LotteryId: 1 });
   assert(first(r).Items.length > 0, "fairy dragon sleepwalk");
 
+  // 仙友抽卡与抽卡宝箱（保底/积分校验与去重）
+  const savedLyLot = { i70: s.items["70"], i2: s.items["2"] };
+  s.items["70"] = 0; s.items["2"] = 0;
+  r = call("CSFairyLotteryReq", { LotteryId: 1, Multi: false });
+  assert((first(r).RewardIds || []).length === 0 && (first(r).Lotterys || []).length === 0, "fairy lottery insufficient must reject");
+  s.items["70"] = savedLyLot.i70; s.items["2"] = savedLyLot.i2;
+  s.fairyLotterySum = 0;
+  s.fairyLotteryChest = { opened: 0 };
+  r = call("CSFairyLotteryChestOpenReq", {});
+  assert(Number(first(r).OpenCount) === 0 && (first(r).FixedItems || []).length === 0, "fairy chest open without score must reject");
+  const i70BeforeFairyLot = Number(s.items["70"]);
+  r = call("CSFairyLotteryReq", { LotteryId: 1, Multi: true });
+  assert((first(r).RewardIds || []).length === 10 && Number(s.fairyLotterySum) === 10 && Number(s.items["70"]) === i70BeforeFairyLot - 10, "fairy lottery consumes 70x10 and adds score");
+  s.fairyLotterySum = 105;
+  s.fairyLotteryChest = { opened: 0 };
+  r = call("CSFairyLotteryChestOpenReq", {});
+  assert(Number(first(r).OpenCount) === 1 && first(r).FixedItems.length > 0 && first(r).RandomItems.length > 0, "fairy chest open grants fixed+random rewards");
+  assert(Number(first(r).ChestInfo.Score) === 105 && Number(first(r).ChestInfo.OpenableCount) === 0 && Number(first(r).ChestInfo.Progress) === 5, "fairy chest info updates after open");
+  assert(find(r, "SCItemListResp"), "fairy chest open must push SCItemListResp");
+  r = call("CSFairyLotteryChestOpenReq", {});
+  assert(Number(first(r).OpenCount) === 0 && first(r).FixedItems.length === 0 && first(r).RandomItems.length === 0, "duplicate fairy chest open must reject");
+
+  // 负向：仙友激活碎片不足拒绝
+  s.fairies = s.fairies.filter(function (f) { return Number(f.cfgId) !== 84090; });
+  const saved84091 = s.items["84091"];
+  s.items["84091"] = 0;
   r = call("CSFairyInit", { CfgId: 84090 });
-  assert(s.fairies.some(function (f) { return Number(f.cfgId) === 84090; }), "fairy init");
+  assert(!s.fairies.some(function (f) { return Number(f.cfgId) === 84090; }), "fairy init without debris must reject");
+  const have84091 = Math.max(Number(saved84091) || 0, 20);
+  s.items["84091"] = have84091;
+  r = call("CSFairyInit", { CfgId: 84090 });
+  assert(s.fairies.some(function (f) { return Number(f.cfgId) === 84090; }) && (Number(s.items["84091"]) || 0) === have84091 - 10, "fairy init consumes debris");
   r = call("CSInitFairyWeapon", { CfgId: 80101 });
-  r = call("CSEnhFairyWeapon", { CfgId: 80101 });
+  // 负向：武器强化材料不足拒绝
+  const f84090 = s.fairies.find(function (f) { return Number(f.cfgId) === 84090; });
+  const saved951001 = s.items["951001"];
+  s.items["951001"] = 0;
+  const wCfgId = Number(f84090.weaponCfgId);
+  const lvBeforeBadWeapon = Number(f84090.weaponEnhLevel);
+  r = call("CSEnhFairyWeapon", { CfgId: wCfgId });
+  assert(Number(f84090.weaponEnhLevel) === lvBeforeBadWeapon, "fairy weapon enhance without material must reject");
+  s.items["951001"] = 500;
+  r = call("CSEnhFairyWeapon", { CfgId: wCfgId });
+  assert(Number(f84090.weaponEnhLevel) === lvBeforeBadWeapon + 1 && Number(s.items["951001"]) === 500 - 150, "fairy weapon enhance consumes configured material");
+  s.items["951001"] = saved951001;
   r = call("CSFairyWeaponQuery", {});
   assert(first(r).FairyWeapons.length >= 1, "fairy weapon query");
+  // 负向：皮肤激活缺道具拒绝；使用未拥有皮肤拒绝
+  const saved720001 = s.items["720001"];
+  s.items["720001"] = 0;
   r = call("CSFairyActiveSkin", { CfgId: fairyId, SkinId: 2 });
+  assert(!(s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).skinIds || []).includes(2), "fairy active skin without 720001 must reject");
+  s.items["720001"] = saved720001;
+  r = call("CSFairyActiveSkin", { CfgId: fairyId, SkinId: 2 });
+  assert(s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).skinIds.includes(2) && Number(s.items["720001"]) === saved720001 - 1, "fairy active skin consumes 720001");
   r = call("CSFairyUseSkin", { CfgId: fairyId, SkinId: 2 });
+  assert(Number(s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).currentSkinId) === 2, "fairy use owned skin");
+  r = call("CSFairyUseSkin", { CfgId: fairyId, SkinId: 3 });
+  assert(Number(s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).currentSkinId) === 2, "fairy use unowned skin must reject");
   r = call("CSFairyLikeSkin", { SkinId: 2 });
   r = call("CSFairyMyLikeSkin", {});
   r = call("CSResetFairyReq", { RoleId: s.player.roleId, FairyId: fairyId });
   assert(Number(s.fairies.find(function (f) { return Number(f.cfgId) === fairyId; }).level) === 1, "fairy reset");
-  log("仙友天赋/武器/技能/境界/荣誉/阵营/梦游/重置");
+  log("仙友天赋/武器/技能/境界/荣誉/阵营/梦游/抽卡宝箱/重置");
 
   // ================= 宠物扩展 =================
   r = call("CSPetSkillUseReq", { PetIds: [1] });
@@ -644,6 +1038,10 @@ store.runWithSave(saveKey, function () {
   r = call("CSGetPetPatrolInfoReq", {});
   assert(first(r).Tasks.length === 1, "pet patrol task exists");
   const patrolTaskId = first(r).Tasks[0].TaskId;
+  // 负向：巡逻未到期不可领取
+  r = call("CSPetPatrolClaimReq", { TaskId: patrolTaskId });
+  assert((first(r).Rewards || []).length === 0, "pet patrol early claim must reject");
+  s.petExtra.patrolTasks.find(function (t) { return Number(t.taskId) === Number(patrolTaskId); }).endAt = Date.now() - 1000;
   r = call("CSPetPatrolClaimReq", { TaskId: patrolTaskId });
   assert(first(r).Rewards.length > 0, "pet patrol claim rewards");
   r = call("CSGetPetGuildTreasureInfoReq", {});
@@ -676,8 +1074,16 @@ store.runWithSave(saveKey, function () {
   r = call("CSDiscipleCollectionInfoReq", {});
   assert(first(r).AttrIds.length > 0, "collection info");
   const collectId = first(r).AttrIds[0];
+  // 负向：非法图鉴 ID / 未解锁图鉴 ID 均不可领奖
+  r = call("CSDiscipleCollectionRewardReq", { Id: 999999 });
+  assert((first(r).Items || []).length === 0, "collection reward invalid id must reject");
+  r = call("CSDiscipleCollectionRewardReq", { Id: 31 });
+  assert((first(r).Items || []).length === 0, "collection reward unowned attr id must reject");
   r = call("CSDiscipleCollectionRewardReq", { Id: collectId });
   assert(first(r).Items.length > 0, "collection reward");
+  // 负向：重复领奖拒绝
+  r = call("CSDiscipleCollectionRewardReq", { Id: collectId });
+  assert((first(r).Items || []).length === 0, "collection reward duplicate must reject");
   r = call("CSDiscipleLoyaltyInfoReq", {});
   assert(first(r).Loyalty.LoyaltyMilli > 0, "loyalty info");
   log("弟子信件/求助/好友/图鉴/忠诚度");

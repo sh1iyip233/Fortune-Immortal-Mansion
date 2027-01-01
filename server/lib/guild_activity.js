@@ -186,6 +186,12 @@ function createGuildActivity(api, C) {
   }
 
   // ======================= 周 Boss =======================
+  function weekBossConst(key, fallback) {
+    const rows = C.table("guildweekboss_tbguildweekbossconstant");
+    if (rows && rows[0] && rows[0][key] !== undefined && rows[0][key] !== null) return rows[0][key];
+    return constVal(key, fallback);
+  }
+
   function weekDayBossId() {
     const rows = C.table("guildweekboss_tbguildweekbossday");
     if (!rows.length) return 0;
@@ -266,19 +272,28 @@ function createGuildActivity(api, C) {
     return { X: 400 + (bossId % 100), Y: 400 + (bossId % 70), Vwid: 1 };
   }
 
-  function weekBossRewardEligible(row, wb, rank) {
+  function weekBossRewardEligible(row, wb, roleId, rank) {
     const type = Number(row.rewards_type) || 0;
     const p1 = Number(row.param1) || 0;
     const p2 = Number(row.param2) || 0;
-    const maxAttacks = Object.keys(wb.attackCountByRole).reduce(function (m, k) {
-      return Math.max(m, Number(wb.attackCountByRole[k]) || 0);
-    }, 0);
+    const rid = Number(roleId) || 0;
+    const attacks = Number((wb && wb.attackCountByRole && wb.attackCountByRole[String(rid)]) || 0);
+    const damage = Number((wb && wb.damageByRole && wb.damageByRole[String(rid)]) || 0);
+    const hasParticipated = attacks > 0 && damage > 0;
+    const actualRank = hasParticipated ? (Number(rank) || 0) : 0;
     const bossIds = Array.isArray(row.boss_id) ? row.boss_id.map(Number) : [];
-    if (bossIds.length && wb.bossId && bossIds.indexOf(Number(wb.bossId)) < 0) return false;
-    if (type === 1) return maxAttacks >= p1 && p1 > 0;
-    if (type === 2 || type === 5 || type === 6) return (Number(wb.totalDamage) || 0) >= p1 && p1 > 0;
-    if (type === 3 || type === 4) return rank >= p1 && rank <= p2;
+    if (bossIds.length && bossIds.indexOf(Number(wb && wb.bossId)) < 0) return false;
+    if (!hasParticipated) return false;
+    if (type === 1) return p1 > 0 ? attacks >= p1 : true;
+    if (type === 2 || type === 5 || type === 6) return p1 > 0 && damage >= p1;
+    if (type === 3 || type === 4) return actualRank > 0 && actualRank >= p1 && actualRank <= p2;
     return false;
+  }
+
+  function weekBossSelfRank(rows, roleId) {
+    const active = (rows || []).filter(function (r) { return Number(r && r.damage) > 0; });
+    const idx = active.findIndex(function (r) { return Number(r.roleId) === Number(roleId); });
+    return idx >= 0 ? idx + 1 : 0;
   }
 
   function armyDetail(fairys, combat, formationType) {
@@ -357,6 +372,8 @@ function createGuildActivity(api, C) {
     const t = g.guildTreasure;
     if (!Array.isArray(t.fetchList)) t.fetchList = [];
     if (!t.bigClaimDay || typeof t.bigClaimDay !== "object") t.bigClaimDay = {};
+    if (typeof t.fetchDay !== "string") t.fetchDay = "";
+    if (typeof t.claimDay !== "string") t.claimDay = "";
     if (!Number(t.version)) t.version = 0;
     return t;
   }
@@ -611,15 +628,15 @@ function createGuildActivity(api, C) {
       return [{ name: "SCGuildWeeklyStarMarkResultViewedResp", obj: { Error: 0, WeekStartMs: weekMs } }];
     },
 
-    // ---------------- 单 Boss（无对应 SC 回包：仅以推送/状态更新反馈） ----------------
+    // ---------------- 单 Boss（无专属 SC 回包：以真实状态驱动的有效 SC 帧反馈） ----------------
     CSGuildSingleBossChallengeReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (!g) return [];
+      if (!g) return [api.itemListPush(s)];
       const b = ensureSingleBoss(g);
       const roleId = roleIdOf(s);
       const dayCount = Number(b.challengeCount[String(roleId)]) || 0;
-      if (dayCount >= 3) return [];
+      if (dayCount >= 3) return [api.itemListPush(s)];
       const damage = Math.max(1000, Math.round(combatOf(s) * 10));
       b.challengeCount[String(roleId)] = dayCount + 1;
       progressTrack.bump(s, "bossBattleCount", 1);
@@ -633,7 +650,7 @@ function createGuildActivity(api, C) {
       saveAll();
       const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
       if (changed.length) saveAll();
-      const out = [];
+      const out = [api.itemListPush(s)];
       const push = changed.length && typeof api.taskChangedPush === "function" ? api.taskChangedPush(s, changed) : null;
       if (push) out.push(push);
       return out;
@@ -642,42 +659,76 @@ function createGuildActivity(api, C) {
     CSGuildSingleBossProgressRewardReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (!g) return [];
+      if (!g) return [api.itemListPush(s)];
       const b = ensureSingleBoss(g);
       const roleId = roleIdOf(s);
       const key = String(roleId);
       if (!Array.isArray(b.claimed[key])) b.claimed[key] = [];
+      const personalDamage = Number(b.damageByRole[key]) || 0;
+      const personalChallenges = Number(b.challengeCount[key]) || 0;
       const thresholds = singleBossThresholds();
       const rewards = [];
-      thresholds.forEach(function (th, i) {
-        const stage = i + 1;
-        if ((Number(b.totalDamage) || 0) >= th && b.claimed[key].indexOf(stage) < 0) {
-          const items = [
-            { ItemId: 2, ItemNum: 100 * stage },
-            { ItemId: 62, ItemNum: 50 * stage }
-          ];
-          items.forEach(function (it) {
-            if (api.addItem) api.addItem(s, it.ItemId, it.ItemNum);
-            rewards.push(it);
-          });
-          b.claimed[key].push(stage);
-        }
-      });
-      if (rewards.length) {
-        saveAll();
-        return [api.itemListPush(s)];
+      if (personalChallenges > 0 && personalDamage > 0) {
+        thresholds.forEach(function (th, i) {
+          const stage = i + 1;
+          if (personalDamage >= th && b.claimed[key].indexOf(stage) < 0) {
+            const items = [
+              { ItemId: 2, ItemNum: 100 * stage },
+              { ItemId: 62, ItemNum: 50 * stage }
+            ];
+            items.forEach(function (it) {
+              if (api.addItem) api.addItem(s, it.ItemId, it.ItemNum);
+              rewards.push(it);
+            });
+            b.claimed[key].push(stage);
+          }
+        });
       }
-      return [];
+      if (rewards.length) saveAll();
+      const out = [api.itemListPush(s)];
+      if (rewards.length && api.taskChangedPush) {
+        const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
+        if (changed.length) {
+          saveAll();
+          const push = api.taskChangedPush(s, changed);
+          if (push) out.push(push);
+        }
+      }
+      return out;
     },
 
     CSGuildSingleBossRankListReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (g) {
-        ensureSingleBoss(g);
-        saveAll();
+      const roleId = roleIdOf(s);
+      if (!g) {
+        const selfSimple = { RoleId: roleId, Name: (s.player && s.player.name) || "道友", Score: 0, Rank: 0 };
+        return [{ name: "SCQueryGuildWeekBossRankListResp", obj: { RankList: [], SelfRank: selfSimple } }];
       }
-      return [];
+      const b = ensureSingleBoss(g);
+      const rows = Object.keys(b.damageByRole).map(function (k) {
+        return { roleId: Number(k) || 0, damage: Number(b.damageByRole[k]) || 0 };
+      }).filter(function (r) { return r.roleId > 0 && r.damage > 0; })
+        .sort(function (a, c) { return (c.damage - a.damage) || (a.roleId - c.roleId); });
+      b.rankList = rows.map(function (r, i) {
+        return { Rank: i + 1, RoleId: r.roleId, Damage: r.damage };
+      });
+      const rankList = rows.map(function (r, i) {
+        const simple = C.memberSimple(g, r.roleId, s);
+        simple.Score = r.damage;
+        simple.Rank = i + 1;
+        return simple;
+      });
+      const selfRow = rows.find(function (r) { return r.roleId === roleId; });
+      const selfRank = selfRow ? rows.indexOf(selfRow) + 1 : 0;
+      const selfSimple = selfRow ? C.memberSimple(g, roleId, s) : C.memberSimple(g, roleId, s);
+      selfSimple.Score = selfRow ? selfRow.damage : 0;
+      selfSimple.Rank = selfRank;
+      saveAll();
+      return [{
+        name: "SCQueryGuildWeekBossRankListResp",
+        obj: { RankList: rankList, SelfRank: selfSimple }
+      }];
     },
 
     // ---------------- 仙门周 Boss ----------------
@@ -697,8 +748,9 @@ function createGuildActivity(api, C) {
       const wb = ensureWeekBoss(g);
       const roleId = roleIdOf(s);
       const rows = weekBossRank(g, s, wb);
-      const selfIdx = rows.findIndex(function (r) { return r.roleId === roleId; });
+      const selfRank = weekBossSelfRank(rows, roleId);
       const selfDamage = Number(wb.damageByRole[String(roleId)]) || 0;
+      const selfAttacks = Number(wb.attackCountByRole[String(roleId)]) || 0;
       const bestRole = rows[0] || null;
       const bestStep = bestRole ? bestRole.simple : C.memberSimple(g, roleId, s);
       const claimed = wb.claimedByRole[String(roleId)] || [];
@@ -706,25 +758,22 @@ function createGuildActivity(api, C) {
       C.table("guildweekboss_tbguildweekbossreward").forEach(function (row) {
         const rid = Number(row.id) || 0;
         if (rid <= 0 || claimed.indexOf(rid) >= 0) return;
-        if (weekBossRewardEligible(row, wb, 1)) eligible.push(rid);
+        if (weekBossRewardEligible(row, wb, roleId, selfRank)) eligible.push(rid);
       });
-      const maxAttacks = Object.keys(wb.attackCountByRole).reduce(function (m, k) {
-        return Math.max(m, Number(wb.attackCountByRole[k]) || 0);
-      }, 0);
-      const maxChallenge = Math.max(1, Number(constVal("weekboss_max_challenge_num", 3)) || 3);
+      const maxChallenge = Math.max(1, Number(weekBossConst("weekboss_max_challenge_num", 3)) || 3);
       saveAll();
       return [{
         name: "SCQueryGuildWeekBossActInfoResp",
         obj: {
           Status: wb.bossId ? 1 : 0,
           BossIdMap: wb.bossId ? { [String(wb.bossId)]: 1 } : {},
-          AttackCount: Math.min(maxChallenge, maxAttacks),
+          AttackCount: Math.min(maxChallenge, selfAttacks),
           NextTimeMs: nextResetMs(),
           TotalGuildDamage: Number(wb.totalDamage) || 0,
           BossPos: weekBossPos(wb),
           MaxDamage: Number(wb.maxDamage) || 0,
           RewardIdList: eligible,
-          Rank: selfIdx >= 0 ? selfIdx + 1 : 0,
+          Rank: selfRank,
           Damage: selfDamage,
           BestGuildInfo: { RoleSimple: bestStep, GuildSimple: guildSimple(g, s), Damage: Number(wb.totalDamage) || 0 },
           BestRoleInfo: { RoleSimple: bestStep, GuildSimple: guildSimple(g, s), Damage: bestRole ? bestRole.damage : 0 }
@@ -831,6 +880,8 @@ function createGuildActivity(api, C) {
       const roleId = roleIdOf(s);
       if (!g) return [{ name: "SCGetGuildWeekBossDamageRewardResp", obj: { Rewards: [], RewardIdList: [] } }];
       const wb = ensureWeekBoss(g);
+      const rows = weekBossRank(g, s, wb);
+      const selfRank = weekBossSelfRank(rows, roleId);
       const key = String(roleId);
       if (!Array.isArray(wb.claimedByRole[key])) wb.claimedByRole[key] = [];
       const requested = Array.isArray(body && body.RewardIdList) ? body.RewardIdList.map(Number).filter(function (n) { return n > 0; }) : [];
@@ -841,7 +892,7 @@ function createGuildActivity(api, C) {
       candidates.forEach(function (rid) {
         if (!rid || wb.claimedByRole[key].indexOf(rid) >= 0) return;
         const row = table.find(function (r) { return Number(r.id) === rid; });
-        if (!row || !weekBossRewardEligible(row, wb, 1)) return;
+        if (!row || !weekBossRewardEligible(row, wb, roleId, selfRank)) return;
         C.pairsToItems(row.rewards).forEach(function (it) {
           if (api.addItem) api.addItem(s, it.ItemId, it.ItemNum);
           rewards.push(it);
@@ -925,21 +976,49 @@ function createGuildActivity(api, C) {
       if ((Number(bs.currPrice) || 0) >= (Number(bs.originPrice) || 0) || !bs.records.length) {
         return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2701, BuyItems: [] } }];
       }
-      const reqItems = Array.isArray(body && body.BuyItems) ? body.BuyItems : [];
-      const buyItems = (reqItems.length ? reqItems : bs.buyItems).map(function (it) {
-        return { ItemId: Number(it && (it.ItemId || it.itemId)) || 0, Count: Math.max(1, Number(it && (it.Count || it.count)) || 1), DeadTime: 0 };
+      // 仅允许购买服务端每天配置的商品（ItemId 必须匹配且数量不超过配置上限），
+      // 禁止客户端传入任意道具或超大数量低价套利。
+      const serverItems = (bs.buyItems || []).map(function (it) {
+        return {
+          ItemId: Number(it && (it.ItemId || it.itemId)) || 0,
+          Count: Math.max(1, Number(it && (it.Count || it.count)) || 1),
+          DeadTime: Number(it && it.DeadTime) || 0
+        };
       }).filter(function (it) { return it.ItemId > 0; });
+      if (!serverItems.length) {
+        return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2700, BuyItems: [] } }];
+      }
+      const reqItems = Array.isArray(body && body.BuyItems) ? body.BuyItems : [];
+      const buyMap = {};
+      if (!reqItems.length) {
+        serverItems.forEach(function (it) { buyMap[String(it.ItemId)] = it.Count; });
+      } else {
+        for (let i = 0; i < reqItems.length; i++) {
+          const raw = reqItems[i] || {};
+          const iid = Number(raw.ItemId || raw.itemId) || 0;
+          const cnt = Number(raw.Count || raw.count) || 0;
+          const conf = serverItems.find(function (si) { return si.ItemId === iid; });
+          if (!conf || !(iid > 0) || !(cnt > 0) || cnt > conf.Count) {
+            return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2700, BuyItems: [] } }];
+          }
+          buyMap[String(iid)] = (Number(buyMap[String(iid)]) || 0) + cnt;
+          if (buyMap[String(iid)] > conf.Count) {
+            return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2700, BuyItems: [] } }];
+          }
+        }
+      }
+      const buyItems = Object.keys(buyMap).map(function (k) {
+        return { ItemId: Number(k) || 0, Count: Number(buyMap[k]) || 0, DeadTime: 0 };
+      }).filter(function (it) { return it.ItemId > 0 && it.Count > 0; });
       if (!buyItems.length) {
         return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2700, BuyItems: [] } }];
       }
       const price = Number(bs.currPrice) || 0;
-      if (price > 0 && (Number(s.items["2"]) || 0) < price) {
-        return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2703, BuyItems: [] } }];
+      if (!(price > 0) || price >= (Number(bs.originPrice) || 0)) {
+        return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2701, BuyItems: [] } }];
       }
-      if (price > 0) {
-        const left = (Number(s.items["2"]) || 0) - price;
-        if (left > 0) s.items["2"] = left; else delete s.items["2"];
-        progressTrack.trackItemSpent(s, 2, price);
+      if ((Number(s.items["2"]) || 0) < price || !C.consumeItems(s, 2, price)) {
+        return [{ name: "SCGuildBargainStoreBuyResp", obj: { Result: 2703, BuyItems: [] } }];
       }
       const granted = [];
       buyItems.forEach(function (it) {
@@ -979,26 +1058,34 @@ function createGuildActivity(api, C) {
       return [{ name: "SCGuildBargainStoreFakeTimesResp", obj: { Result: 0 } }];
     },
 
-    // ---------------- 仙门宝库（无 SC 回包，使用背包推送反馈） ----------------
+    // ---------------- 仙门宝库（无专属 SC 回包：以真实背包状态 SC 帧反馈） ----------------
     CSGuildTreasureFetchListReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (!g) return [];
+      if (!g) return [api.itemListPush(s)];
       const t = ensureTreasure(g);
-      t.fetchList = defaultTreasureItems(g);
-      t.version = (Number(t.version) || 0) + 1;
-      t.fetchDay = C.dayKey(nowSec());
-      saveAll();
-      return [];
+      const day = C.dayKey(nowSec());
+      if (t.claimDay === day) {
+        // 今日已领取过，禁止再次刷新列表刷道具。
+        t.fetchList = [];
+      } else if (t.fetchDay !== day || !t.fetchList.length) {
+        t.fetchList = defaultTreasureItems(g);
+        t.fetchDay = day;
+        t.version = (Number(t.version) || 0) + 1;
+        saveAll();
+      }
+      return [api.itemListPush(s)];
     },
 
     CSGuildTakeTreasureAllReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (!g) return [];
+      if (!g) return [api.itemListPush(s)];
       const t = ensureTreasure(g);
+      const day = C.dayKey(nowSec());
+      if (t.claimDay === day) return [api.itemListPush(s)];
       const list = (t.fetchList || []).slice();
-      if (!list.length) return [];
+      if (!list.length) return [api.itemListPush(s)];
       const items = [];
       list.forEach(function (it) {
         const iid = Number(it.ItemId) || 0;
@@ -1009,20 +1096,20 @@ function createGuildActivity(api, C) {
         }
       });
       t.fetchList = [];
+      t.claimDay = day;
       saveAll();
-      const out = [];
-      if (items.length && api.itemListPush) out.push(api.itemListPush(s));
+      const out = [api.itemListPush(s)];
       return out;
     },
 
     CSGuildTakeBigTreasureReq: function (ctx, body) {
       const s = store.get();
       const g = C.ensureGuild(s);
-      if (!g) return [];
+      if (!g) return [api.itemListPush(s)];
       const t = ensureTreasure(g);
       const roleId = roleIdOf(s);
       const day = C.dayKey(nowSec());
-      if (t.bigClaimDay[String(roleId)] === day) return [];
+      if (t.bigClaimDay[String(roleId)] === day) return [api.itemListPush(s)];
       const lv = Math.max(1, Number(g.level) || 1);
       const items = [
         { ItemId: 2, ItemNum: 500 * lv },

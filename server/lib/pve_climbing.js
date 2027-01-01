@@ -18,13 +18,22 @@ module.exports = function createClimbingHandlers(api, C) {
 
   function portRow(levelId) {
     const rows = portRows();
-    return rows.find(function (r) { return num(r.id) === num(levelId); }) || rows[num(levelId) - 1] || null;
+    return rows.find(function (r) { return num(r.id) === num(levelId); }) || null;
   }
 
   function portOrdinal(levelId) {
     const rows = portRows();
     const idx = rows.findIndex(function (r) { return num(r.id) === num(levelId); });
-    return idx >= 0 ? idx + 1 : Math.max(1, num(levelId) - 10000);
+    if (idx >= 0) return idx + 1;
+    const lv = num(levelId);
+    return lv >= 10001 ? Math.max(1, lv - 10000) : 0;
+  }
+
+  function levelPassed(st, levelId) {
+    const lv = num(levelId);
+    if (!(lv > 0) || !portRow(lv)) return false;
+    if (st.passedLevels.indexOf(lv) >= 0) return true;
+    return portOrdinal(st.level) > portOrdinal(lv);
   }
 
   function chapters() {
@@ -103,42 +112,61 @@ module.exports = function createClimbingHandlers(api, C) {
         const result = num(b.roundResult);
         const out = [];
         let items = [];
+        const row = portRow(level);
+        // 非法层或越级挑战（高于当前进度的层）直接拒绝，不计奖不推进
+        if (!row || portOrdinal(level) > portOrdinal(st.level)) {
+          return [{
+            name: "SCClimbingFightResultResp",
+            obj: {
+              level: level,
+              roundResult: 0,
+              Items: [],
+              ClimbingInfo: infoObj(s),
+              BattleReportUrl: ""
+            }
+          }];
+        }
+        let effectiveResult = 0;
+        let firstClear = false;
         if (result === 1) {
-          if (st.passedLevels.indexOf(level) < 0) st.passedLevels.push(level);
-          const row = portRow(level);
-          if (row) {
+          effectiveResult = 1;
+          const alreadyPassed = st.passedLevels.indexOf(level) >= 0;
+          if (!alreadyPassed) {
+            firstClear = true;
+            st.passedLevels.push(level);
             items = C.grantItems(s, row.reward);
             if (items.length) C.pushItems(s, out);
+            if (st.rewardedLevels.indexOf(level) < 0) st.rewardedLevels.push(level);
+            const next = nextPortId(level);
+            if (portOrdinal(next) > portOrdinal(st.level)) st.level = next;
           }
-          const next = nextPortId(level);
-          if (portOrdinal(next) > portOrdinal(st.level)) st.level = next;
           st.winCount = num(st.winCount) + 1;
         } else {
           st.loseCount = num(st.loseCount) + 1;
         }
-        const levelRow = portRow(level);
         const reportUrl = "climbing-" + level + "-" + Date.now();
         st.reports.unshift({
           Combat: Math.round(typeof api.playerCombatScore === "function" ? api.playerCombatScore(s) : 1),
           Level: level,
           SoliderLevel: 1,
-          WinLose: result === 1 ? 1 : 0,
+          WinLose: effectiveResult === 1 ? 1 : 0,
           ReportUrl: reportUrl,
           Battles: []
         });
         if (st.reports.length > 50) st.reports.length = 50;
-        C.save(s);
+        // 先评估并推送任务进度，再落盘，避免任务状态修改丢失
+        if (firstClear && typeof api.evaluateTasks === "function") C.pushTasks(s, out);
         out.unshift({
           name: "SCClimbingFightResultResp",
           obj: {
             level: level,
-            roundResult: result === 1 ? 1 : 0,
+            roundResult: effectiveResult,
             Items: items,
             ClimbingInfo: infoObj(s),
             BattleReportUrl: reportUrl
           }
         });
-        if (levelRow && result === 1 && typeof api.evaluateTasks === "function") C.pushTasks(s, out);
+        C.save(s);
         return out;
       },
 
@@ -152,29 +180,26 @@ module.exports = function createClimbingHandlers(api, C) {
         let items = [];
         if (rewardType === 1 || rewardType === 2 || rewardType === 3) {
           const ms = milestones();
-          const matched = ms.filter(function (m) { return !b.level || num(m.port_id) === level; });
-          const target = matched.find(function (m) {
-            return rewardType === 3
-              ? st.rewardedPersonalMilestone.indexOf(num(m.id)) < 0
-              : st.rewardedMilestone.indexOf(num(m.id)) < 0;
-          }) || matched[0] || null;
+          const bucket = rewardType === 3 ? st.rewardedPersonalMilestone : st.rewardedMilestone;
+          let target = null;
+          if (num(b.level) > 0) {
+            target = ms.find(function (m) { return num(m.port_id) === level; }) || null;
+          } else {
+            target = ms.find(function (m) {
+              return bucket.indexOf(num(m.id)) < 0 && levelPassed(st, num(m.port_id));
+            }) || null;
+          }
           if (target) {
             const id = num(target.id);
-            const bucket = rewardType === 3 ? st.rewardedPersonalMilestone : st.rewardedMilestone;
-            if (bucket.indexOf(id) < 0) {
+            const portId = num(target.port_id);
+            if (bucket.indexOf(id) < 0 && levelPassed(st, portId)) {
               items = C.grantItems(s, target.reward);
               bucket.push(id);
-            }
-          } else {
-            const row = portRow(level);
-            if (row && st.rewardedLevels.indexOf(level) < 0) {
-              items = C.grantItems(s, row.reward);
-              st.rewardedLevels.push(level);
             }
           }
         } else {
           const row = portRow(level);
-          if (row && st.rewardedLevels.indexOf(level) < 0) {
+          if (row && levelPassed(st, level) && st.rewardedLevels.indexOf(level) < 0) {
             items = C.grantItems(s, row.reward);
             st.rewardedLevels.push(level);
           }

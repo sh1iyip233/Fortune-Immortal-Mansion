@@ -287,7 +287,17 @@ module.exports = function createPetDiscipleHandlers(api, C) {
         const idx = pe.patrolTasks.findIndex(function (t) { return num(t.taskId) === taskId; });
         const rewards = [];
         if (idx >= 0) {
-          const task = pe.patrolTasks.splice(idx, 1)[0];
+          const task = pe.patrolTasks[idx];
+          if (num(task.endAt) > Date.now()) {
+            return [
+              {
+                name: "SCPetPatrolClaimResp",
+                obj: { Rewards: [], GuildTreasure: {} }
+              },
+              api.itemListPush(s)
+            ];
+          }
+          pe.patrolTasks.splice(idx, 1);
           const row = treasureRow(task.treasureId);
           if (row && num(row.reward) > 0) {
             C.grantItems(s, C.rewardItems(num(row.reward)), rewards);
@@ -529,21 +539,22 @@ module.exports = function createPetDiscipleHandlers(api, C) {
       CSDiscipleCollectionInfoReq: function (ctx, body) {
         const s = store.get();
         const ds = C.discipleSocialState(s);
-        if (!ds.collectionAttrs.length) {
-          // 使用弟子属性配置填充图鉴属性列表；实际拥有弟子时优先展示其属性。
-          const owned = [];
-          (s.apprentices || []).forEach(function (a) {
-            (Array.isArray(a.attrs) ? a.attrs : []).forEach(function (id) {
-              if (num(id) > 0 && owned.indexOf(num(id)) < 0) owned.push(num(id));
-            });
+        // 同步已拥有弟子的真实属性到图鉴已解锁列表，不伪造未拥有属性。
+        const owned = [];
+        (s.apprentices || []).forEach(function (a) {
+          (Array.isArray(a.attrs) ? a.attrs : []).forEach(function (id) {
+            const aid = num(id);
+            if (aid > 0 && owned.indexOf(aid) < 0) owned.push(aid);
           });
-          if (owned.length) ds.collectionAttrs = owned;
-          else {
-            const rows = C.table("disciple_tbdiscipleattr").slice(0, 12);
-            ds.collectionAttrs = rows.map(function (r) { return num(r.id); }).filter(function (n) { return n > 0; });
+        });
+        let changed = false;
+        owned.forEach(function (aid) {
+          if (ds.collectionAttrs.indexOf(aid) < 0) {
+            ds.collectionAttrs.push(aid);
+            changed = true;
           }
-          store.save();
-        }
+        });
+        if (changed) store.save();
         return [{
           name: "SCDiscipleCollectionNotify",
           obj: { AttrIds: ds.collectionAttrs.map(num), ClaimedIds: ds.collectionClaimed.map(num) }
@@ -555,11 +566,18 @@ module.exports = function createPetDiscipleHandlers(api, C) {
         const ds = C.discipleSocialState(s);
         const id = num(body && body.Id);
         const items = [];
-        if (id > 0 && ds.collectionClaimed.indexOf(id) < 0) {
+        const attrRow = id > 0 ? C.table("disciple_tbdiscipleattr").find(function (r) { return num(r.id) === id; }) : null;
+        const unlocked = id > 0 && (
+          ds.collectionAttrs.indexOf(id) >= 0 ||
+          (s.apprentices || []).some(function (a) {
+            return Array.isArray(a.attrs) && a.attrs.map(num).indexOf(id) >= 0;
+          })
+        );
+        if (id > 0 && attrRow && unlocked && ds.collectionClaimed.indexOf(id) < 0) {
+          if (ds.collectionAttrs.indexOf(id) < 0) ds.collectionAttrs.push(id);
           ds.collectionClaimed.push(id);
-          const attrRow = C.table("disciple_tbdiscipleattr").find(function (r) { return num(r.id) === id; });
-          const amount = Math.max(100, attrRow ? num(attrRow.power, 1000) : 500);
-          C.grantItems(s, [{ ItemId: 3, ItemNum: amount }, { ItemId: 80001, ItemNum: Math.max(50, amount / 10) }], items);
+          const amount = Math.max(100, num(attrRow.power, 1000));
+          C.grantItems(s, [{ ItemId: 3, ItemNum: amount }, { ItemId: 80001, ItemNum: Math.max(50, Math.floor(amount / 10)) }], items);
           api.evaluateTasks(s);
           store.save();
         }

@@ -37,22 +37,51 @@ module.exports = function createDujieHandlers(api, C) {
     return C.grantItems(s, C.pairListToItems(pairs), out);
   }
 
+  function ensureDujieTrack(d) {
+    if (!Array.isArray(d.completedIds)) d.completedIds = [];
+    if (!d.claimedRewardIds || typeof d.claimedRewardIds !== "object") d.claimedRewardIds = {};
+    if (!Number.isFinite(Number(d.cooldownEnd))) d.cooldownEnd = 0;
+    if (!Number.isFinite(Number(d.lastFinishedAt))) d.lastFinishedAt = 0;
+    return d;
+  }
+
+  function dujieRequirementMet(s, row) {
+    if (!row) return false;
+    const needLv = num(row.dujie_time, 0);
+    if (needLv <= 0) return true;
+    const clubLv = typeof api.buildingLevel === "function" ? num(api.buildingLevel(s, 1001)) : 0;
+    const realmLv = num(s.player && s.player.realm, 1);
+    return Math.max(clubLv, realmLv) >= needLv;
+  }
+
   return {
     selfInfoObj: selfInfoObj,
     handlers: {
       CSDuJieWorldStartReq: function (ctx, body) {
         const s = store.get();
-        const d = C.dujieState(s);
+        const d = ensureDujieTrack(C.dujieState(s));
         const rows = dujieRows();
-        let duJieId = num(body && body.DuJieId);
-        if (!rows.some(function (r) { return num(r.id) === duJieId; })) {
-          duJieId = rows.length ? num(rows[0].id) : 1;
-        }
+        const requestedId = num(body && body.DuJieId);
+        const row = rows.find(function (r) { return num(r.id) === requestedId; }) || null;
         const nowMs = Date.now();
+        const fail = function () {
+          return [
+            { name: "SCDuJieWorldStartResp", obj: { DuJieId: requestedId } },
+            { name: "SCQuerySingleBuildingDuJieResp", obj: { SelfInfo: selfInfoObj(s) } }
+          ];
+        };
+        if (!row) return fail();
+        if (!dujieRequirementMet(s, row)) return fail();
+        if (d.active && !d.active.finished) return fail();
+        if (num(d.cooldownEnd) > nowMs) return fail();
+        const duJieId = num(row.id);
+        if (d.completedIds.indexOf(duJieId) >= 0) return fail();
+        const durationMs = Math.max(0, num(row.dujie_cd, 0));
         d.active = {
           duJieId: duJieId,
           code: "DJ" + num(s.player.roleId) + "-" + duJieId,
           startAt: nowMs,
+          endAt: nowMs + durationMs,
           duJieType: 1,
           finished: false
         };
@@ -68,31 +97,40 @@ module.exports = function createDujieHandlers(api, C) {
 
       CSDuJieFinishedReq: function (ctx, body) {
         const s = store.get();
-        const d = C.dujieState(s);
-        const row = activeRow(s);
+        const d = ensureDujieTrack(C.dujieState(s));
         const rewards = [];
-        if (!d.active) {
-          d.active = {
-            duJieId: row ? num(row.id) : 1,
-            code: "DJ" + num(s.player.roleId),
-            startAt: Date.now(),
-            duJieType: num(body && body.DuJieType, 1)
-          };
+        const nowMs = Date.now();
+        const active = d.active && typeof d.active === "object" ? d.active : null;
+        const reject = function () {
+          return [
+            { name: "SCDuJieFinishedResp", obj: {} },
+            { name: "SCQueryBuildingDuJieReward", obj: { DuJieRewardCntUsed: num(d.rewardCntUsed), DuJieStatus: num(d.duJieStatus) } }
+          ];
+        };
+        if (!active || active.finished) return reject();
+        const duJieId = num(active.duJieId);
+        const row = dujieRows().find(function (r) { return num(r.id) === duJieId; }) || null;
+        // 必须先由 Start 发起并等待 CD 到期，且同一境界渡劫奖励只能领取一次。
+        if (!row || !dujieRequirementMet(s, row) || num(active.endAt) > nowMs || d.completedIds.indexOf(duJieId) >= 0) {
+          return reject();
         }
-        if (!d.active.finished) {
-          d.active.finished = true;
-          d.active.finishedAt = Date.now();
-          d.duJieStatus = 2;
-          if (row) grantDujieRewards(s, row.dujie_reward, rewards);
-          d.history.push({
-            duJieId: num(d.active.duJieId),
-            finishedAt: d.active.finishedAt,
-            rewards: rewards
-          });
-          if (d.history.length > 30) d.history = d.history.slice(-30);
-          api.evaluateTasks(s);
-          store.save();
-        }
+        active.finished = true;
+        active.finishedAt = nowMs;
+        d.duJieStatus = 2;
+        grantDujieRewards(s, row.dujie_reward, rewards);
+        d.completedIds.push(duJieId);
+        d.lastFinishedAt = nowMs;
+        d.cooldownEnd = nowMs + Math.max(0, num(row.dujie_cd, 0));
+        d.claimedRewardIds[String(duJieId)] = true;
+        d.lastRewardClaimId = duJieId;
+        d.history.push({
+          duJieId: duJieId,
+          finishedAt: active.finishedAt,
+          rewards: rewards
+        });
+        if (d.history.length > 30) d.history = d.history.slice(-30);
+        api.evaluateTasks(s);
+        store.save();
         const out = [
           { name: "SCDuJieFinishedResp", obj: {} },
           { name: "SCQueryBuildingDuJieReward", obj: { DuJieRewardCntUsed: num(d.rewardCntUsed), DuJieStatus: num(d.duJieStatus) } }
@@ -136,15 +174,19 @@ module.exports = function createDujieHandlers(api, C) {
 
       CSGetBuildingDuJieReward: function (ctx, body) {
         const s = store.get();
-        const d = C.dujieState(s);
+        const d = ensureDujieTrack(C.dujieState(s));
         const rewards = [];
         const rows = dujieRows();
-        const row = rows[Math.min(num(d.rewardCntUsed) % Math.max(1, rows.length), Math.max(0, rows.length - 1))] || rows[0];
-        // 每个账号最多领取一次该阶段的渡劫奖励，重复请求不再发放。
-        if (d.lastRewardClaimId !== num(row && row.id)) {
-          if (row) grantDujieRewards(s, row.dujie_reward, rewards);
+        const completedId = Array.isArray(d.completedIds) && d.completedIds.length
+          ? num(d.completedIds[d.completedIds.length - 1])
+          : 0;
+        const row = completedId > 0 ? (rows.find(function (r) { return num(r.id) === completedId; }) || null) : null;
+        // 只有完成渡劫且该境界奖励未领过时才发放，避免重复领取或领取未完成档位。
+        if (num(d.duJieStatus) === 2 && row && !d.claimedRewardIds[String(num(row.id))]) {
+          grantDujieRewards(s, row.dujie_reward, rewards);
+          d.claimedRewardIds[String(num(row.id))] = true;
           d.rewardCntUsed = num(d.rewardCntUsed) + 1;
-          d.lastRewardClaimId = num(row && row.id);
+          d.lastRewardClaimId = num(row.id);
           store.save();
         }
         return [

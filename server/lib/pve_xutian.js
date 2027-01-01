@@ -4,6 +4,8 @@
 module.exports = function createXutianHandlers(api, C) {
   const store = C.store;
   const num = C.num;
+  const MAX_REFRESH_PER_DAY = 5;
+  const MAX_BATTLE_PER_DAY = 50;
 
   function xutianState(s) {
     const nowSec = Math.floor(C.now() / 1000);
@@ -41,7 +43,11 @@ module.exports = function createXutianHandlers(api, C) {
         nextTeamId: 1,
         formation: { FairyPositions: {}, ArtifactPositions: {}, FaBaoSkinId: 0 },
         requestIds: {},
-        revision: 1
+        revision: 1,
+        refreshCount: 0,
+        refreshDayKey: C.dayKey(),
+        battleCount: 0,
+        battleDayKey: C.dayKey()
       };
     });
     if (!Array.isArray(st.logs)) st.logs = [];
@@ -51,6 +57,14 @@ module.exports = function createXutianHandlers(api, C) {
     if (!st.formation || typeof st.formation !== "object") st.formation = { FairyPositions: {}, ArtifactPositions: {}, FaBaoSkinId: 0 };
     if (!st.requestIds || typeof st.requestIds !== "object") st.requestIds = {};
     if (!st.tags) st.tags = {};
+    if (st.refreshDayKey !== C.dayKey()) {
+      st.refreshDayKey = C.dayKey();
+      st.refreshCount = 0;
+    }
+    if (st.battleDayKey !== C.dayKey()) {
+      st.battleDayKey = C.dayKey();
+      st.battleCount = 0;
+    }
     // 体力自然恢复（每 600 秒 1 点）
     const now = Math.floor(C.now() / 1000);
     if (now >= num(st.nextEnergySec)) {
@@ -344,9 +358,12 @@ module.exports = function createXutianHandlers(api, C) {
         const s = store.get();
         const st = xutianState(s);
         const b = body || {};
+        if (num(st.energy) <= 0) {
+          return [{ name: "SCXutianExploreResp", obj: { Info: infoObj(s) } }];
+        }
         const dup = idempotent(st, b.RequestId);
         if (!dup) {
-          if (num(st.energy) > 0) st.energy = num(st.energy) - 1;
+          st.energy = num(st.energy) - 1;
           st.explored = true;
           if (!st.encounter) st.encounter = makeEncounter(s, st);
           st.marks = st.marks.filter(function (m) { return m && m.Encounter; });
@@ -360,11 +377,22 @@ module.exports = function createXutianHandlers(api, C) {
         const s = store.get();
         const st = xutianState(s);
         const b = body || {};
+        const curStage = Math.max(1, num(st.stage, 1));
+        const reqStage = num(b.Stage);
+        const targetStage = reqStage > 0 ? reqStage : curStage;
+        if (!(num(st.energy) > 0)) {
+          return [{ name: "SCXutianStageResp", obj: { Info: infoObj(s) } }];
+        }
+        if (targetStage > curStage + 1 || targetStage < curStage) {
+          return [{ name: "SCXutianStageResp", obj: { Info: infoObj(s) } }];
+        }
+        if (b.UseCompass && !C.hasItem(s, 88, 1)) {
+          return [{ name: "SCXutianStageResp", obj: { Info: infoObj(s) } }];
+        }
         const dup = idempotent(st, b.RequestId);
         if (!dup) {
-          const stage = num(b.Stage);
-          if (stage > 0) st.stage = stage;
-          if (num(st.energy) > 0) st.energy = num(st.energy) - 1;
+          st.stage = targetStage;
+          st.energy = num(st.energy) - 1;
           if (b.UseCompass) C.consumeItem(s, 88, 1);
           st.encounter = makeEncounter(s, st);
           st.revision = num(st.revision, 1) + 1;
@@ -383,12 +411,20 @@ module.exports = function createXutianHandlers(api, C) {
         const encId = num(b.EncounterId);
         const target = st.encounter && num(st.encounter.Id) === encId ? st.encounter
           : (st.marks.find(function (m) { return m.Encounter && num(m.Encounter.Id) === encId; }) || {}).Encounter;
-        if (target) {
+        if (target && num(target.State) !== 2 && encounterHp(target) > 0) {
           if (op === 3 || op === 4) {
-            // 商店兑换 / 领取型操作
+            // 商店兑换 / 领取型操作：每个遭遇仅允许领取一次
             rewards = C.grantItems(s, [{ ItemId: 2, ItemNum: 5 }]);
             target.State = 2;
-          } else {
+            target.Claimed = true;
+            if (st.encounter && num(st.encounter.Id) === num(target.Id)) st.encounter = null;
+            st.marks = st.marks.filter(function (m) { return m.Encounter && num(m.Encounter.Id) !== num(target.Id); });
+            st.revision = num(st.revision, 1) + 1;
+            if (rewards.length) C.pushItems(s, out);
+            C.save(s);
+          } else if (num(target.AttackCount) < 5 && num(st.battleCount) < MAX_BATTLE_PER_DAY) {
+            target.AttackCount = num(target.AttackCount) + 1;
+            st.battleCount = num(st.battleCount) + 1;
             const dmg = Math.max(1, battlePower(s) * 10);
             damageEncounter(target, dmg);
             st.score = num(st.score) + Math.min(dmg, 100);
@@ -400,10 +436,10 @@ module.exports = function createXutianHandlers(api, C) {
             } else {
               addLog(s, st, 1, 0, C.roleSimple(s), target, dmg);
             }
+            st.revision = num(st.revision, 1) + 1;
+            if (rewards.length) C.pushItems(s, out);
+            C.save(s);
           }
-          st.revision = num(st.revision, 1) + 1;
-          if (rewards.length) C.pushItems(s, out);
-          C.save(s);
         }
         out.unshift({ name: "SCXutianEncounterOperateResp", obj: { Info: infoObj(s), Rewards: rewards } });
         return out;
@@ -420,7 +456,11 @@ module.exports = function createXutianHandlers(api, C) {
         const target = (b.Mark && b.Mark.EncounterId ? null : null) || st.encounter;
         let rewards = [];
         let outcome = null;
-        if (target && (!b.EncounterId || num(b.EncounterId) === num(target.Id))) {
+        if (target && (!b.EncounterId || num(b.EncounterId) === num(target.Id)) &&
+            num(target.State) !== 2 && encounterHp(target) > 0 &&
+            num(st.battleCount) < MAX_BATTLE_PER_DAY && num(target.AttackCount) < 5) {
+          st.battleCount = num(st.battleCount) + 1;
+          target.AttackCount = num(target.AttackCount) + 1;
           const dmg = Math.max(1, battlePower(s) * 12);
           damageEncounter(target, dmg);
           if (encounterHp(target) <= 0) {
@@ -428,6 +468,7 @@ module.exports = function createXutianHandlers(api, C) {
             outcome = { Result: 1, Killed: true, Damage: dmg, RewardOwnerId: num(s.player.roleId) };
             addLog(s, st, 2, 1, C.roleSimple(s), target, dmg);
             st.encounter = null;
+            st.marks = st.marks.filter(function (m) { return m.Encounter && num(m.Encounter.Id) !== num(target.Id); });
             st.pendingBattleReportId = "xutian-report-" + num(target.Id);
             if (b.Done) st.pendingBattleReportId = "";
           } else {
@@ -521,14 +562,21 @@ module.exports = function createXutianHandlers(api, C) {
         const s = store.get();
         const st = xutianState(s);
         const b = body || {};
+        if (num(st.buyCount) >= 5) {
+          return [{ name: "SCXutianBuyEnergyResp", obj: { Info: infoObj(s) } }];
+        }
+        if (!C.hasItem(s, 3, 100)) {
+          return [{ name: "SCXutianBuyEnergyResp", obj: { Info: infoObj(s) } }];
+        }
         const dup = idempotent(st, b.RequestId);
-        if (!dup && num(st.buyCount) < 5) {
-          if (!C.consumeItem(s, 3, 100)) { /* 资源不足时仍允许活动内购买，保证玩法可推进 */ }
-          st.energy = num(st.energy) + 5;
-          st.energyLimit = Math.max(num(st.energyLimit, 10), num(st.energy));
-          st.buyCount = num(st.buyCount) + 1;
-          st.revision = num(st.revision, 1) + 1;
-          C.save(s);
+        if (!dup) {
+          if (C.consumeItem(s, 3, 100)) {
+            st.energy = num(st.energy) + 5;
+            st.energyLimit = Math.max(num(st.energyLimit, 10), num(st.energy));
+            st.buyCount = num(st.buyCount) + 1;
+            st.revision = num(st.revision, 1) + 1;
+            C.save(s);
+          }
         }
         return [{ name: "SCXutianBuyEnergyResp", obj: { Info: infoObj(s) } }];
       },
@@ -555,11 +603,14 @@ module.exports = function createXutianHandlers(api, C) {
         const s = store.get();
         const st = xutianState(s);
         const b = body || {};
-        if (!st.encounter || !num(b.EncounterId) || num(st.encounter.Id) === num(b.EncounterId)) {
+        if ((!st.encounter || !num(b.EncounterId) || num(st.encounter.Id) === num(b.EncounterId)) &&
+            num(st.energy) > 0 && num(st.refreshCount) < MAX_REFRESH_PER_DAY) {
+          st.energy = num(st.energy) - 1;
           st.encounter = makeEncounter(s, st);
+          st.refreshCount = num(st.refreshCount) + 1;
+          st.revision = num(st.revision, 1) + 1;
+          C.save(s);
         }
-        st.revision = num(st.revision, 1) + 1;
-        C.save(s);
         return [{ name: "SCXutianRefreshResp", obj: { Info: infoObj(s) } }];
       }
     },

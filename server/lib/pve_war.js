@@ -366,8 +366,23 @@ module.exports = function createWarHandlers(api, C) {
         const s = store.get();
         const st = barrenState(s);
         const b = body || {};
-        st.selectRegionId = num(b.RegionId);
-        st.selectTimePhase = num(b.TimePhase);
+        const regionId = num(b.RegionId);
+        const timePhase = num(b.TimePhase);
+        // 合法区域 1..5，阶段 0/1；战斗中或同阶段已选择不可重复切换
+        if (regionId < 1 || regionId > 5) {
+          return [{ name: "SCSelectBarrenZoneWarResp", obj: {} }];
+        }
+        if (timePhase !== 0 && timePhase !== 1) {
+          return [{ name: "SCSelectBarrenZoneWarResp", obj: {} }];
+        }
+        if (st.isInBattle) {
+          return [{ name: "SCSelectBarrenZoneWarResp", obj: {} }];
+        }
+        if (num(st.selectRegionId) > 0 && num(st.selectTimePhase) === timePhase) {
+          return [{ name: "SCSelectBarrenZoneWarResp", obj: {} }];
+        }
+        st.selectRegionId = regionId;
+        st.selectTimePhase = timePhase;
         C.save(s);
         return [{ name: "SCSelectBarrenZoneWarResp", obj: {} }];
       },
@@ -426,13 +441,48 @@ module.exports = function createWarHandlers(api, C) {
         const s = store.get();
         const st = barrenState(s);
         const b = body || {};
-        const dict = b.displatchDict && typeof b.displatchDict === "object" ? b.displatchDict : {};
-        Object.keys(dict).forEach(function (rid) {
-          const count = Math.max(0, num(dict[rid]));
-          if (count <= 0) return;
-          st.dispatchRewards[rid] = num(st.dispatchRewards[rid]) + count;
-          if (num(rid) === num(s.player.roleId)) {
-            const items = C.grantItems(s, [{ ItemId: 3, ItemNum: 500 * count }]);
+        const out = [];
+        // 必须先选定荒原区域，且同一期奖励分配仅允许一次
+        if (st.rewardAllocated || num(st.selectRegionId) <= 0) {
+          out.unshift({ name: "SCDistpatchBarrenZoneWarRewardResp", obj: {} });
+          return out;
+        }
+        const dict = b.displatchDict && typeof b.displatchDict === "object" && !Array.isArray(b.displatchDict) ? b.displatchDict : null;
+        if (!dict) {
+          out.unshift({ name: "SCDistpatchBarrenZoneWarRewardResp", obj: {} });
+          return out;
+        }
+        const selfId = num(s.player.roleId);
+        const eligible = {};
+        if (selfId > 0) eligible[String(selfId)] = true;
+        if (s.guild && num(s.guild.id) > 0) {
+          C.allStates(30).forEach(function (other) {
+            if (other !== s && other.guild && num(other.guild.id) === num(s.guild.id)) {
+              eligible[String(num(other.player.roleId))] = true;
+            }
+          });
+        }
+        const entries = Object.keys(dict).map(function (k) {
+          return { rid: num(k), count: num(dict[k]) };
+        }).filter(function (e) { return e.rid > 0 && e.count > 0; });
+        const MAX_PER_RECIPIENT = 5;
+        const MAX_TOTAL = 5;
+        let total = 0;
+        let valid = entries.length > 0;
+        entries.forEach(function (e) {
+          if (!eligible[String(e.rid)]) valid = false;
+          if (!Number.isFinite(e.count) || Math.floor(e.count) !== e.count || e.count < 1 || e.count > MAX_PER_RECIPIENT) valid = false;
+          total += e.count;
+        });
+        if (!valid || total > MAX_TOTAL) {
+          out.unshift({ name: "SCDistpatchBarrenZoneWarRewardResp", obj: {} });
+          return out;
+        }
+        entries.forEach(function (e) {
+          const key = String(e.rid);
+          st.dispatchRewards[key] = num(st.dispatchRewards[key]) + e.count;
+          if (e.rid === selfId) {
+            const items = C.grantItems(s, [{ ItemId: 3, ItemNum: 500 * e.count }]);
             st.rewardRecords.unshift({
               AssignPlayerInfo: C.roleSimple(s),
               RewardedPlayerInfo: C.roleSimple(s),
@@ -442,7 +492,7 @@ module.exports = function createWarHandlers(api, C) {
           }
         });
         st.rewardAllocated = true;
-        const out = [];
+        st.rewardAllocatedAt = C.now();
         if (st.rewardRecords.length) C.pushItems(s, out);
         C.save(s);
         out.unshift({ name: "SCDistpatchBarrenZoneWarRewardResp", obj: {} });

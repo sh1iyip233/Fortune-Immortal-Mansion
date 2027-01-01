@@ -7,10 +7,13 @@
  * Usage: node test_cross.js
  */
 
+const fs = require("fs");
+const path = require("path");
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
 const world = require("./lib/world_state");
+const paths = require("./lib/paths");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -44,6 +47,22 @@ store.runWithSave(saveKey, function () {
   }
   function first(r) { return r[0].obj || {}; }
   function find(r, name) { return r.find(function (x) { return x.name === name; }); }
+  function readWorldDisk() { return JSON.parse(fs.readFileSync(paths.WORLD_STATE_PATH, "utf8")); }
+  function makePlainAccount(key, sid, name) {
+    const uid = Number(key.split("_")[1]);
+    store.runWithSave(key, function () {
+      store.loadSave(key, { userId: uid, serverId: sid, roleId: uid, name: name });
+      store.save();
+    });
+    return {
+      key: key,
+      roleId: uid,
+      call: function (reqName, body) {
+        return store.runWithSave(key, function () { return call(reqName, body); });
+      },
+      state: function () { return store.peekSave(key); }
+    };
+  }
 
   // ================= 斗法台巅峰赛 =================
   const CFG = 500002;
@@ -141,10 +160,28 @@ store.runWithSave(saveKey, function () {
   let ws = first(r);
   assert(Number(ws.CfgId) === CFG && typeof ws.WinServerReward === "boolean", "win server reward state");
   assert(Number(ws.WinServerId) === 1 || Number(ws.WinServerId) === 2, "win server id valid");
+  assert(ws.WinServerReward === true && ws.RewardList.length > 0 && find(r, "SCItemListResp"), "registered winner server participant claims reward");
   const winServerClaimed = ws.WinServerReward;
   r = call("CSGvgDouFaPeakArenaGetWinServerRewardReq", { CfgId: CFG });
-  assert(first(r).WinServerReward === winServerClaimed && first(r).RewardList.length === 0, "win server reward idempotent");
-  log("巅峰赛奖励与胜利服奖励（幂等）");
+  assert(first(r).WinServerReward === winServerClaimed && first(r).RewardList.length === 0 && !find(r, "SCItemListResp"), "win server reward idempotent");
+
+  // 负向：未报名本配置的角色不能领取服务器胜利奖
+  const winSid = Number(ws.WinServerId);
+  const loseSid = winSid === 1 ? 2 : 1;
+  const accNoPeak = makePlainAccount("u_" + (968000000 + Math.floor(Math.random() * 1000000)) + "_s_" + winSid, winSid, "未报名道友");
+  const noPeakBagBefore = JSON.stringify(accNoPeak.state().items || {});
+  r = accNoPeak.call("CSGvgDouFaPeakArenaGetWinServerRewardReq", { CfgId: CFG });
+  assert(first(r).WinServerReward === false && first(r).RewardList.length === 0 && !find(r, "SCItemListResp"), "unregistered role cannot claim win server reward");
+  assert(JSON.stringify(accNoPeak.state().items || {}) === noPeakBagBefore, "unregistered role receives no win server items");
+
+  // 负向：已在败服报名的角色同样不能领取胜利服奖励
+  const accLosePeak = makePlainAccount("u_" + (969000000 + Math.floor(Math.random() * 1000000)) + "_s_" + loseSid, loseSid, "败服道友");
+  accLosePeak.call("CSGvgDouFaPeakArenaRegisterReq", { CfgId: CFG, Query: false });
+  const loseBagBefore = JSON.stringify(accLosePeak.state().items || {});
+  r = accLosePeak.call("CSGvgDouFaPeakArenaGetWinServerRewardReq", { CfgId: CFG });
+  assert(first(r).WinServerReward === false && first(r).RewardList.length === 0 && !find(r, "SCItemListResp"), "losing server participant cannot claim win server reward");
+  assert(JSON.stringify(accLosePeak.state().items || {}) === loseBagBefore, "losing server participant receives no win server items");
+  log("巅峰赛奖励与胜利服奖励（幂等/参与归属校验）");
 
   // ================= 斗法台竞猜 =================
   r = call("CSPeakArenaQueryGuessInfoReq", { CfgId: CFG, Next: false });
@@ -158,6 +195,20 @@ store.runWithSave(saveKey, function () {
   assert(allg.HistoryGuessInfos[0].Battle.length === 2, "history guess pair");
   log("竞猜信息与历史记录");
 
+  // 负向：竞猜令不足导致扣费失败时，不记录下注且不推送背包
+  const savedTokens131 = Number(s.items["131"]) || 0;
+  s.items["131"] = 4;
+  const noFundsGuess = first(call("CSPeakArenaQueryGuessInfoReq", { CfgId: CFG, Next: false })).GuessInfo;
+  const noFundsRow = noFundsGuess.Battle.find(function (x) { return Number(x.RoleSimple.RoleId) === targetId; });
+  const noFundsBets = Number(noFundsRow.Bets);
+  const noFundsSelf = Number(noFundsRow.SelfBets);
+  r = call("CSPeakArenaBettingReq", { CfgId: CFG, RoleID: targetId, Bets: 5 });
+  const noFundsAfterRow = first(r).GuessInfo.Battle.find(function (x) { return Number(x.RoleSimple.RoleId) === targetId; });
+  assert(!find(r, "SCItemListResp"), "failed betting (insufficient tokens) must not push item list");
+  assert(Number(s.items["131"]) === 4, "failed betting leaves tokens unchanged");
+  assert(Number(noFundsAfterRow.Bets) === noFundsBets && Number(noFundsAfterRow.SelfBets) === noFundsSelf, "failed betting not recorded in guess pool");
+  s.items["131"] = savedTokens131;
+
   const item131Before = Number(s.items["131"]) || 0;
   r = call("CSPeakArenaBettingReq", { CfgId: CFG, RoleID: targetId, Bets: 5 });
   let bet = first(r);
@@ -169,6 +220,7 @@ store.runWithSave(saveKey, function () {
 
   r = call("CSPeakArenaBettingReq", { CfgId: CFG, RoleID: 123456789, Bets: 5 });
   assert(Number(s.items["131"]) === item131Before - 5, "betting on non-fighter rejected");
+  assert(!find(r, "SCItemListResp"), "betting on non-fighter must not push item list");
 
   r = call("CSPeakArenaGetGuessRankListReq", { CfgId: CFG, MinRank: 1, Count: 50 });
   let grank = first(r);
@@ -347,6 +399,66 @@ store.runWithSave(saveKey, function () {
   assert(applyD && Number(applyD.ApplyStatus) === 2, "auto approve -> joining immediately");
   log("转服自动审批");
 
+  // ================= 转服权限与接受邀请校验（负向） =================
+  const accPlainS1 = makePlainAccount("u_" + (965000000 + Math.floor(Math.random() * 1000000)) + "_s_1", 1, "普通一员");
+  const accPlainS2 = makePlainAccount("u_" + (966000000 + Math.floor(Math.random() * 1000000)) + "_s_2", 2, "待迁普通");
+  // 非天尊不能改本服转服条件
+  r = accPlainS1.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: false, JulingZhenLvLimit: 2, PowerLimit: 999999999999 });
+  assert(r[0].name === "SCError", "non-president cannot set transfer condition");
+  const sv1Target = world.data().transfer.servers["1"];
+  assert(sv1Target.autoApprove === true && Number(sv1Target.julingZhenLvLimit) === 0 && Number(sv1Target.powerLimit) === 0, "unauthorized condition change does not mutate server config");
+  // 非天尊不能审批申请/发送邀请
+  accPlainS2.call("CSSeasonServerTransferSendApplyReq", { TargetServerId: 1 });
+  r = accPlainS1.call("CSSeasonServerTransferDealApplyReq", { RoleId: accPlainS2.roleId, Pass: false });
+  assert(r[0].name === "SCError", "non-president cannot deal transfer apply");
+  let plainApply = world.data().transfer.applies["1"] && world.data().transfer.applies["1"][String(accPlainS2.roleId)];
+  assert(plainApply && plainApply.status === "joining", "unauthorized deal apply does not mutate apply");
+  r = accPlainS1.call("CSSeasonServerTransferInviteReq", { RoleId: accPlainS2.roleId });
+  assert(r[0].name === "SCError", "non-president cannot invite transfer target");
+  assert(!(world.data().transfer.invites["1"] && world.data().transfer.invites["1"][String(accPlainS2.roleId)]), "unauthorized invite not recorded");
+  // 邀请不存在角色被拒绝（不再回退到服 1）
+  r = accA.call("CSSeasonServerTransferInviteReq", { RoleId: 123456789 });
+  assert(r[0].name === "SCError", "invite nonexistent role rejected");
+
+  // 邀请 -> 条件不满足拒绝 -> 拒绝后重邀 -> 名额已满拒绝 -> 恢复后接受
+  r = accA.call("CSSeasonServerTransferInviteReq", { RoleId: accPlainS2.roleId });
+  assert(r[0].name === "SCSeasonServerTransferListForPresidentResp", "president invites plain account");
+  r = accA.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: false, JulingZhenLvLimit: 0, PowerLimit: 999999999999 });
+  assert(first(r).ServerInfoList.some(function (x) { return Number(x.OrgServerId) === 1 && Number(x.PowerLimit) === 999999999999; }), "power limit set");
+  r = accPlainS2.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCError", "accept invite rejected when transfer conditions unmet");
+  r = accPlainS2.call("CSSeasonServerTransferListNormalReq", {});
+  let invPlain = findListEntry(first(r).InviteList, 1);
+  assert(invPlain && Number(invPlain.InviteStatus) === 1, "unmet condition leaves invite unaccepted");
+  // 恢复条件
+  r = accA.call("CSSeasonServerTransferSetConditionReq", { AutoApprove: false, JulingZhenLvLimit: 0, PowerLimit: 0 });
+  assert(r[0].name === "SCSeasonServerTransferMainInfoResp", "conditions restored");
+  // 拒绝邀请后不能直接接受，必须重新邀请
+  r = accPlainS2.call("CSSeasonServerTransferRejectInviteReq", { TargetServerId: 1 });
+  invPlain = findListEntry(first(r).InviteList, 1);
+  assert(invPlain && Number(invPlain.InviteStatus) === 0, "plain account rejects invite");
+  r = accPlainS2.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCError", "cannot accept rejected invite without new invite");
+  r = accA.call("CSSeasonServerTransferInviteReq", { RoleId: accPlainS2.roleId });
+  assert(r[0].name === "SCSeasonServerTransferListForPresidentResp", "president re-invites plain account");
+  // 名额已满时拒绝接受邀请
+  const savedLeft = Object.assign({}, world.data().transfer.servers["1"].leftHeadCount);
+  world.data().transfer.servers["1"].leftHeadCount = { 1: 0, 2: 0, 3: 0, 4: 0 };
+  r = accPlainS2.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCError", "accept invite rejected when target quota exhausted");
+  r = accPlainS2.call("CSSeasonServerTransferListNormalReq", {});
+  invPlain = findListEntry(first(r).InviteList, 1);
+  assert(invPlain && Number(invPlain.InviteStatus) === 1, "quota failure leaves invite unaccepted");
+  world.data().transfer.servers["1"].leftHeadCount = savedLeft;
+  // 名额恢复后成功接受；本期已迁移角色不能再次接受邀请
+  r = accPlainS2.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCSeasonServerTransferListForNormalResp", "accept invite succeeds after conditions/quota restored");
+  invPlain = findListEntry(first(r).InviteList, 1);
+  assert(invPlain && Number(invPlain.InviteStatus) === 2, "accepted invite -> joining");
+  r = accB.call("CSSeasonServerTransferAcceptInviteReq", { TargetServerId: 1 });
+  assert(r[0].name === "SCError", "already transferred role cannot accept invite again");
+  log("转服权限/条件/名额/状态机负向校验");
+
   // ================= S0 飞升 =================
   r = accA.call("CSS0AscensionRecordReq", { Offset: 0, Limit: 10 });
   let s0r = first(r);
@@ -469,6 +581,13 @@ store.runWithSave(saveKey, function () {
   assert(pre.PartServerIds.length === 2 && pre.ServerRankList.length === 2, "pre-act info server list");
   assert(Number(pre.ActStartTime) < Number(pre.EndTime) && Number(pre.MigrateEndTime) > 0, "pre-act info times");
   assert(pre.ServerRankList[0].Rank === 1 && pre.ServerRankList[0].Score >= pre.ServerRankList[1].Score, "pre-act server rank ordered");
+  const storedPreTimes = world.data().finalPreAct.times;
+  assert(storedPreTimes && Number(storedPreTimes.EndTime) === Number(pre.EndTime), "pre-act times persisted in world state");
+  storedPreTimes.EndTime = Number(pre.EndTime) - 100;
+  storedPreTimes.MigrateEndTime = Number(pre.MigrateEndTime) - 50;
+  r = accA.call("CSFinalSeasonPreActInfoReq", {});
+  const pre2 = first(r);
+  assert(Number(pre2.EndTime) === Number(pre.EndTime) - 100 && Number(pre2.MigrateEndTime) === Number(pre.MigrateEndTime) - 50, "pre-act countdown does not reset on query");
 
   r = accA.call("CSFinalSeasonPreActRankListReq", { Type: 3 });
   let rl = first(r);
@@ -509,76 +628,165 @@ store.runWithSave(saveKey, function () {
   r = accA.call("CSFinalSeasonPreActServerVolReq", {});
   selfVol = (first(r).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
   assert(selfVol && selfVol.Vol.length === 2 && Number(selfVol.VolResult) === 1, "server vol persisted");
-  log("终赛季初始地选择/更新");
 
+  // 负向：非本服天尊不可修改初始地
+  r = accPlainS1.call("CSFinalSeasonPreActServerVolUpdateReq", { Vol: [103, 104] });
+  assert(r[0].name === "SCError", "non-president cannot update server vol");
+  let selfVol2 = (first(accA.call("CSFinalSeasonPreActServerVolReq", {})).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
+  assert(selfVol2 && selfVol2.Vol.length === 2 && Number(selfVol2.Vol[0]) === 101 && Number(selfVol2.Vol[1]) === 102, "unauthorized server vol update does not alter state");
+  // 负向：全非法 ID 不保存且不清空原有选择
+  r = accA.call("CSFinalSeasonPreActServerVolUpdateReq", { Vol: [99999, 88888] });
+  assert(r[0].name === "SCError", "all-invalid server vol ids rejected");
+  selfVol2 = (first(accA.call("CSFinalSeasonPreActServerVolReq", {})).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
+  assert(selfVol2 && selfVol2.Vol.length === 2 && Number(selfVol2.Vol[0]) === 101 && Number(selfVol2.Vol[1]) === 102 && Number(selfVol2.VolResult) === 1, "invalid vol update does not overwrite valid selection");
+  // 混入非法 ID 时只保留合法配置 ID
+  r = accA.call("CSFinalSeasonPreActServerVolUpdateReq", { Vol: [103, 99999] });
+  assert(r[0].name === "SCFinalSeasonPreActServerVolResp", "mixed vol update accepted with valid subset");
+  selfVol2 = (first(r).ServerVolList || []).find(function (x) { return Number(x.ServerId) === 1; });
+  assert(selfVol2 && selfVol2.Vol.length === 1 && Number(selfVol2.Vol[0]) === 103, "mixed vol keeps only valid ids");
+  log("终赛季初始地选择/更新（权限与非法ID校验）");
+
+  store.runWithSave(saveKey, function () {
+    if (!s.cross.finalPreAct) s.cross.finalPreAct = {};
+    delete s.cross.finalPreAct.coldResistExp;
+  });
   r = accA.call("CSFinalSeasonColdResistInfoReq", {});
   let cold = first(r);
   assert(Number(cold.TotalExp) >= 10 && Number(cold.Level) >= 1 && Number(cold.ColdResist) > 0, "cold resist info");
+  assert(Number(s.cross.finalPreAct.coldResistExp) === Number(cold.TotalExp), "cold resist exp initialized on role");
+  let diskSaveCold = JSON.parse(fs.readFileSync(path.join(paths.SAVES_DIR, saveKey + ".json"), "utf8"));
+  assert(diskSaveCold.cross && diskSaveCold.cross.finalPreAct && Number(diskSaveCold.cross.finalPreAct.coldResistExp) === Number(cold.TotalExp), "cold resist query persists initialized exp to disk");
+  store.runWithSave(saveKey, function () { delete s.cross.finalPreAct.coldResistExp; });
   r = accA.call("CSFinalSeasonColdResistCatchupPillPreviewReq", { ItemId: 1601 });
   let pill = first(r);
   assert(Number(pill.ItemId) === 1601 && pill.CanUse === true && Number(pill.GainExp) === 100, "catchup pill preview");
   assert(Number(pill.TargetTotalExp) === Number(pill.CurrentTotalExp) + 100, "catchup target exp");
   assert(Number(pill.TargetLevel) >= Number(pill.CurrentLevel), "catchup target level");
   assert(Number(pill.CurrentLevel) >= 1 && Number(pill.TargetLevel) >= 1, "catchup levels");
-  log("终赛季冷抗信息与追赶丹药预览");
+  diskSaveCold = JSON.parse(fs.readFileSync(path.join(paths.SAVES_DIR, saveKey + ".json"), "utf8"));
+  assert(diskSaveCold.cross && diskSaveCold.cross.finalPreAct && Number(diskSaveCold.cross.finalPreAct.coldResistExp) === Number(pill.CurrentTotalExp), "catchup pill preview persists initialized cold resist exp");
+  log("终赛季冷抗信息与追赶丹药预览（查询落盘）");
 
   // ================= 跨服通信：王座 Boss / 守军服务端权威模拟 =================
   delete world.data().throneBoss;
+  // 清空所有角色的军队，确保当前确实无人攻打王座 Boss
+  store.runWithSave(saveKey, function () { if (s.slg) s.slg.armies = []; });
+  store.runWithSave(accB.key, function () { const sb = accB.state(); if (sb.slg) sb.slg.armies = []; });
   r = accA.call("CSHdThroneBossGameDataReq", {});
   let hd = first(r);
   assert(Number(hd.Vwid) === 1, "hd boss data vwid");
-  assert(hd.EvilLayerInfo && hd.EvilLayerInfo.ArmyEvilLayers && Object.keys(hd.EvilLayerInfo.ArmyEvilLayers).length >= 1, "evil layers populated");
-  assert(hd.ArmyEvilLayers && Object.keys(hd.ArmyEvilLayers).length >= 1, "top-level evil layers");
-  assert(Number(hd.LastReduceEvilTimeMs) > 0 && hd.EvilLayerInfo.ArmyLastRefreshMs && Object.keys(hd.EvilLayerInfo.ArmyLastRefreshMs).length >= 1, "evil layer timestamps");
-  let bossStatusFrame = find(r, "SCThroneBossStatusNtf");
-  assert(bossStatusFrame && typeof bossStatusFrame.obj.IsAlive === "boolean", "throne boss status frame");
-  assert(Number(bossStatusFrame.obj.BattleStartTimeMs) > 0 && Number(bossStatusFrame.obj.ParticipateCount) >= 1, "throne boss status counters");
   const boss1 = world.data().throneBoss.bosses["1"];
-  assert(boss1 && boss1.frames.length >= 1 && boss1.currentHp < boss1.maxHp && boss1.totalSoldierLoss > 0, "boss simulation advanced");
-  assert(Number(boss1.phaseId) >= 1 && Number(boss1.phaseId) <= 3 && Number(boss1.metaId) > 0, "boss phase/meta");
-  assert(find(r, "SCThroneBossBatchDamageNtf") !== undefined, "boss batch damage frame");
+  assert(boss1 && boss1.alive === true && Number(boss1.currentHp) === Number(boss1.maxHp), "boss full hp when nobody attacks");
+  assert(Array.isArray(boss1.frames) && boss1.frames.length === 0 && Number(boss1.totalSoldierLoss) === 0, "boss takes no damage without real attackers");
+  let bossStatusFrame = find(r, "SCThroneBossStatusNtf");
+  assert(bossStatusFrame && bossStatusFrame.obj.IsAlive === true && Number(bossStatusFrame.obj.ParticipateCount) === 0, "throne boss status idle");
+  assert(!find(r, "SCThroneBossBatchDamageNtf"), "no fake batch damage without attackers");
 
-  const framesBefore = boss1.frames.length;
-  const hpBefore = boss1.currentHp;
+  // 负向：无人攻打即使经过 10 分钟也不能自动掉血/自杀
+  boss1.lastUpdateMs = Date.now() - 10 * 60 * 1000;
+  r = accA.call("CSHdThroneBossGameDataReq", {});
+  assert(boss1.alive === true && Number(boss1.currentHp) === Number(boss1.maxHp) && boss1.frames.length === 0, "boss does not self-kill after 10 minutes idle");
+
+  // 正向：派出真实军队攻打后才扣血并产生伤害帧
+  store.runWithSave(saveKey, function () {
+    if (!s.slg) s.slg = {};
+    s.slg.armies = [{ id: 99001, formationType: 1, type: 1, state: "march", nodeType: 43, startAt: Date.now(), arriveAt: Date.now() + 60000, totalTime: 60000, toX: 10, toY: 10 }];
+  });
   boss1.lastUpdateMs = Date.now() - 3000;
   r = accA.call("CSHdThroneBossGameDataReq", {});
-  const bossAfter = world.data().throneBoss.bosses["1"];
-  assert(bossAfter.frames.length > framesBefore || bossAfter.alive === false, "boss advances on tick");
-  assert(bossAfter.currentHp < hpBefore || bossAfter.alive === false, "boss hp drops on tick");
-  log("王座 Boss 战况/邪恶能量层/逐 tick 掉血");
+  hd = first(r);
+  assert(hd.EvilLayerInfo && hd.EvilLayerInfo.ArmyEvilLayers && Object.keys(hd.EvilLayerInfo.ArmyEvilLayers).length >= 1, "evil layers populated by real attacker");
+  assert(hd.ArmyEvilLayers && Object.keys(hd.ArmyEvilLayers).length >= 1, "top-level evil layers");
+  assert(Number(hd.LastReduceEvilTimeMs) > 0 && hd.EvilLayerInfo.ArmyLastRefreshMs && Object.keys(hd.EvilLayerInfo.ArmyLastRefreshMs).length >= 1, "evil layer timestamps");
+  bossStatusFrame = find(r, "SCThroneBossStatusNtf");
+  assert(Number(bossStatusFrame.obj.BattleStartTimeMs) > 0 && Number(bossStatusFrame.obj.ParticipateCount) >= 1, "throne boss status counters after real attack");
+  assert(boss1.frames.length >= 1 && boss1.currentHp < boss1.maxHp && boss1.totalSoldierLoss > 0, "boss loses hp from real attackers");
+  assert(Number(boss1.phaseId) >= 1 && Number(boss1.phaseId) <= 3 && Number(boss1.metaId) > 0, "boss phase/meta");
+  assert(find(r, "SCThroneBossBatchDamageNtf") !== undefined, "boss batch damage frame after real attack");
 
+  // 撤军后再次等待 10 分钟，Boss 不再继续掉血
+  const hpAfterRealAttack = boss1.currentHp;
+  const framesAfterRealAttack = boss1.frames.length;
+  store.runWithSave(saveKey, function () { s.slg.armies = []; });
+  boss1.lastUpdateMs = Date.now() - 10 * 60 * 1000;
+  store.runWithSave(saveKey, function () { handlers.tick(); });
+  assert(boss1.alive === true && Number(boss1.currentHp) === Number(hpAfterRealAttack) && boss1.frames.length === framesAfterRealAttack, "boss stops taking damage after attackers withdraw");
+  log("王座 Boss 战况/邪恶能量层/仅真实攻打扣血");
+
+  // 首次查询王座守军/占领点不再自动填满假驻防，也不写回假节点状态
   r = accA.call("CSQueryThroneBossEvilDefendDetailReq", { NodeId: 880502 });
   let ed = first(r);
   assert(Number(ed.NodeId) === 880502 && Number(ed.PosX) > 0 && Number(ed.PosY) > 0 && Number(ed.NodeType) === 43, "evil defend detail header");
-  assert(Array.isArray(ed.ArmyInfos) && ed.ArmyInfos.length >= 1, "evil defend armies");
-  assert(Array.isArray(ed.PlayerInfos) && ed.PlayerInfos.length >= 1, "evil defend players");
-  assert(ed.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "evil defend includes self");
-  assert(Number(ed.ArmyInfos[0].OwnerId) > 0 && Number(ed.ArmyInfos[0].EndX) > 0, "evil defend army progress fields");
+  assert(Array.isArray(ed.ArmyInfos) && ed.ArmyInfos.length === 0, "evil defend no fake armies on first query");
+  assert(Array.isArray(ed.PlayerInfos) && ed.PlayerInfos.length === 0, "evil defend no fake players on first query");
+  assert(!(world.data().throneBoss.evilDefends && world.data().throneBoss.evilDefends["880502"]), "evil defend query does not mutate world state");
 
   r = accA.call("CSQueryHdBossDefenderDetailReq", { NodeId: 880601 });
   let hdd = first(r);
   assert(Number(hdd.NodeId) === 880601 && Number(hdd.PosX) > 0 && Number(hdd.PosY) > 0 && Number(hdd.NodeType) === 41, "hd boss defender header");
-  assert(Array.isArray(hdd.ArmyInfos) && hdd.ArmyInfos.length >= 1, "hd boss defender armies");
-  assert(Array.isArray(hdd.PlayerInfos) && hdd.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "hd boss defender players");
+  assert(Array.isArray(hdd.ArmyInfos) && hdd.ArmyInfos.length === 0, "hd boss defender no fake armies on first query");
+  assert(Array.isArray(hdd.PlayerInfos) && hdd.PlayerInfos.length === 0, "hd boss defender no fake players on first query");
 
   r = accA.call("CSQueryCapturePointGarrisonDetailReq", { NodeId: 980001 });
   let cg = first(r);
   assert(Number(cg.NodeId) === 980001 && Number(cg.PosX) > 0 && Number(cg.PosY) > 0 && Number(cg.NodeType) === 35, "capture point detail header");
-  assert(Array.isArray(cg.ArmyInfos) && cg.ArmyInfos.length >= 1, "capture point armies");
-  assert(Array.isArray(cg.PlayerInfos) && cg.PlayerInfos.length >= 1, "capture point players");
-  assert(cg.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "capture point includes self");
+  assert(Array.isArray(cg.ArmyInfos) && cg.ArmyInfos.length === 0, "capture point no fake armies on first query");
+  assert(Array.isArray(cg.PlayerInfos) && cg.PlayerInfos.length === 0, "capture point no fake players on first query");
+
+  // 修复坐标字段名：gvg_gvg_building 官方配置为 location
+  r = accA.call("CSQueryCapturePointGarrisonDetailReq", { NodeId: 1 });
+  let cgCfg = first(r);
+  assert(Number(cgCfg.NodeId) === 1 && Number(cgCfg.PosX) === 576 && Number(cgCfg.PosY) === 659 && Number(cgCfg.NodeType) === 35, "capture point reads official location coordinates");
+  assert(cgCfg.PlayerInfos.length === 0 && cgCfg.ArmyInfos.length === 0, "capture point config query no auto garrison");
+  assert(!(world.data().throneBoss.capturePoints && world.data().throneBoss.capturePoints["1"]), "capture point query does not persist temp node");
+
+  // 真实写入驻防后，查询能返回真实驻防玩家与军队
+  world.data().throneBoss.evilDefends = world.data().throneBoss.evilDefends || {};
+  world.data().throneBoss.evilDefends["880502"] = { nodeId: 880502, serverId: 1, posX: 12, posY: 12, nodeType: 43, garrisonRoleIds: [userId], updateMs: Date.now() };
+  r = accA.call("CSQueryThroneBossEvilDefendDetailReq", { NodeId: 880502 });
+  ed = first(r);
+  assert(ed.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }) && ed.ArmyInfos.length >= 1 && Number(ed.ArmyInfos[0].OwnerId) > 0, "evil defend shows real seeded garrison");
+
+  world.data().throneBoss.capturePoints = world.data().throneBoss.capturePoints || {};
+  world.data().throneBoss.capturePoints["1"] = { nodeId: 1, serverId: 1, posX: 576, posY: 659, nodeType: 35, guildId: 0, guildName: "", guildSimpleName: "", garrisonRoleIds: [userId], updateMs: Date.now() };
+  r = accA.call("CSQueryCapturePointGarrisonDetailReq", { NodeId: 1 });
+  cgCfg = first(r);
+  assert(Number(cgCfg.PosX) === 576 && Number(cgCfg.PosY) === 659 && cgCfg.PlayerInfos.some(function (p) { return Number(p.RoleId) === userId; }), "capture point shows real seeded garrison");
 
   r = accA.call("CSFetchGvGBubbleInfoReq", {});
   let bubble = first(r);
   assert(bubble.ThroneBossInfo && Number(bubble.ThroneBossInfo.TotalLineCount) >= 1, "throne boss bubble line count");
   assert(Array.isArray(bubble.MingxiaoInfos) && bubble.MingxiaoInfos.length >= 2, "mingxiao bubble infos");
   assert(bubble.MingxiaoInfos.every(function (x) { return Number(x.RegionId) > 0 && Number(x.TotalDefendCount) >= 1; }), "mingxiao defend counts");
-  log("王座守军/占领点驻防/跨服气泡");
+  log("王座守军/占领点驻防/官方坐标/跨服气泡");
 
   // ================= 跨服通信：跨服战场多账号实时匹配 =================
-  const bw = world.data().battlefield;
-  if (bw && bw.groups) { delete bw.groups["2"]; delete bw.groups["3"]; }
   const BFG = 2;
+  const bw = world.data().battlefield;
+  if (bw && bw.groups) { delete bw.groups["1"]; delete bw.groups["2"]; delete bw.groups["3"]; }
+  // 读查询不现造日志/分组/报名记录
+  r = accA.call("CSBattleFieldQueryBattleLogReq", {});
+  assert(Array.isArray(first(r).Logs) && first(r).Logs.length === 0, "battlefield battle log empty without fake records");
+  r = accA.call("CSQueryBattleFieldHistoryRecordReq", {});
+  assert(Array.isArray(first(r).RecordList) && first(r).RecordList.length === 0, "battlefield history empty before playing");
+  assert(!(world.data().battlefield.groups["1"] && world.data().battlefield.groups["1"].signups && world.data().battlefield.groups["1"].signups[String(userId)]), "query history does not inject fake signup");
+  // 建筑查询使用官方配置坐标，且首次查询不自动创建报名/驻防/建筑状态
+  r = accA.call("CSBattleFieldQueryBuildingDetailReq", { BuildingId: 2, GroupId: BFG });
+  assert(Number(first(r).PosX) === 36 && Number(first(r).PosY) === 124, "battlefield building reads official coordinate");
+  assert(Array.isArray(first(r).PlayerInfos) && first(r).PlayerInfos.length === 0 && first(r).ArmyInfos.length === 0, "building detail no auto garrison on first query");
+  assert(!(world.data().battlefield.groups[String(BFG)] && world.data().battlefield.groups[String(BFG)].buildings && world.data().battlefield.groups[String(BFG)].buildings["2"]), "building detail query does not create building state");
+  r = accA.call("CSBattleFieldQueryBuildingGarrisonReq", { BuildingId: 2, GroupId: BFG });
+  assert(Number(first(r).PosX) === 36 && Number(first(r).PosY) === 124 && first(r).PlayerInfos.length === 0, "building garrison uses config coord and no fake garrison");
+  // 未报名者不可征收自动补兵
+  r = accC.call("CSBattleFieldPlayerCollectAutoSoldiersReq", { BattleFieldType: BFG });
+  assert(Number(first(r).CollectNum) === 0, "unsigned role collects 0 auto soldiers");
+  assert(!(world.data().battlefield.groups[String(BFG)] && world.data().battlefield.groups[String(BFG)].autoSoldiers && world.data().battlefield.groups[String(BFG)].autoSoldiers[String(accC.roleId)]), "unsigned collect does not write auto soldiers");
+  // 无真实胜场时不能领连胜奖，且非法 ID 不会兜底线映射发奖
+  const bagBeforeStreak = JSON.stringify(s.items || {});
+  r = accA.call("CSGetBattleFieldStreakRewardReq", { RewardIdList: [1001, 1002, 99999] });
+  assert(first(r).Rewards.length === 0 && !find(r, "SCItemListResp"), "streak rewards rejected without real win or valid id");
+  assert(JSON.stringify(s.items || {}) === bagBeforeStreak, "invalid streak reward grants no items");
+
   r = accA.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: BFG });
   assert(first(r).SelfInfo && Number(first(r).SelfInfo.SignupStatus) === 1, "battlefield A signup");
   r = accB.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: BFG });
@@ -592,6 +800,24 @@ store.runWithSave(saveKey, function () {
   assert(Array.isArray(bfMatch.frames) && bfMatch.frames.length === 5, "match simulated frames");
   assert(bfGroup.logs.some(function (l) { return l.Args && l.Args.indexOf("跨服匹配成功") >= 0; }), "match success log");
 
+  // 禁止修改他人 RoleId 的战场设置
+  const bfBSn = bfGroup.signups[String(accB.roleId)];
+  r = accA.call("CSBattleFieldChangeSettingReq", { RoleId: accB.roleId, GroupId: BFG, SetStatus: 0 });
+  assert(r[0].name === "SCError", "cannot change another role's battlefield setting");
+  assert(bfBSn && Number(bfBSn.signupStatus) === 1 && Number(bfBSn.joined) === 1, "other role's setting unchanged after unauthorized request");
+  // 自动补兵：已报名首次可征收，冷却期内重复请求不再累加
+  r = accA.call("CSBattleFieldPlayerCollectAutoSoldiersReq", { BattleFieldType: BFG });
+  const autoCollected1 = Number(first(r).CollectNum);
+  assert(autoCollected1 >= 1000, "signed role first auto soldiers collect");
+  r = accA.call("CSBattleFieldPlayerCollectAutoSoldiersReq", { BattleFieldType: BFG });
+  const autoCollected2 = Number(first(r).CollectNum);
+  assert(autoCollected2 === autoCollected1, "repeat auto soldiers collect blocked by cooldown");
+  assert(Number(world.data().battlefield.groups[String(BFG)].autoSoldiers[String(userId)]) === autoCollected1, "auto soldiers not inflated by repeat spam");
+
+  r = accA.call("CSBattleFieldQueryBattleLogReq", {});
+  assert(first(r).Logs.some(function (l) { return l.Args && l.Args.indexOf("跨服匹配成功") >= 0; }), "real battlefield log present");
+  assert(!first(r).Logs.some(function (l) { return l.Args && l.Args.indexOf("驻守跨服战场") >= 0; }), "fake garrison log removed");
+
   r = accA.call("CSQueryBattleFieldRecordDetailReq", { RecordId: bfMatch.id });
   let bfDetail = first(r);
   assert(bfDetail.RecordSimple && Number(bfDetail.RecordSimple.RecordId) === Number(bfMatch.id), "battlefield record detail match");
@@ -599,8 +825,18 @@ store.runWithSave(saveKey, function () {
   assert(bfDetail.SelfRankList.some(function (x) { return Number(x.RoleSimple.RoleId) === accB.roleId; }), "record detail opponent account");
   assert(bfDetail.EnemyRankList.length >= 1, "record detail enemy list");
 
+  // 不存在的战报不串号回退、不新建假对局
+  const bfMatchesBeforeInvalid = world.data().battlefield.groups[String(BFG)].matches.length;
+  r = accA.call("CSQueryBattleFieldRecordDetailReq", { RecordId: 1, RecordIdStr: "bf-1" });
+  const invDetail = first(r);
+  assert(!invDetail.RecordSimple || !Number(invDetail.RecordSimple.RecordId), "nonexistent record detail returns no other record");
+  assert(world.data().battlefield.groups[String(BFG)].matches.length === bfMatchesBeforeInvalid, "nonexistent record detail does not create fake match");
+
   r = accA.call("CSQueryBattleFieldHistoryRecordReq", {});
   assert(first(r).RecordList.some(function (x) { return Number(x.RecordId) === Number(bfMatch.id); }), "battlefield history includes match");
+  // 未参与该场的账号历史中不能串入他人战报
+  r = accC.call("CSQueryBattleFieldHistoryRecordReq", {});
+  assert(!(first(r).RecordList || []).some(function (x) { return Number(x.RecordId) === Number(bfMatch.id); }), "other account history does not leak match records");
 
   bfMatch.endMs = Date.now() - 1;
   store.runWithSave(saveKey, function () { handlers.tick(); });
@@ -609,17 +845,35 @@ store.runWithSave(saveKey, function () {
   const winnerSn = bfGroup.signups[String(bfMatch.winnerRoleId)];
   assert(winnerSn && Number(winnerSn.score) > Number(winnerSn.combat), "winner gains battlefield score");
 
-  // 单人匹配超时后镜像补位，保证单机也能完成战斗
+  // 连胜奖励必须校验真实 success_num 与合法配置 ID
+  assert(Number(bfMatch.winnerRoleId) === userId, "boosted account A wins the match");
+  r = accA.call("CSGetBattleFieldStreakRewardReq", { RewardIdList: [1001, 1002, 99999] });
+  let streakClaim = first(r);
+  assert(streakClaim.RewardedList.indexOf(1001) >= 0 && streakClaim.Rewards.length > 0 && find(r, "SCItemListResp"), "winner claims milestone 1 reward by real success_num");
+  assert(streakClaim.RewardedList.indexOf(1002) < 0 && streakClaim.RewardedList.indexOf(99999) < 0, "streak reward rejects unmet success_num and invalid id");
+  r = accA.call("CSGetBattleFieldStreakRewardReq", { RewardIdList: [1001] });
+  assert(first(r).Rewards.length === 0 && !find(r, "SCItemListResp"), "duplicate streak reward rejected");
+
+  // 单人匹配超时后镜像补位，保证单机也能完成战斗；同时验证查询推进路径会落盘
   const accE = makeAccount("u_" + (979000000 + Math.floor(Math.random() * 1000000)) + "_s_2", 2, "战场戊");
   r = accE.call("CSBattleFieldSignupReq", { SignupStatus: 1, GroupId: 3 });
   const bfGroup3 = world.data().battlefield.groups["3"];
   let eMatch = bfGroup3.matches[bfGroup3.matches.length - 1];
   assert(eMatch && Number(eMatch.status) === 0, "single player enters matching queue");
-  store.runWithSave(accE.key, function () { eMatch.endMs = Date.now() - 1; handlers.tick(); });
-  assert(Number(eMatch.status) === 1 && Number(eMatch.rightRoleId) < 0 && eMatch.frames.length === 5, "timeout fills mirror opponent");
-  store.runWithSave(accE.key, function () { eMatch.endMs = Date.now() - 1; handlers.tick(); });
+  eMatch.endMs = Date.now() - 1;
+  r = accE.call("CSQueryBattleFieldRankReq", { Vwid: accE.roleId });
+  assert(Number(eMatch.status) === 1 && Number(eMatch.rightRoleId) < 0 && eMatch.frames.length === 5, "query rank advances timeout into mirror opponent");
+  const diskWorldAfterRank = readWorldDisk();
+  const diskGroup3Match = diskWorldAfterRank.battlefield && diskWorldAfterRank.battlefield.groups && diskWorldAfterRank.battlefield.groups["3"] &&
+    diskWorldAfterRank.battlefield.groups["3"].matches.find(function (m) { return Number(m.id) === Number(eMatch.id); });
+  assert(diskGroup3Match && Number(diskGroup3Match.status) === 1 && Number(diskGroup3Match.rightRoleId) < 0, "advanceGroup mutation persisted by query rank path");
+  eMatch.endMs = Date.now() - 1;
+  store.runWithSave(accE.key, function () { handlers.tick(); });
   assert(Number(eMatch.status) === 2 && Number(eMatch.winnerRoleId) !== 0, "mirror match resolves");
-  log("跨服战场多账号实时匹配/镜像补位/结算");
+  const diskWorldAfterTick = readWorldDisk();
+  const diskGroup3Final = diskWorldAfterTick.battlefield.groups["3"].matches.find(function (m) { return Number(m.id) === Number(eMatch.id); });
+  assert(diskGroup3Final && Number(diskGroup3Final.status) === 2, "resolved battlefield match persisted to world_state.json");
+  log("跨服战场多账号实时匹配/镜像补位/结算/防刷与落盘");
 
   // ================= 新建领地周点数上限查询（E） =================
   assert(handlers.isExplicit("CSNewRbPointLimitInfoReq"), "CSNewRbPointLimitInfoReq must be explicitly dispatched");

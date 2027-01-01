@@ -10,7 +10,10 @@ module.exports = function createMazeHandlers(api, C) {
   }
 
   function chapterRow(cfgId) {
-    return chapterRows().find(function (r) { return num(r.id) === num(cfgId); }) || chapterRows()[0] || null;
+    const rows = chapterRows();
+    const id = num(cfgId);
+    if (id > 0) return rows.find(function (r) { return num(r.id) === id; }) || null;
+    return rows[0] || null;
   }
 
   function floorRow(floorId) {
@@ -31,12 +34,13 @@ module.exports = function createMazeHandlers(api, C) {
 
   function mazeState(s) {
     const st = C.stateFor(s, "maze", function () {
-      return { chapters: {}, plays: {}, finishedTasks: [], fairyIds: {} };
+      return { chapters: {}, plays: {}, finishedTasks: [], fairyIds: {}, clearedChapters: {} };
     });
     if (!st.chapters || typeof st.chapters !== "object") st.chapters = {};
     if (!st.plays || typeof st.plays !== "object") st.plays = {};
     if (!Array.isArray(st.finishedTasks)) st.finishedTasks = [];
     if (!st.fairyIds || typeof st.fairyIds !== "object") st.fairyIds = {};
+    if (!st.clearedChapters || typeof st.clearedChapters !== "object") st.clearedChapters = {};
     return st;
   }
 
@@ -105,6 +109,12 @@ module.exports = function createMazeHandlers(api, C) {
     };
   }
 
+  function layerCount(chapter) {
+    const total = (Array.isArray(chapter.floor) ? chapter.floor.length : 0) +
+      (Array.isArray(chapter.floor2) ? chapter.floor2.length : 0);
+    return Math.max(1, total);
+  }
+
   function createPlay(s, chapter) {
     const layer = buildLayer(chapter, 0, []);
     const eventCount = layer._eventCount;
@@ -122,13 +132,16 @@ module.exports = function createMazeHandlers(api, C) {
       LeftEventNum: eventCount,
       GetRewardMap: {},
       FairyIds: startFairyIds,
-      LayerConfigIds: (chapter.floor || []).concat(chapter.floor2 || []).map(num)
+      LayerConfigIds: (chapter.floor || []).concat(chapter.floor2 || []).map(num),
+      clearedLayers: [],
+      visitedLayers: [0]
     };
   }
 
   function getPlay(s, cfgChapterId) {
     const st = mazeState(s);
     const chapter = chapterRow(cfgChapterId);
+    if (!chapter) return null;
     const id = num(chapter.id);
     if (!st.plays[String(id)]) st.plays[String(id)] = createPlay(s, chapter);
     return st.plays[String(id)];
@@ -171,9 +184,36 @@ module.exports = function createMazeHandlers(api, C) {
     const row = eventById(cell.CellType, cell.EventCfgId);
     if (!row) return [];
     if (cell.CellType === 2) return C.pairsToItems(row.reward);
-    if (cell.CellType === 3) return C.pairsToItems(row.reward && row.reward.length ? row.reward : row.need_item && row.need_item.length ? [] : []);
+    if (cell.CellType === 3) return C.pairsToItems(row.reward && row.reward.length ? row.reward : []);
     if (cell.CellType === 5) return C.pairsToItems(row.reward);
     return [];
+  }
+
+  function endCellOf(play) {
+    if (!play || !play.NowLayer || !play.NowLayer.EndPoint) return null;
+    return cellAt(play, play.NowLayer.EndPoint.X, play.NowLayer.EndPoint.Y);
+  }
+
+  function layerEndCleared(play) {
+    const endCell = endCellOf(play);
+    if (!endCell || num(endCell.CliSubState) !== 2) return false;
+    const cur = play.PlayerCurPoint || {};
+    return num(cur.X) === num(play.NowLayer.EndPoint.X) && num(cur.Y) === num(play.NowLayer.EndPoint.Y);
+  }
+
+  function markLayerCleared(play) {
+    if (!Array.isArray(play.clearedLayers)) play.clearedLayers = [];
+    const idx = num(play.PlayerCurLayerIdx);
+    if (play.clearedLayers.indexOf(idx) < 0) play.clearedLayers.push(idx);
+  }
+
+  function allLayersCleared(play, chapter) {
+    const total = layerCount(chapter);
+    const cleared = Array.isArray(play.clearedLayers) ? play.clearedLayers : [];
+    for (let i = 0; i < total; i++) {
+      if (cleared.indexOf(i) < 0) return false;
+    }
+    return true;
   }
 
   function resolveInteract(s, play, x, y) {
@@ -192,7 +232,24 @@ module.exports = function createMazeHandlers(api, C) {
       }
       cell.CliSubState = 2;
     }
+    if (cell.CellType === 4 || (play.NowLayer && play.NowLayer.EndPoint &&
+        num(cell.Point.X) === num(play.NowLayer.EndPoint.X) &&
+        num(cell.Point.Y) === num(play.NowLayer.EndPoint.Y))) {
+      markLayerCleared(play);
+    }
     return { cell: cell, items: items, battleWin: cell.CellType === 2 };
+  }
+
+  function knownTaskIds() {
+    const set = {};
+    chapterRows().forEach(function (c) {
+      if (Array.isArray(c.task)) c.task.forEach(function (id) { set[String(num(id))] = true; });
+    });
+    C.table("mijing_tbmijingtask").forEach(function (r) {
+      const id = num(r && (r.id !== undefined ? r.id : r.key));
+      if (id > 0) set[String(id)] = true;
+    });
+    return set;
   }
 
   return {
@@ -214,6 +271,7 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const play = getPlay(s, num(b.CfgChapterId));
+        if (!play) return [{ name: "SCSMazeQueryChapterPlayData", obj: { PlayData: {} } }];
         const st = mazeState(s);
         const id = String(num(play.CfgMazeChapterId));
         if (!st.chapters[id]) st.chapters[id] = { triggerMs: C.now(), passedTimeMs: 0 };
@@ -225,59 +283,53 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const play = getPlay(s, num(b.CfgChapterId));
+        if (!play) return [{ name: "SCSMazeMove", obj: { PlayData: {}, Path: [], InteractData: {} } }];
         const cur = play.PlayerCurPoint || { X: 0, Y: 0 };
         const tx = num(b.X);
         const ty = num(b.Y);
         const target = cellAt(play, tx, ty);
-        if (target) {
-          const dx = Math.abs(tx - num(cur.X));
-          const dy = Math.abs(ty - num(cur.Y));
-          const steps = Math.max(1, dx + dy);
-          play.PassedTimeMs = num(play.PassedTimeMs) + steps * 500;
+        const dist = Math.abs(tx - num(cur.X)) + Math.abs(ty - num(cur.Y));
+        const path = [];
+        let interactData = null;
+        // 仅允许相邻格子单步移动，禁止越界/瞬移
+        if (target && dist === 1) {
+          play.PassedTimeMs = num(play.PassedTimeMs) + 500;
           play.PlayerCurPoint = { X: tx, Y: ty };
           revealRelated(play, tx, ty);
-        }
-        const path = [];
-        if (target) {
-          const sx = num(cur.X), sy = num(cur.Y);
-          const stepX = tx === sx ? 0 : (tx > sx ? 1 : -1);
-          const stepY = ty === sy ? 0 : (ty > sy ? 1 : -1);
-          let px = sx, py = sy;
-          path.push({ X: px, Y: py });
-          let guard = 0;
-          while ((px !== tx || py !== ty) && guard++ < 64) {
-            if (px !== tx) px += stepX;
-            else if (py !== ty) py += stepY;
-            path.push({ X: px, Y: py });
+          path.push({ X: num(cur.X), Y: num(cur.Y) }, { X: tx, Y: ty });
+          if (target.CellType !== 1 && num(target.CliSubState) !== 2) {
+            interactData = { PlayData: play, Items: [], InteractCell: target, IsBattleWin: false };
           }
+          C.save(s);
         }
-        const out = [];
-        let interactData = null;
-        if (target && target.CellType !== 1 && num(target.CliSubState) !== 2) {
-          interactData = { PlayData: play, Items: [], InteractCell: target, IsBattleWin: false };
-        }
-        C.save(s);
-        out.push({ name: "SCSMazeMove", obj: { PlayData: play, Path: path, InteractData: interactData || {} } });
-        return out;
+        return [{ name: "SCSMazeMove", obj: { PlayData: play, Path: path, InteractData: interactData || {} } }];
       },
 
       CSSMazeInteract: function (ctx, body) {
         const s = store.get();
         const b = body || {};
         const play = getPlay(s, num(b.CfgChapterId));
+        if (!play) return [{ name: "SCSMazeInteract", obj: { PlayData: {}, Items: [], InteractCell: {}, IsBattleWin: false } }];
         const x = num(b.X);
         const y = num(b.Y);
-        revealRelated(play, x, y);
-        const resolved = resolveInteract(s, play, x, y);
+        const cur = play.PlayerCurPoint || { X: 0, Y: 0 };
+        const cell = cellAt(play, x, y);
+        const dist = Math.abs(x - num(cur.X)) + Math.abs(y - num(cur.Y));
         const out = [];
-        if (resolved.items.length) C.pushItems(s, out);
-        C.save(s);
+        let resolved = { cell: null, items: [], battleWin: false };
+        // 仅允许交互身边/当前格，禁止远程交互终点或远端事件
+        if (cell && dist <= 1) {
+          revealRelated(play, x, y);
+          resolved = resolveInteract(s, play, x, y);
+          if (resolved.items.length) C.pushItems(s, out);
+          C.save(s);
+        }
         out.unshift({
           name: "SCSMazeInteract",
           obj: {
             PlayData: play,
             Items: resolved.items,
-            InteractCell: resolved.cell || { Point: { X: x, Y: y }, CellType: 0, EventCfgId: 0, VisibleState: 2, CliSubState: 2 },
+            InteractCell: resolved.cell || { Point: { X: x, Y: y }, CellType: 0, EventCfgId: 0, VisibleState: 0, CliSubState: 0 },
             IsBattleWin: !!resolved.battleWin
           }
         });
@@ -288,9 +340,20 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const play = getPlay(s, num(b.CfgChapterId));
-        const cell = cellAt(play, num(b.X), num(b.Y));
-        if (cell) cell.CliSubState = num(b.SubState, 1);
-        C.save(s);
+        if (!play) return [{ name: "SCSMazeCliSetSubState", obj: { PlayData: {} } }];
+        const x = num(b.X);
+        const y = num(b.Y);
+        const cell = cellAt(play, x, y);
+        const cur = play.PlayerCurPoint || { X: 0, Y: 0 };
+        const dist = Math.abs(x - num(cur.X)) + Math.abs(y - num(cur.Y));
+        const sub = num(b.SubState, 1);
+        if (cell && dist <= 1 && sub >= 0 && sub <= 2) {
+          // 已结算格子不允许客户端回退状态，防止重复交互刷奖
+          if (!(num(cell.CliSubState) === 2 && sub !== 2)) {
+            cell.CliSubState = sub;
+            C.save(s);
+          }
+        }
         return [{ name: "SCSMazeCliSetSubState", obj: { PlayData: play } }];
       },
 
@@ -298,20 +361,33 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const chapter = chapterRow(num(b.CfgChapterId));
-        const play = getPlay(s, num(chapter.id));
-        const layerIdx = Math.max(0, num(b.LayerIdx));
-        const layerIds = (chapter.floor || []).concat(chapter.floor2 || []);
-        const maxIdx = Math.max(0, layerIds.length - 1);
-        play.PlayerCurLayerIdx = Math.min(layerIdx, maxIdx);
-        const layer = buildLayer(chapter, play.PlayerCurLayerIdx, play.FairyIds);
-        const eventCount = layer._eventCount;
-        delete layer._eventCount;
-        play.NowLayer = layer;
-        play.PlayerCurPoint = { X: layer.StartPoint.X, Y: layer.StartPoint.Y };
-        play.TotalEventNum = eventCount;
-        play.LeftEventNum = eventCount;
-        play.GetRewardMap = {};
-        C.save(s);
+        const play = chapter ? getPlay(s, num(chapter.id)) : null;
+        if (!chapter || !play) return [{ name: "SCSMazeChoiceLayer", obj: { PlayData: {} } }];
+        const layerIdx = num(b.LayerIdx);
+        const maxIdx = layerCount(chapter) - 1;
+        const curIdx = num(play.PlayerCurLayerIdx);
+        if (layerIdx < 0 || layerIdx > maxIdx) {
+          return [{ name: "SCSMazeChoiceLayer", obj: { PlayData: play } }];
+        }
+        // 同层重复选择不重置层与事件；只能逐层推进且必须先清完当前层终点
+        if (layerIdx === curIdx) {
+          return [{ name: "SCSMazeChoiceLayer", obj: { PlayData: play } }];
+        }
+        if (layerIdx === curIdx + 1 && layerEndCleared(play)) {
+          markLayerCleared(play);
+          const layer = buildLayer(chapter, layerIdx, play.FairyIds || []);
+          const eventCount = layer._eventCount;
+          delete layer._eventCount;
+          play.PlayerCurLayerIdx = layerIdx;
+          play.NowLayer = layer;
+          play.PlayerCurPoint = { X: layer.StartPoint.X, Y: layer.StartPoint.Y };
+          play.TotalEventNum = eventCount;
+          play.LeftEventNum = eventCount;
+          play.GetRewardMap = {};
+          if (!Array.isArray(play.visitedLayers)) play.visitedLayers = [0];
+          if (play.visitedLayers.indexOf(layerIdx) < 0) play.visitedLayers.push(layerIdx);
+          C.save(s);
+        }
         return [{ name: "SCSMazeChoiceLayer", obj: { PlayData: play } }];
       },
 
@@ -319,28 +395,34 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const chapter = chapterRow(num(b.CfgChapterId));
+        if (!chapter) return [{ name: "SCSMazeDestoryChapter", obj: { Items: [], ChapterInfoMap: chapterInfoMap(s) } }];
         const id = num(chapter.id);
         const st = mazeState(s);
-        const play = st.plays[String(id)] || getPlay(s, id);
-        const items = C.grantItems(s, chapter.reward_preview);
-        st.chapters[String(id)] = {
-          triggerMs: num(st.chapters[String(id)] && st.chapters[String(id)].triggerMs) || C.now(),
-          passedTimeMs: num(play.PassedTimeMs)
-        };
-        if (play.NowLayer && play.NowLayer.EndPoint) {
-          const endCell = cellAt(play, play.NowLayer.EndPoint.X, play.NowLayer.EndPoint.Y);
-          if (endCell) {
-            endCell.VisibleState = 2;
-            endCell.CliSubState = 2;
+        const out = [];
+        let items = [];
+        // 首通奖仅发一次；且必须真实清完各层终点
+        if (!st.clearedChapters[String(id)]) {
+          const play = getPlay(s, id);
+          if (play && allLayersCleared(play, chapter) && layerEndCleared(play)) {
+            items = C.grantItems(s, chapter.reward_preview);
+            st.clearedChapters[String(id)] = true;
+            st.chapters[String(id)] = {
+              triggerMs: num(st.chapters[String(id)] && st.chapters[String(id)].triggerMs, C.now()),
+              passedTimeMs: num(play.PassedTimeMs)
+            };
+            const endCell = endCellOf(play);
+            if (endCell) {
+              endCell.VisibleState = 2;
+              endCell.CliSubState = 2;
+            }
+            const chapterTasks = Array.isArray(chapter.task) ? chapter.task.map(num) : [];
+            chapterTasks.forEach(function (tid) {
+              if (tid > 0 && st.finishedTasks.indexOf(tid) < 0) st.finishedTasks.push(tid);
+            });
+            if (items.length) C.pushItems(s, out);
+            C.save(s);
           }
         }
-        const chapterTasks = Array.isArray(chapter.task) ? chapter.task.map(num) : [];
-        chapterTasks.forEach(function (tid) {
-          if (tid > 0 && st.finishedTasks.indexOf(tid) < 0) st.finishedTasks.push(tid);
-        });
-        const out = [];
-        if (items.length) C.pushItems(s, out);
-        C.save(s);
         out.unshift({
           name: "SCSMazeDestoryChapter",
           obj: { Items: items, ChapterInfoMap: chapterInfoMap(s) }
@@ -352,6 +434,7 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const chapter = chapterRow(num(b.CfgChapterId));
+        if (!chapter) return [{ name: "SCMazeResetChapter", obj: { CfgChapterId: 0 } }];
         const id = num(chapter.id);
         const st = mazeState(s);
         delete st.plays[String(id)];
@@ -375,8 +458,9 @@ module.exports = function createMazeHandlers(api, C) {
         const st = mazeState(s);
         const taskId = num(b.TaskId);
         const ids = [];
-        if (taskId > 0) {
-          if (st.finishedTasks.indexOf(taskId) < 0) st.finishedTasks.push(taskId);
+        const valid = knownTaskIds();
+        if (taskId > 0 && valid[String(taskId)] && st.finishedTasks.indexOf(taskId) < 0) {
+          st.finishedTasks.push(taskId);
           ids.push(taskId);
         }
         C.save(s);
@@ -390,31 +474,19 @@ module.exports = function createMazeHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const play = getPlay(s, num(b.CfgChapterId));
+        if (!play) return [{ name: "CSMazeSetBattleFairysResp", obj: { PlayData: {} } }];
         if (Array.isArray(b.FairyIds)) {
-          play.FairyIds = b.FairyIds.map(num).filter(function (n) { return n > 0; });
+          const owned = new Set((Array.isArray(s.fairies) ? s.fairies : []).map(function (f) { return num(f && f.cfgId); }).filter(function (n) { return n > 0; }));
+          play.FairyIds = b.FairyIds.map(num).filter(function (n) { return n > 0 && (owned.size === 0 || owned.has(n)); });
           const st = mazeState(s);
           st.fairyIds[String(num(play.CfgMazeChapterId))] = play.FairyIds.slice();
-        }
-        C.save(s);
-        return [{ name: "CSMazeSetBattleFairysResp", obj: { PlayData: play } }];
-      },
-
-      CSMazeSetBattleFairysResp: function (ctx, body) {
-        const s = store.get();
-        const b = body || {};
-        const play = getPlay(s, num((b.PlayData && b.PlayData.CfgMazeChapterId) || b.CfgChapterId));
-        if (b.PlayData && typeof b.PlayData === "object") {
-          const st = mazeState(s);
-          st.plays[String(num(play.CfgMazeChapterId))] = b.PlayData;
           C.save(s);
-          return [{ name: "CSMazeSetBattleFairysResp", obj: { PlayData: b.PlayData } }];
         }
         return [{ name: "CSMazeSetBattleFairysResp", obj: { PlayData: play } }];
       }
     },
     responseNames: {
       CSMSazeSetBattleFairysReq: "CSMazeSetBattleFairysResp",
-      CSMazeSetBattleFairysResp: "CSMazeSetBattleFairysResp",
       CSMazeTaskQuery: "SCMazeTasks"
     }
   };

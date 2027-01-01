@@ -301,23 +301,19 @@ module.exports = function createAlchimiaHandlers(api, C) {
               progressTrack.trackSpeedUpMs(s, gainMs);
             }
           }
-          if (body && body.Lingyu) {
+          if (body && body.Lingyu && remain > 0) {
             const need = Math.max(1, Math.ceil(remain / 60000));
-            if (C.hasItem(s, 2, need)) {
-              C.consumeItem(s, 2, need);
+            if (C.hasItem(s, 2, need) && C.consumeItem(s, 2, need)) {
               paid = true;
               remain = 0;
-            } else if (C.hasItem(s, 2, 1)) {
-              paid = true;
-              C.consumeItem(s, 2, 1);
-              remain = Math.max(0, remain - 60000);
             }
           }
-          // 资源不足时也按“立即完成”处理一次，避免因缺少加速道具卡死界面。
-          line.endMs = nowMs + remain;
-          line.speedUpTimeMs = num(line.speedUpTimeMs) + Math.max(0, oldEnd - line.endMs);
-          if (remain <= 0) line.endMs = nowMs;
-          store.save();
+          // 只有实际扣费成功时才推进计时；扣费失败不得硬减 60s。
+          if (paid) {
+            line.endMs = remain <= 0 ? nowMs : (nowMs + remain);
+            line.speedUpTimeMs = num(line.speedUpTimeMs) + Math.max(0, oldEnd - line.endMs);
+            store.save();
+          }
         }
         const changed = typeof api.evaluateTasks === "function" ? api.evaluateTasks(s) : [];
         if (changed.length) store.save();
@@ -343,15 +339,17 @@ module.exports = function createAlchimiaHandlers(api, C) {
         if (line) {
           const recipe = findRecipe(line.formulationGroupId, lineType);
           const cnt = Math.max(1, num(line.count, 1));
-          rewards = recipe ? rollProducts(recipe.id, cnt) : [];
-          grantRewards(s, rewards);
-          expChange = (recipe ? num(recipe.exp, 1) : 1) * cnt;
-          addAlchimiaExp(a, expChange);
-          totalCount = cnt;
-          recvCount = cnt;
-          resetLine(a, lineType);
-          api.evaluateTasks(s);
-          store.save();
+          if (num(line.endMs) > 0 && Date.now() >= num(line.endMs)) {
+            rewards = recipe ? rollProducts(recipe.id, cnt) : [];
+            grantRewards(s, rewards);
+            expChange = (recipe ? num(recipe.exp, 1) : 1) * cnt;
+            addAlchimiaExp(a, expChange);
+            totalCount = cnt;
+            recvCount = cnt;
+            resetLine(a, lineType);
+            api.evaluateTasks(s);
+            store.save();
+          }
         }
         const out = [
           {
@@ -367,7 +365,7 @@ module.exports = function createAlchimiaHandlers(api, C) {
           },
           { name: "SCAlchimiaInfoResp", obj: infoObj(s) }
         ];
-        if (rewards.length) C.pushItems(s, out);
+        if (totalCount > 0) C.pushItems(s, out);
         return out;
       },
 
@@ -377,22 +375,25 @@ module.exports = function createAlchimiaHandlers(api, C) {
         const itemId = num(body && body.ItemId);
         let ok = false;
         let groupId = 0;
-        if (itemId > 0) {
-          // 允许直接使用丹方/材料道具解锁对应配方；消耗背包中的该道具（如果存在）。
-          if (C.hasItem(s, itemId, 1)) C.consumeItem(s, itemId, 1);
+        if (itemId > 0 && C.hasItem(s, itemId, 1)) {
           const cfg = C.itemCfg(itemId);
           const recipe = recipeRows().find(function (r) {
             return num(r.id) === itemId || (cfg && num(cfg.func_params && cfg.func_params[0]) === num(r.id));
           }) || null;
-          groupId = recipe ? num(recipe.id) : itemId;
-          a.unlocked[String(groupId)] = true;
-          ok = true;
-          store.save();
+          if (recipe) {
+            C.consumeItem(s, itemId, 1);
+            groupId = num(recipe.id);
+            a.unlocked[String(groupId)] = true;
+            ok = true;
+            store.save();
+          }
         }
-        return [
+        const out = [
           { name: "SCUseFormulationItemResp", obj: { IsSuccess: ok, FormulationGroupId: groupId, Reward: [] } },
           { name: "SCAlchimiaInfoRespV2", obj: infoV2Obj(s) }
         ];
+        if (ok) C.pushItems(s, out);
+        return out;
       },
 
 
@@ -454,16 +455,18 @@ module.exports = function createAlchimiaHandlers(api, C) {
           const lineType = line.lineType || 1;
           const recipe = findRecipe(line.formulationGroupId, lineType);
           groupId = recipe ? num(recipe.id) : num(line.formulationGroupId);
-          const cnt = Math.max(1, num(line.count, 1));
-          rewards = recipe ? rollProducts(recipe.id, cnt) : [];
-          grantRewards(s, rewards);
-          expChange = (recipe ? num(recipe.exp, 1) : 1) * cnt;
-          addAlchimiaExp(a, expChange);
-          resetLine(a, lineType);
-          store.save();
-          ok = true;
+          if (num(line.endMs) > 0 && Date.now() >= num(line.endMs)) {
+            const cnt = Math.max(1, num(line.count, 1));
+            rewards = recipe ? rollProducts(recipe.id, cnt) : [];
+            grantRewards(s, rewards);
+            expChange = (recipe ? num(recipe.exp, 1) : 1) * cnt;
+            addAlchimiaExp(a, expChange);
+            resetLine(a, lineType);
+            store.save();
+            ok = true;
+          }
         }
-        return [{
+        const out = [{
           name: "SCFixAlchimiaResp",
           obj: {
             resp: {
@@ -479,6 +482,8 @@ module.exports = function createAlchimiaHandlers(api, C) {
             }
           }
         }];
+        if (ok) C.pushItems(s, out);
+        return out;
       }
     },
     responseNames: {

@@ -108,8 +108,15 @@ module.exports = function createTiannanHandlers(api, C) {
         const out = [];
         if (!st.currentEvent || st.currentEvent.IsSettled) {
           const expected = num(b.ExpectedSequence);
-          if (expected > 0 && expected !== num(st.sequence) && expected > num(st.sequence)) st.sequence = expected;
-          if (num(st.ticketCount) > 0) st.ticketCount = num(st.ticketCount) - 1;
+          // 禁止通过 ExpectedSequence 跳序列
+          if (expected > 0 && expected !== num(st.sequence)) {
+            return [{ name: "SCTiannanStartResp", obj: { Info: infoObj(s, st) } }];
+          }
+          // 开局必须拥有并扣除门票
+          if (num(st.ticketCount) <= 0) {
+            return [{ name: "SCTiannanStartResp", obj: { Info: infoObj(s, st) } }];
+          }
+          st.ticketCount = num(st.ticketCount) - 1;
           st.currentEvent = newEvent(st, st.sequence, st.activityId);
           st.journeyCount = num(st.journeyCount) + 1;
           C.save(s);
@@ -123,17 +130,27 @@ module.exports = function createTiannanHandlers(api, C) {
         const b = body || {};
         const st = activityState(s, b.ActivityId);
         const seq = num(b.EventSequence, num(st.sequence));
-        let ev = findEvent(st, seq);
-        if (!ev) {
-          ev = newEvent(st, num(st.sequence), st.activityId);
-          st.currentEvent = ev;
+        const ev = st.currentEvent;
+        if (!ev || ev.IsSettled || (num(b.EventSequence) > 0 && num(ev.Sequence) !== seq)) {
+          return [{
+            name: "SCTiannanOpenCellResp",
+            obj: { EventSequence: num(ev && ev.Sequence, seq), OpenedCells: [] }
+          }];
         }
         if (!Array.isArray(ev.OpenedCells)) ev.OpenedCells = [];
         const pos = b.Position || {};
         const x = num(pos.X), y = num(pos.Y);
+        if (x < 0 || y < 0 || x > 4 || y > 4) {
+          return [{
+            name: "SCTiannanOpenCellResp",
+            obj: { EventSequence: num(ev.Sequence, seq), OpenedCells: ev.OpenedCells.map(function (p) { return { X: num(p.X), Y: num(p.Y) }; }) }
+          }];
+        }
         const exists = ev.OpenedCells.some(function (p) { return num(p.X) === x && num(p.Y) === y; });
-        if (!exists) ev.OpenedCells.push({ X: x, Y: y });
-        C.save(s);
+        if (!exists) {
+          ev.OpenedCells.push({ X: x, Y: y });
+          C.save(s);
+        }
         return [{
           name: "SCTiannanOpenCellResp",
           obj: { EventSequence: num(ev.Sequence, seq), OpenedCells: ev.OpenedCells.map(function (p) { return { X: num(p.X), Y: num(p.Y) }; }) }
@@ -145,27 +162,33 @@ module.exports = function createTiannanHandlers(api, C) {
         const b = body || {};
         const st = activityState(s, b.ActivityId);
         const seq = num(b.EventSequence, num(st.sequence));
-        let ev = findEvent(st, seq);
-        if (!ev) {
-          ev = newEvent(st, num(st.sequence), st.activityId);
-          st.currentEvent = ev;
+        const ev = st.currentEvent;
+        if (!ev || ev.IsSettled || (num(b.EventSequence) > 0 && num(ev.Sequence) !== seq)) {
+          return [{ name: "SCTiannanFinishResp", obj: { Info: infoObj(s, st), Rewards: [] } }];
+        }
+        if (st.history.some(function (h) { return num(h.Sequence) === num(ev.Sequence); })) {
+          return [{ name: "SCTiannanFinishResp", obj: { Info: infoObj(s, st), Rewards: [] } }];
+        }
+        const box = (ev.Boxes || []).find(function (x) { return String(x.Uuid) === String(b.BoxUuid); });
+        // 无效 BoxUuid 直接拒绝，不得走兑底发奖
+        if (!box) {
+          return [{ name: "SCTiannanFinishResp", obj: { Info: infoObj(s, st), Rewards: [] } }];
         }
         ev.IsSettled = true;
         ev.SelectedOptionId = num(b.OptionId);
         ev.OptionSuccess = true;
-        ev.SelectedBoxUuid = String(b.BoxUuid || "");
+        ev.SelectedBoxUuid = String(box.Uuid);
         if (Array.isArray(b.OpenedCells)) {
+          if (!Array.isArray(ev.OpenedCells)) ev.OpenedCells = [];
           b.OpenedCells.forEach(function (p) {
-            const x = num(p.X), y = num(p.Y);
-            if (!(ev.OpenedCells || []).some(function (o) { return num(o.X) === x && num(o.Y) === y; })) {
-              if (!Array.isArray(ev.OpenedCells)) ev.OpenedCells = [];
+            const x = num(p && p.X), y = num(p && p.Y);
+            if (x < 0 || y < 0 || x > 4 || y > 4) return;
+            if (!ev.OpenedCells.some(function (o) { return num(o.X) === x && num(o.Y) === y; })) {
               ev.OpenedCells.push({ X: x, Y: y });
             }
           });
         }
-        const box = (ev.Boxes || []).find(function (x) { return String(x.Uuid) === String(b.BoxUuid); });
-        const rewards = box ? box.Rewards : [{ ItemId: 3, ItemNum: 600 }, { ItemId: 4, ItemNum: 80 }];
-        ev.Rewards = C.grantItems(s, rewards);
+        ev.Rewards = C.grantItems(s, box.Rewards);
         st.exp = num(st.exp) + 100 + num(st.level, 1) * 20;
         while (num(st.exp) >= num(st.level, 1) * 100 && num(st.level, 1) < 100) {
           st.exp = num(st.exp) - num(st.level, 1) * 100;
@@ -189,14 +212,16 @@ module.exports = function createTiannanHandlers(api, C) {
         const s = store.get();
         const b = body || {};
         const st = activityState(s, b.ActivityId);
-        const expLevel = Math.max(1, Math.min(100, num(b.ExpectedLevel, num(st.level, 1))));
-        if (expLevel > num(st.level, 1)) st.level = expLevel;
-        const expSeq = num(b.ExpectedSequence);
-        if (expSeq > num(st.sequence)) st.sequence = expSeq;
-        st.exp = 0;
-        st.currentEvent = null;
-        st.canCatchUp = false;
-        C.save(s);
+        if (st.canCatchUp) {
+          const expLevel = Math.max(1, Math.min(100, num(b.ExpectedLevel, num(st.level, 1))));
+          if (expLevel > num(st.level, 1)) st.level = expLevel;
+          const expSeq = num(b.ExpectedSequence);
+          if (expSeq > num(st.sequence) && expSeq <= num(st.sequence) + 100) st.sequence = expSeq;
+          st.exp = 0;
+          st.currentEvent = null;
+          st.canCatchUp = false;
+          C.save(s);
+        }
         return [{ name: "SCTiannanCatchUpResp", obj: { Info: infoObj(s, st) } }];
       },
 

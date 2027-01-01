@@ -146,6 +146,71 @@ module.exports = function createFairyHandlers(api, C) {
     return byGroup.length ? byGroup : rows.slice(0, 20);
   }
 
+  // ---- 百炼坊打造队列 ----
+  function gearCfgRow(cfgId) {
+    if (typeof api.gearCfgById === "function") {
+      const row = api.gearCfgById(cfgId);
+      if (row) return row;
+    }
+    return C.table("fairygear_tbfairygear").find(function (r) { return num(r.id) === num(cfgId); }) || null;
+  }
+  function craftInfoObj(craft) {
+    if (!craft || !(num(craft.cfgId) > 0)) return {};
+    return {
+      CfgId: num(craft.cfgId),
+      BeginTime: num(craft.beginTime),
+      EndTime: num(craft.endTime)
+    };
+  }
+  function speedUpPriceForMs(ms) {
+    const left = num(ms, 0);
+    if (left <= 0) return 0;
+    const constRows = C.table("constant_tbconstant");
+    const constRow = Array.isArray(constRows) ? (constRows[0] || {}) : (constRows || {});
+    const quickCost = Math.max(1, num(constRow.quick_cost, 1));
+    const quickTime = Math.max(1, num(constRow.quick_time, 30000));
+    const minFree = Math.max(0, num(constRow.min_free_upSpeedLv_time, 0));
+    if (left <= minFree) return 0;
+    return Math.max(1, Math.floor((left + quickTime - minFree) / quickTime * quickCost));
+  }
+
+  // ---- 仙友抽卡积分宝箱 ----
+  function fairyLotteryChestState(s) {
+    if (!s.fairyLotteryChest || typeof s.fairyLotteryChest !== "object") s.fairyLotteryChest = { opened: 0 };
+    if (!Number.isFinite(Number(s.fairyLotteryChest.opened))) s.fairyLotteryChest.opened = 0;
+    s.fairyLotteryChest.opened = Math.max(0, Math.floor(Number(s.fairyLotteryChest.opened)));
+    return s.fairyLotteryChest;
+  }
+  function fairyLotteryChestInfo(s) {
+    const score = Math.max(0, num(s.fairyLotterySum, 0));
+    const per = 100;
+    const opened = fairyLotteryChestState(s).opened;
+    const total = Math.floor(score / per);
+    return {
+      Score: score,
+      OpenableCount: Math.max(0, total - opened),
+      Progress: score % per,
+      ScorePerChest: per
+    };
+  }
+  function fairyChestRewardRows() {
+    const rows = C.table("godlottery_tbreward");
+    const baseRows = C.table("constant_tbconstant");
+    const baseConst = Array.isArray(baseRows) ? (baseRows[0] || {}) : (baseRows || {});
+    let fshjConst = {};
+    try {
+      const fshjRows = C.table("constant_tbconstant_fshj");
+      fshjConst = Array.isArray(fshjRows) ? (fshjRows[0] || {}) : (fshjRows || {});
+    } catch (e) {}
+    const fixedId = num(baseConst.god_lottery_chest_fixed_reward, 0) || num(fshjConst.god_lottery_chest_fixed_reward, 0) || 6;
+    const randomId = num(baseConst.god_lottery_chest_id, 0) || num(fshjConst.god_lottery_chest_id, 0) || 5;
+    let fixed = rows.filter(function (r) { return num(r.pool_id) === fixedId && num(r.weight, 1) > 0; });
+    if (!fixed.length) fixed = rows.filter(function (r) { return num(r.group) === fixedId && num(r.weight, 1) > 0; });
+    let random = rows.filter(function (r) { return num(r.pool_id) === randomId && num(r.weight, 1) > 0; });
+    if (!random.length) random = rows.filter(function (r) { return num(r.group) === randomId && num(r.weight, 1) > 0; });
+    return { fixed: fixed, random: random };
+  }
+
   return {
     fairyPbObj: fairyPbObj,
     handlers: {
@@ -155,11 +220,16 @@ module.exports = function createFairyHandlers(api, C) {
         const cfgId = num(body && body.CfgId);
         const cfg = fairyCfg(cfgId);
         if (cfg && !findFairy(s, cfgId)) {
-          s.fairies.push({ cfgId: cfgId, level: 1, star: num(cfg.init_star), starStage: 0 });
-          ensureFairyExt(s.fairies[s.fairies.length - 1]);
-          store.save();
+          const debrisId = num(cfg.debris_id);
+          const debrisNum = num(cfg.debris_num);
+          const needDebris = !num(cfg.isMajor) && debrisId > 0 && debrisNum > 0;
+          if (!needDebris || (C.hasItem(s, debrisId, debrisNum) && C.consumeItem(s, debrisId, debrisNum))) {
+            s.fairies.push({ cfgId: cfgId, level: 1, star: num(cfg.init_star), starStage: 0 });
+            ensureFairyExt(s.fairies[s.fairies.length - 1]);
+            store.save();
+          }
         }
-        const out = [{ name: "SCFairyInit", obj: {} }];
+        const out = [{ name: "SCFairyInit", obj: {} }, api.itemListPush(s)];
         fairyQueryPush(s, out);
         return out;
       },
@@ -170,11 +240,32 @@ module.exports = function createFairyHandlers(api, C) {
         if (f) {
           ensureFairyExt(f);
           const sid = num(body && body.SkinId);
-          if (sid > 0 && f.skinIds.indexOf(sid) < 0) f.skinIds.push(sid);
-          store.save();
+          const cfg = fairyCfg(f.cfgId) || {};
+          const validSkins = Array.isArray(cfg.skin_id) ? cfg.skin_id.map(num) : [];
+          if (sid > 0 && validSkins.indexOf(sid) >= 0 && f.skinIds.indexOf(sid) < 0) {
+            const skinRow = C.table("show_tbshowskin").find(function (r) { return num(r.id) === sid; }) || null;
+            const unlockType = skinRow ? num(skinRow.unlock_type, 0) : 0;
+            const params = skinRow && Array.isArray(skinRow.unlock_param) ? skinRow.unlock_param : [];
+            let canUnlock = false;
+            if (skinRow && unlockType === 1) {
+              const itemId = num(params[0]);
+              if (itemId > 0 && C.hasItem(s, itemId, 1) && C.consumeItem(s, itemId, 1)) canUnlock = true;
+            } else if (skinRow && unlockType === 2) {
+              const req = num(params[0]);
+              if (req > 0 && (num(s.player.realm, 1) >= req || (typeof api.buildingLevel === "function" && api.buildingLevel(s, req) >= 1))) canUnlock = true;
+            } else if (skinRow && unlockType === 3) {
+              const stage = num(params[0]);
+              if (stage > 0 && num(s.battle && s.battle.pass, 0) >= stage) canUnlock = true;
+            }
+            if (canUnlock) {
+              f.skinIds.push(sid);
+              store.save();
+            }
+          }
         }
-        const out = [{ name: "SCFairyActiveSkin", obj: {} }];
+        const out = [{ name: "SCFairyActiveSkin", obj: { FairyHaveSkin: f ? f.skinIds.map(num) : [] } }];
         fairyQueryPush(s, out);
+        C.pushItems(s, out);
         return out;
       },
 
@@ -184,9 +275,10 @@ module.exports = function createFairyHandlers(api, C) {
         if (f) {
           ensureFairyExt(f);
           const sid = num(body && body.SkinId);
-          if (sid > 0 && f.skinIds.indexOf(sid) < 0) f.skinIds.push(sid);
-          f.currentSkinId = sid;
-          store.save();
+          if (sid === 0 || f.skinIds.indexOf(sid) >= 0) {
+            f.currentSkinId = sid;
+            store.save();
+          }
         }
         const out = [{ name: "SCFairyUseSkin", obj: {} }];
         fairyQueryPush(s, out);
@@ -333,14 +425,127 @@ module.exports = function createFairyHandlers(api, C) {
         return out;
       },
 
+      CSFairyGearCraftReq: function (ctx, body) {
+        const s = store.get();
+        const cfgId = num(body && body.CfgId);
+        const row = gearCfgRow(cfgId);
+        const fail = function () {
+          return [
+            { name: "SCFairyGearCraftResp", obj: {} },
+            { name: "SCFairyGearListResp", obj: { Gears: api.gearListObj(s) } },
+            C.api.itemListPush(s)
+          ];
+        };
+        if (!row || !Number(row.is_craft)) return fail();
+        const costs = C.pairListToItems(row.cost_item || []).concat(C.pairListToItems(row.cost_coin || []));
+        if (!costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) return fail();
+        const nowMs = Date.now();
+        const createMs = Math.max(0, num(row.create_time, 0));
+        if (createMs > 0) {
+          if (s.fairyGearCraft && num(s.fairyGearCraft.cfgId) > 0 && num(s.fairyGearCraft.endTime) > nowMs) return fail();
+          costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+          s.fairyGearCraft = { cfgId: cfgId, beginTime: nowMs, endTime: nowMs + createMs };
+          store.save();
+          return [
+            { name: "SCFairyGearCraftResp", obj: {} },
+            { name: "SCFairyGearCraftNotify", obj: { CraftInfo: craftInfoObj(s.fairyGearCraft) } },
+            { name: "SCFairyGearListResp", obj: { Gears: api.gearListObj(s) } },
+            C.api.itemListPush(s)
+          ];
+        }
+        costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+        const nextUid = (s.gears || []).reduce(function (m, g) { return Math.max(m, num(g.uid)); }, 0) + 1;
+        s.gears.push({ uid: nextUid, cfgId: cfgId, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
+        api.evaluateTasks(s);
+        store.save();
+        return [
+          { name: "SCFairyGearCraftResp", obj: {} },
+          { name: "SCFairyGearListResp", obj: { Gears: api.gearListObj(s) } },
+          C.api.itemListPush(s)
+        ];
+      },
+
       CSFairyGearCraftSpeedUpReq: function (ctx, body) {
         const s = store.get();
-        return [{ name: "SCFairyGearCraftSpeedUpResp", obj: {} }];
+        const craft = s.fairyGearCraft && typeof s.fairyGearCraft === "object" ? s.fairyGearCraft : null;
+        const fail = function () {
+          return [
+            { name: "SCFairyGearCraftSpeedUpResp", obj: {} },
+            { name: "SCFairyGearCraftNotify", obj: { CraftInfo: craftInfoObj(craft) } },
+            C.api.itemListPush(s)
+          ];
+        };
+        if (!craft || !(num(craft.cfgId) > 0) || !(num(craft.endTime) > 0)) return fail();
+        const nowMs = Date.now();
+        const oldEnd = num(craft.endTime);
+        let remain = Math.max(0, oldEnd - nowMs);
+        if (remain <= 0) {
+          return [
+            { name: "SCFairyGearCraftSpeedUpResp", obj: {} },
+            { name: "SCFairyGearCraftNotify", obj: { CraftInfo: craftInfoObj(craft) } },
+            C.api.itemListPush(s)
+          ];
+        }
+        let paid = false;
+        let gainMs = 0;
+        const rawCosts = Array.isArray(body && body.CostItems) ? body.CostItems : [];
+        const costItems = rawCosts.filter(function (it) {
+          return it && num(it.ItemId) > 0 && num(it.Count !== undefined ? it.Count : it.ItemNum) > 0;
+        });
+        if (body && body.Lingyu) {
+          const need = speedUpPriceForMs(remain);
+          if (need > 0 && C.hasItem(s, 2, need) && C.consumeItem(s, 2, need)) {
+            paid = true;
+            gainMs = remain;
+          }
+        } else if (costItems.length) {
+          const consumed = C.consumeCostList(s, costItems);
+          if (consumed.ok) {
+            paid = true;
+            consumed.items.forEach(function (it) {
+              let per = num(C.speedupItemMs(it.ItemId));
+              if (!(per > 0)) per = Math.max(1, num(C.itemParam(it.ItemId, 0)) || 1) * 1000;
+              gainMs += per * it.ItemNum;
+            });
+          }
+        }
+        if (!paid) return fail();
+        remain = Math.max(0, remain - gainMs);
+        craft.endTime = remain <= 0 ? nowMs : nowMs + remain;
+        store.save();
+        return [
+          { name: "SCFairyGearCraftSpeedUpResp", obj: {} },
+          { name: "SCFairyGearCraftNotify", obj: { CraftInfo: craftInfoObj(craft) } },
+          C.api.itemListPush(s)
+        ];
       },
 
       CSFairyGearCraftGetReq: function (ctx, body) {
         const s = store.get();
-        return [{ name: "SCFairyGearCraftGetResp", obj: {} }];
+        const craft = s.fairyGearCraft && typeof s.fairyGearCraft === "object" ? s.fairyGearCraft : null;
+        const fail = function () {
+          return [
+            { name: "SCFairyGearCraftGetResp", obj: { Items: [] } },
+            { name: "SCFairyGearListResp", obj: { Gears: api.gearListObj(s) } },
+            C.api.itemListPush(s)
+          ];
+        };
+        if (!craft || !(num(craft.cfgId) > 0) || !(num(craft.endTime) > 0) || Date.now() < num(craft.endTime)) return fail();
+        const cfgId = num(craft.cfgId);
+        const row = gearCfgRow(cfgId);
+        if (!row || !Number(row.is_craft)) return fail();
+        const nextUid = (s.gears || []).reduce(function (m, g) { return Math.max(m, num(g.uid)); }, 0) + 1;
+        s.gears.push({ uid: nextUid, cfgId: cfgId, level: 0, star: 0, stage: 0, fairyCfgId: 0 });
+        const items = [{ ItemId: cfgId, ItemNum: 1 }];
+        delete s.fairyGearCraft;
+        api.evaluateTasks(s);
+        store.save();
+        return [
+          { name: "SCFairyGearCraftGetResp", obj: { Items: items } },
+          { name: "SCFairyGearCraftNotify", obj: { CraftInfo: {} } },
+          { name: "SCFairyGearListResp", obj: { Gears: api.gearListObj(s) } },
+          C.api.itemListPush(s)
+        ];
       },
 
       CSFairyGearDisassembleReq: function (ctx, body) {
@@ -365,9 +570,20 @@ module.exports = function createFairyHandlers(api, C) {
 
       CSFairyLotteryReq: function (ctx, body) {
         const s = store.get();
-        const cnt = Math.max(1, Math.min(10, num(body && body.Cnt, 1)));
-        if (C.hasItem(s, 70, cnt)) C.consumeItem(s, 70, cnt);
-        else if (C.hasItem(s, 2, 100 * cnt)) C.consumeItem(s, 2, 100 * cnt);
+        const multi = !!(body && body.Multi);
+        const cnt = multi ? 10 : Math.max(1, Math.min(10, num(body && (body.Cnt !== undefined ? body.Cnt : body.Count), 1)));
+        const canPay70 = C.hasItem(s, 70, cnt);
+        const canPay2 = C.hasItem(s, 2, 100 * cnt);
+        const fail = function () {
+          return [
+            { name: "SCFairyLotteryResp", obj: { RoleId: s.player.roleId, RewardIds: [], Lotterys: [] } },
+            { name: "SCFairyQuery", obj: { Fairies: (s.fairies || []).map(function (x) { return fairyPbObj(s, x); }) } },
+            api.itemListPush(s)
+          ];
+        };
+        if (!canPay70 && !canPay2) return fail();
+        if (canPay70) C.consumeItem(s, 70, cnt);
+        else C.consumeItem(s, 2, 100 * cnt);
         const pool = C.table("character_tbfairy").filter(function (r) { return num(r.id) > 0; }).slice(0, 60);
         const rewardIds = [];
         for (let i = 0; i < cnt && pool.length; i++) {
@@ -381,19 +597,57 @@ module.exports = function createFairyHandlers(api, C) {
           }
           rewardIds.push(fid);
         }
+        s.fairyLotterySum = num(s.fairyLotterySum) + cnt;
         api.evaluateTasks(s);
         store.save();
-        const out = [
-          { name: "SCFairyLotteryResp", obj: { RoleId: s.player.roleId, RewardIds: rewardIds } },
+        const lotteryId = num(body && body.LotteryId) || 1;
+        return [
+          { name: "SCFairyLotteryResp", obj: { RoleId: s.player.roleId, RewardIds: rewardIds, Lotterys: [{ LotteryId: lotteryId, SumCnt: num(s.fairyLotterySum) }] } },
           { name: "SCFairyQuery", obj: { Fairies: (s.fairies || []).map(function (x) { return fairyPbObj(s, x); }) } },
           api.itemListPush(s)
         ];
-        return out;
       },
 
       CSFairyLotteryChestOpenReq: function (ctx, body) {
         const s = store.get();
-        return [{ name: "SCFairyLotteryChestOpenResp", obj: {} }];
+        const chestState = fairyLotteryChestState(s);
+        const infoBefore = fairyLotteryChestInfo(s);
+        const fail = function () {
+          return [
+            { name: "SCFairyLotteryChestOpenResp", obj: { OpenCount: 0, FixedItems: [], RandomItems: [], ChestInfo: infoBefore } },
+            api.itemListPush(s)
+          ];
+        };
+        if (infoBefore.OpenableCount <= 0) return fail();
+        const openCount = infoBefore.OpenableCount;
+        const cfg = fairyChestRewardRows();
+        const fixedItems = [];
+        const randomItems = [];
+        for (let c = 0; c < openCount; c++) {
+          cfg.fixed.forEach(function (r) {
+            C.grantItems(s, C.pairListToItems(r.reward_items || []), fixedItems);
+          });
+          const totalW = cfg.random.reduce(function (a, r) { return a + Math.max(1, num(r.weight, 1)); }, 0);
+          for (let k = 0; k < 3 && cfg.random.length; k++) {
+            let roll = Math.random() * (totalW || 1);
+            let picked = cfg.random[cfg.random.length - 1];
+            for (let ri = 0; ri < cfg.random.length; ri++) {
+              roll -= Math.max(1, num(cfg.random[ri].weight, 1));
+              if (roll <= 0) { picked = cfg.random[ri]; break; }
+            }
+            C.grantItems(s, C.pairListToItems(picked.reward_items || []), randomItems);
+          }
+        }
+        chestState.opened += openCount;
+        const infoAfter = fairyLotteryChestInfo(s);
+        api.evaluateTasks(s);
+        store.save();
+        const out = [{
+          name: "SCFairyLotteryChestOpenResp",
+          obj: { OpenCount: openCount, FixedItems: fixedItems, RandomItems: randomItems, ChestInfo: infoAfter }
+        }];
+        if (fixedItems.length || randomItems.length) C.pushItems(s, out);
+        return out;
       },
 
       // ---------------- 天赋 ----------------
@@ -404,19 +658,35 @@ module.exports = function createFairyHandlers(api, C) {
           ensureFairyExt(f);
           const nodeId = num(body && body.NodeId);
           const treeType = num(body && body.TreeType) || 1;
-          // 节点未配置时也允许记录，便于后续客户端 UI 正常回显。
           const groupId = nodeId > 0 ? nodeId : num(body && body.SkillId);
-          if (groupId > 0) {
+          const rows = groupId > 0 ? talentGroups().filter(function (r) {
+            return num(r.group) === groupId || num(r.id) === groupId;
+          }) : [];
+          if (groupId > 0 && rows.length) {
             const cur = f.talentNodes[String(groupId)];
             const curLv = typeof cur === "object" && cur ? num(cur.lv) : num(cur);
-            const maxLv = maxTalentLevelFor(groupId);
-            if (curLv < maxLv) {
-              if (num(f.talentLeftTokens) <= 0) f.talentLeftTokens = 1;
-              f.talentNodes[String(groupId)] = { lv: curLv + 1, skillId: num(body && body.SkillId) };
-              f.talentUsedTokens = num(f.talentUsedTokens) + 1;
-              f.talentLeftTokens = Math.max(0, num(f.talentLeftTokens) - 1);
-              f.talentTree = treeType;
-              store.save();
+            const maxLv = rows.reduce(function (m, r) { return Math.max(m, num(r.level, 1)); }, 1);
+            const nextRow = rows.find(function (r) { return num(r.level) === curLv + 1; }) || null;
+            if (curLv < maxLv && nextRow && num(f.talentLeftTokens) > 0) {
+              let prereqOk = true;
+              (Array.isArray(nextRow.unlock_talent) ? nextRow.unlock_talent : []).forEach(function (rawId) {
+                const pre = talentGroups().find(function (r) { return num(r.id) === num(rawId); });
+                if (!pre) return;
+                if (num(pre.group) === groupId) {
+                  if (curLv < num(pre.level, 0)) prereqOk = false;
+                } else {
+                  const raw = f.talentNodes[String(num(pre.group))];
+                  const preLv = typeof raw === "object" && raw ? num(raw.lv) : num(raw);
+                  if (preLv < num(pre.level, 0)) prereqOk = false;
+                }
+              });
+              if (prereqOk) {
+                f.talentNodes[String(groupId)] = { lv: curLv + 1, skillId: num(body && body.SkillId) || num(nextRow.id) };
+                f.talentUsedTokens = num(f.talentUsedTokens) + 1;
+                f.talentLeftTokens = Math.max(0, num(f.talentLeftTokens) - 1);
+                f.talentTree = treeType;
+                store.save();
+              }
             }
           }
         }
@@ -473,24 +743,32 @@ module.exports = function createFairyHandlers(api, C) {
           const ids = Array.isArray(body && body.ResetNodes) && body.ResetNodes.length
             ? body.ResetNodes.map(num)
             : [num(body && body.NodeId)].filter(function (n) { return n > 0; });
-          let refund = 0;
-          (ids.length ? ids : Object.keys(f.talentNodes).map(num)).forEach(function (id) {
-            const cur = f.talentNodes[String(id)];
-            if (!cur) return;
-            refund += typeof cur === "object" && cur ? num(cur.lv, 1) : num(cur, 1);
-            delete f.talentNodes[String(id)];
-          });
-          if (body && num(body.ItemCnt) > 0) {
-            // 重置道具由客户端传入数量，有则扣除。
-            const resetItem = 0;
-            if (resetItem > 0 && C.hasItem(s, resetItem, num(body.ItemCnt))) C.consumeItem(s, resetItem, num(body.ItemCnt));
+          const targets = ids.length ? ids : Object.keys(f.talentNodes).map(num);
+          const validTargets = targets.filter(function (id) { return !!f.talentNodes[String(id)]; });
+          const constRows = C.table("constant_tbconstant");
+          const constRow = Array.isArray(constRows) ? (constRows[0] || {}) : (constRows || {});
+          const resetItem = num(constRow.fairy_talent_reset_item, 0)
+            || num(constRow.fairy_talent_reset_item_id, 0)
+            || num(constRow.theurgy_reset_itemid, 0)
+            || 128;
+          const needCnt = Math.max(1, num(body && body.ItemCnt, 0));
+          if (validTargets.length && C.hasItem(s, resetItem, needCnt)) {
+            C.consumeItem(s, resetItem, needCnt);
+            let refund = 0;
+            validTargets.forEach(function (id) {
+              const cur = f.talentNodes[String(id)];
+              if (!cur) return;
+              refund += typeof cur === "object" && cur ? num(cur.lv, 1) : num(cur, 1);
+              delete f.talentNodes[String(id)];
+            });
+            f.talentLeftTokens = num(f.talentLeftTokens) + refund;
+            f.talentUsedTokens = Math.max(0, num(f.talentUsedTokens) - refund);
+            store.save();
           }
-          f.talentLeftTokens = num(f.talentLeftTokens) + refund;
-          f.talentUsedTokens = Math.max(0, num(f.talentUsedTokens) - refund);
-          store.save();
         }
         const out = [{ name: "SCFairyTalentNodeResetResp", obj: {} }];
         fairyQueryPush(s, out);
+        C.pushItems(s, out);
         return out;
       },
 
@@ -567,13 +845,13 @@ module.exports = function createFairyHandlers(api, C) {
           const next = rows.find(function (r) { return num(r.level) === cur + 1; })
             || rows.find(function (r) { return num(r.level) > cur; });
           if (next) {
-            const costs = C.pairListToItems(next.cost);
-            if (costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
+            const costs = C.pairListToItems(next.cost || []);
+            if (costs.length && costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
               costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+              f.weaponEnhLevel = num(next.level, cur + 1);
+              if (Array.isArray(next.weapon_skill1) && next.weapon_skill1.length) f.weaponSkill["1"] = num(next.weapon_skill1[1], num(next.weapon_skill1[0]));
+              store.save();
             }
-            f.weaponEnhLevel = num(next.level, cur + 1);
-            if (Array.isArray(next.weapon_skill1) && next.weapon_skill1.length) f.weaponSkill["1"] = num(next.weapon_skill1[1], num(next.weapon_skill1[0]));
-            store.save();
           } else if (num(f.weaponEnhLevel) <= 0) {
             f.weaponEnhLevel = 1;
             store.save();
@@ -607,14 +885,14 @@ module.exports = function createFairyHandlers(api, C) {
           const curLv = Math.max(1, num(f.skillLv[String(skillType)], 1));
           const next = rows.find(function (r) { return num(r.level) === curLv + 1; });
           if (next) {
-            const costs = C.pairListToItems(next.cost);
-            if (costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
+            const costs = C.pairListToItems(next.cost || []);
+            if (costs.length && costs.every(function (it) { return C.hasItem(s, it.ItemId, it.ItemNum); })) {
               costs.forEach(function (it) { C.consumeItem(s, it.ItemId, it.ItemNum); });
+              f.skillLv[String(skillType)] = num(next.level, curLv + 1);
+              up = true;
+              api.evaluateTasks(s);
+              store.save();
             }
-            f.skillLv[String(skillType)] = num(next.level, curLv + 1);
-            up = true;
-            api.evaluateTasks(s);
-            store.save();
           }
         }
         const out = [
@@ -636,25 +914,15 @@ module.exports = function createFairyHandlers(api, C) {
           ensureFairyExt(f);
           const cur = realmRow(f.realm) || realmRow(1) || { id: 1, next_id: 5, exp: 100, dujie: 0 };
           const next = realmRow(cur.next_id);
-          if (next) {
-            const need = Math.max(0, num(cur.exp, 0));
-            const canFree = num(cur.dujie, 0) === 0;
-            if (canFree || num(f.realmExp) >= need || num(f.pillBonusRate) > 0) {
-              if (num(f.realmExp) >= need) f.realmExp = num(f.realmExp) - need;
-              else if (need > 0) loss = Math.min(num(f.realmExp), need);
-              f.realm = num(next.id);
-              f.tuPoPillCnt = 0;
-              f.pillBonusRate = 0;
-              f.failBonusRate = 0;
-              f.failCnt = 0;
-              ok = true;
-            } else {
-              f.failCnt = num(f.failCnt) + 1;
-              failBonus = Math.min(10000, num(f.failBonusRate) + num(cur.lose_add_rate, 1000));
-              f.failBonusRate = failBonus;
-              loss = Math.floor(num(f.realmExp) * Math.max(0, num(cur.fail_lose, 0)) / 10000);
-              f.realmExp = Math.max(0, num(f.realmExp) - loss);
-            }
+          const need = Math.max(0, num(cur.exp, 0));
+          if (next && num(f.realmExp) >= need) {
+            if (need > 0) f.realmExp = num(f.realmExp) - need;
+            f.realm = num(next.id);
+            f.tuPoPillCnt = 0;
+            f.pillBonusRate = 0;
+            f.failBonusRate = 0;
+            f.failCnt = 0;
+            ok = true;
             api.evaluateTasks(s);
             store.save();
           }
@@ -708,9 +976,10 @@ module.exports = function createFairyHandlers(api, C) {
             const id = num(p && p.ItemId);
             const cnt = Math.max(0, num(p && p.Count));
             if (!(id > 0) || !(cnt > 0)) return;
-            const consumed = C.hasItem(s, id, cnt) ? (C.consumeItem(s, id, cnt), cnt) : cnt;
+            if (!C.hasItem(s, id, cnt)) return;
+            C.consumeItem(s, id, cnt);
             const val = Math.max(1, C.itemParam(id, 0) || 100);
-            expRise += val * consumed;
+            expRise += val * cnt;
           });
           f.realmExp = num(f.realmExp) + expRise;
           if (expRise) store.save();
@@ -737,23 +1006,30 @@ module.exports = function createFairyHandlers(api, C) {
           const next = rows.find(function (r) { return num(r.level) === cur + 1; });
           if (next) {
             const needCount = Math.max(1, num(next.num, 10));
-            // 荣誉升级优先消耗荣誉道具，没有时仍允许提升一次。
+            // 校验并消耗荣誉道具，材料不足时拒绝升级。
             const candidateItems = [1901, 2301, 80005];
+            let paid = false;
             for (let i = 0; i < candidateItems.length; i++) {
               if (C.hasItem(s, candidateItems[i], needCount)) {
                 C.consumeItem(s, candidateItems[i], needCount);
+                paid = true;
                 break;
               }
             }
-            f.honorLvl = num(next.level, cur + 1);
-            api.evaluateTasks(s);
-            store.save();
+            if (paid) {
+              f.honorLvl = num(next.level, cur + 1);
+              api.evaluateTasks(s);
+              store.save();
+            }
           }
         }
-        const out = [{
-          name: "SCFairyHonorLvlUpgradeResp",
-          obj: { RoleId: s.player.roleId, Fairy: f ? fairyPbObj(s, f) : {} }
-        }];
+        const out = [
+          {
+            name: "SCFairyHonorLvlUpgradeResp",
+            obj: { RoleId: s.player.roleId, Fairy: f ? fairyPbObj(s, f) : {} }
+          },
+          api.itemListPush(s)
+        ];
         return out;
       },
 
@@ -764,11 +1040,19 @@ module.exports = function createFairyHandlers(api, C) {
         if (f) {
           ensureFairyExt(f);
           const camp = num(body && body.Camp);
-          f.camp = camp;
-          if (!s.fairyUnlockedCamps || typeof s.fairyUnlockedCamps !== "object") s.fairyUnlockedCamps = {};
-          s.fairyUnlockedCamps[String(camp)] = true;
-          if (num(body && body.SkinId) > 0) f.currentSkinId = num(body.SkinId);
-          store.save();
+          const campRows = C.table("show_tbshowcamp").filter(function (r) { return num(r.fairy) === num(f.cfgId); });
+          const cfg = fairyCfg(f.cfgId) || {};
+          const needUnlock = campRows.some(function (r) { return num(r.camp) === camp; });
+          const unlocked = !!(s.fairyUnlockedCamps && s.fairyUnlockedCamps[String(camp)]);
+          const allowed = needUnlock ? unlocked : (camp === num(cfg.camp) || (num(cfg.isMajor) > 0 && camp >= 1 && camp <= 3));
+          if (allowed) {
+            f.camp = camp;
+            if (!s.fairyUnlockedCamps || typeof s.fairyUnlockedCamps !== "object") s.fairyUnlockedCamps = {};
+            s.fairyUnlockedCamps[String(camp)] = true;
+            const sid = num(body && body.SkinId);
+            if (sid > 0 && f.skinIds.indexOf(sid) >= 0) f.currentSkinId = sid;
+            store.save();
+          }
         }
         const out = [{ name: "SCFairyChangeCampResp", obj: {} }];
         fairyQueryPush(s, out);
@@ -781,15 +1065,29 @@ module.exports = function createFairyHandlers(api, C) {
         if (f) {
           ensureFairyExt(f);
           const camp = num(body && body.Camp);
-          f.camp = camp;
-          if (!s.fairyUnlockedCamps || typeof s.fairyUnlockedCamps !== "object") s.fairyUnlockedCamps = {};
-          s.fairyUnlockedCamps[String(camp)] = true;
-          store.save();
+          const campRow = C.table("show_tbshowcamp").find(function (r) {
+            return num(r.fairy) === num(f.cfgId) && num(r.camp) === camp;
+          }) || null;
+          const cfg = fairyCfg(f.cfgId) || {};
+          let canUnlock = false;
+          if (campRow) {
+            const unlockItem = num(campRow.unlock_item);
+            if (!(unlockItem > 0)) canUnlock = true;
+            else if (C.hasItem(s, unlockItem, 1) && C.consumeItem(s, unlockItem, 1)) canUnlock = true;
+          } else if (num(cfg.isMajor) > 0 && camp >= 1 && camp <= 3) {
+            canUnlock = true;
+          }
+          if (canUnlock) {
+            f.camp = camp;
+            if (!s.fairyUnlockedCamps || typeof s.fairyUnlockedCamps !== "object") s.fairyUnlockedCamps = {};
+            s.fairyUnlockedCamps[String(camp)] = true;
+            store.save();
+          }
         }
-        const out = [{
-          name: "SCFairyActiveCampResp",
-          obj: { FairyUnlockedCamps: s.fairyUnlockedCamps || {} }
-        }];
+        const out = [
+          { name: "SCFairyActiveCampResp", obj: { FairyUnlockedCamps: s.fairyUnlockedCamps || {} } },
+          api.itemListPush(s)
+        ];
         fairyQueryPush(s, out);
         return out;
       },
@@ -822,11 +1120,33 @@ module.exports = function createFairyHandlers(api, C) {
         const sw = sleepwalkState(s);
         const groupId = num(body && body.LotteryGroupId) || 1;
         const cnt = Math.max(1, Math.min(10, num(body && body.SleepwalkCnt, 1)));
-        // 免费次数不计消耗；非免费优先扣太虚引仙令/灵玉。
-        const isFree = !!(body && body.isFreeSleepwalk);
+        const day = C.dayKey();
+        if (sw.freeDay !== day) { sw.freeDay = day; sw.freeUsed = 0; }
+        const wantsFree = !!(body && body.isFreeSleepwalk);
+        const freeLimit = 1;
+        // 免费次数由服务端每日计数判定，且仅允许单抽，不盲信客户端 isFreeSleepwalk。
+        const isFree = wantsFree && cnt === 1 && num(sw.freeUsed) < freeLimit;
         if (!isFree) {
-          if (C.hasItem(s, 70, cnt)) C.consumeItem(s, 70, cnt);
-          else if (C.hasItem(s, 2, 50 * cnt)) C.consumeItem(s, 2, 50 * cnt);
+          if (C.hasItem(s, 70, cnt)) {
+            C.consumeItem(s, 70, cnt);
+          } else if (C.hasItem(s, 2, 50 * cnt)) {
+            C.consumeItem(s, 2, 50 * cnt);
+          } else {
+            return [
+              {
+                name: "SCFairySleepwalkResp",
+                obj: {
+                  SleepwalkCnt: 0,
+                  SleepwalkInfo: { LotteryId: groupId, RewardStartTime: 0, RewardEndTime: 0 },
+                  AddSpiritValue: 0,
+                  RewardIds: [],
+                  NextFreeSleepwalkTime: 0
+                }
+              },
+              { name: "SCFairySleepwalkGroupResp", obj: { SleepwalkGroup: [] } },
+              api.itemListPush(s)
+            ];
+          }
         }
         const rewardIds = [];
         const items = [];
@@ -841,16 +1161,12 @@ module.exports = function createFairyHandlers(api, C) {
           });
           if (num(row.id) > 0) rewardIds.push(num(row.id));
         }
-        if (!items.length) {
-          C.grantItems(s, [{ ItemId: 2, ItemNum: 100 * cnt }], items);
-          rewardIds.push(2);
-        }
         const addSpirit = cnt * Math.max(1, num(sleepwalkPoolRows()[0] && sleepwalkPoolRows()[0].exp, 5));
         sw.spiritValue = num(sw.spiritValue) + addSpirit;
         const nowMs = Date.now();
         sw.lotteries[String(groupId)] = { lotteryId: groupId, startTime: nowMs, endTime: nowMs + 24 * 3600 * 1000 };
         sw.lastFreeAt = nowMs;
-        sw.freeUsed = num(sw.freeUsed) + (isFree ? 1 : 0);
+        if (isFree) sw.freeUsed = num(sw.freeUsed) + 1;
         api.evaluateTasks(s);
         store.save();
         return [
@@ -874,13 +1190,20 @@ module.exports = function createFairyHandlers(api, C) {
         const sw = sleepwalkState(s);
         const groupId = num(body && body.LotteryGroupId) || 1;
         const lotteryId = num(body && body.LotteryId) || 1;
-        if (C.hasItem(s, 70, 1)) C.consumeItem(s, 70, 1);
-        else if (C.hasItem(s, 2, 100)) C.consumeItem(s, 2, 100);
+        const pay70 = C.hasItem(s, 70, 1);
+        const pay2 = !pay70 && C.hasItem(s, 2, 100);
+        if (!pay70 && !pay2) {
+          return [
+            { name: "SCFairyDragonSleepwalkResp", obj: { LotteryGroupId: groupId, LotteryId: lotteryId, SpiritValue: num(sw.spiritValue), Items: [] } },
+            api.itemListPush(s)
+          ];
+        }
+        if (pay70) C.consumeItem(s, 70, 1);
+        else C.consumeItem(s, 2, 100);
         const items = [];
         const pool = sleepwalkRewardRows(groupId);
         const row = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
         if (row) C.grantItems(s, C.pairListToItems(row.reward_items), items);
-        if (!items.length) C.grantItems(s, [{ ItemId: 2, ItemNum: 200 }], items);
         const spirit = Math.max(1, num(sleepwalkPoolRows()[0] && sleepwalkPoolRows()[0].exp, 10));
         sw.spiritValue = num(sw.spiritValue) + spirit;
         store.save();

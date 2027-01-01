@@ -762,8 +762,25 @@ store.runWithSave(saveKey, function () {
   // ================= 9) 仙门灵池 / 赐福 / 莲花 =================
   s.items["2"] = Math.max(Number(s.items["2"]) || 0, 100000);
   s.items["3"] = Math.max(Number(s.items["3"]) || 0, 100000);
+  // 发送赐福需消耗配置的赐福道具（alliancegift/guild_lingchi_chest count_item_id）。
+  s.items["642"] = 3;
+  s.items["635"] = 3;
+  s.items["634"] = 3;
   r = call("CSCreateGuildReq", { GuildName: "灵池" + String(userId).slice(-4) });
   assert(Number(first(r).Result) === 0 && s.guild, "spirit pool test guild creation failed: " + JSON.stringify(first(r)));
+  // 准备第二成员用于领取赐福（不能领取自己发送的赐福）。
+  const spiritMemberKey = "u_" + (userId + 1) + "_s_1";
+  const spiritMemberId = userId + 1;
+  let sm = null;
+  store.runWithSave(spiritMemberKey, function () {
+    sm = store.loadSave(spiritMemberKey, { userId: spiritMemberId, serverId: 1, roleId: spiritMemberId, name: "同门灵池" });
+  });
+  function asMember(fn) {
+    return store.runWithSave(spiritMemberKey, function () { return fn(sm); });
+  }
+  asMember(function () { call("CSGuildApplyJoinReq", { GuildId: s.guild.id }); });
+  call("CSGuildHandleApplyPlayerReq", { Target: spiritMemberId, IsAccept: true });
+  assert((s.guild.members || []).some(function (m) { return Number(m.roleId) === spiritMemberId; }), "spirit pool test second member joined");
   r = call("CSSpiritPoolInfoNewReq", { RoleId: userId });
   resp = first(r);
   assert(resp.Exp === 0 && (resp.BlessingStructList || []).length === 0 && resp.Anonymous === false, "spirit pool initial info mismatch");
@@ -793,19 +810,21 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Anonymous === true && Number(first(r).Exp) === 260, "spirit pool info not reflecting anonymous/exp");
   r = call("CSSpiritPoolAnonymousReq", { RoleId: userId, Anonymous: false });
   assert(first(r).Anonymous === false, "spirit pool old anonymous not cleared");
-  // 单个领取（uid6 为 pay 类型），领取后进入付费记录。
+  // 单个领取（uid6 为 pay 类型），发送者本人不可领，由同门领取后进入付费记录。
   r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: uid6 });
+  assert(Object.keys(first(r).Rewards || {}).length === 0, "sender cannot take own blessing");
+  r = asMember(function () { return call("CSBlessingTakeNewReq", { RoleId: spiritMemberId, BlessingUniqueId: uid6 }); });
   resp = first(r);
   assert(Number(resp.BlessingUniqueId) === uid6 && Object.keys(resp.Rewards || {}).length > 0, "blessing take new gave no rewards");
-  r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: uid6 });
+  r = asMember(function () { return call("CSBlessingTakeNewReq", { RoleId: spiritMemberId, BlessingUniqueId: uid6 }); });
   assert(Object.keys(first(r).Rewards || {}).length === 0, "blessing taken twice");
   r = call("CSSpiritPoolGetPayRecordReq", { RoleId: userId, Cnt: 10 });
   assert((first(r).PayRecordList || []).length === 1 && Number(first(r).PayRecordList[0].CfgId) === 6, "spirit pool pay record mismatch");
   // 批量领取：先取 pay（只剩 cfg98），再取 normal（cfg10001）。
-  r = call("CSBlessingTakeBatchNewReq", { ChestType: 1 });
+  r = asMember(function () { return call("CSBlessingTakeBatchNewReq", { ChestType: 1 }); });
   resp = first(r);
   assert(Number(resp.GiftCount) === 1 && Object.keys(resp.Rewards || {}).length > 0, "blessing batch take pay failed");
-  r = call("CSBlessingTakeBatchNewReq", { ChestType: 0 });
+  r = asMember(function () { return call("CSBlessingTakeBatchNewReq", { ChestType: 0 }); });
   resp = first(r);
   assert(Number(resp.GiftCount) === 1 && Object.keys(resp.Rewards || {}).length > 0, "blessing batch take normal failed");
   r = call("CSSpiritPoolGetBlessingNewReq", { RoleId: userId });

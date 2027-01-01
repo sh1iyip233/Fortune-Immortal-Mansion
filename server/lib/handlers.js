@@ -516,8 +516,37 @@ function maxBuildingModuleLevel(s, moduleType) {
   return max;
 }
 
+function prestigeCurrentRow(s) {
+  const rows = config.table("prestige_tbprestige") || [];
+  const p = ensurePrestige(s);
+  const val = Math.max(Number(p.value) || 0, Number(p.maxValue) || 0);
+  let hit = rows[0] || null;
+  rows.forEach(function (r) {
+    if (Number(r && r.value_require) <= val) hit = r;
+  });
+  return hit;
+}
+
+function prestigeEventsObj(p) {
+  const now = Date.now();
+  const out = [];
+  Object.keys((p && p.events) || {}).forEach(function (k) {
+    const e = p.events[k];
+    if (!e || typeof e !== "object") return;
+    const id = Number(e.eventId || k) || 0;
+    if (id <= 0) return;
+    const endTime = Number(e.endTime) || 0;
+    const cdEndTime = Number(e.cdEndTime) || 0;
+    if (endTime > now || cdEndTime > now) {
+      out.push({ EventId: id, EndTime: endTime, CdEndTime: cdEndTime });
+    }
+  });
+  out.sort(function (a, b) { return a.EventId - b.EventId; });
+  return out;
+}
+
 function ensurePrestige(s) {
-  if (!s || typeof s !== "object") return { value: 0, maxValue: 0, taskGroupId: 1001, boxRewardTime: 0 };
+  if (!s || typeof s !== "object") return { value: 0, maxValue: 0, taskGroupId: 1001, boxRewardTime: 0, events: {}, boxClaimCount: 0 };
   if (!s.prestige || typeof s.prestige !== "object") s.prestige = {};
   const p = s.prestige;
   if (!Number.isFinite(Number(p.value))) p.value = 0;
@@ -525,6 +554,9 @@ function ensurePrestige(s) {
   if (!Number.isFinite(Number(p.taskGroupId)) || Number(p.taskGroupId) <= 0) p.taskGroupId = 1001;
   if (!Number.isFinite(Number(p.boxRewardTime))) p.boxRewardTime = 0;
   if (!Number.isFinite(Number(p.maxValue)) || Number(p.maxValue) < Number(p.value)) p.maxValue = Number(p.value) || 0;
+  if (!p.events || typeof p.events !== "object") p.events = {};
+  if (!Number.isFinite(Number(p.boxClaimCount)) || Number(p.boxClaimCount) < 0) p.boxClaimCount = 0;
+  if (!(Number(p.boxRewardTime) > 0)) p.boxRewardTime = Date.now();
   const legacy = Number(s.items && s.items["173"]) || 0;
   if (legacy > 0) {
     p.value = (Number(p.value) || 0) + legacy;
@@ -569,7 +601,7 @@ function prestigeQueryObj(s) {
     MaxValue: Math.max(Number(p.maxValue) || 0, Number(p.value) || 0),
     NextBoxRewardTime: Number(p.boxRewardTime) || 0,
     CurTaskGroupId: Number(p.taskGroupId) || 1001,
-    Events: [],
+    Events: prestigeEventsObj(p),
     Peaks: []
   };
 }
@@ -700,7 +732,8 @@ function radarDataObj(s) {
         X: Number(t.x) || 0,
         Y: Number(t.y) || 0,
         EnergyCost: Number(t.energyCost) || 0,
-        IsHelpMsgRead: true,
+        IsHelpMsgRead: !!t.helpRead,
+        HelpedMeRoleName: Array.isArray(t.helpedMeRoleName) ? t.helpedMeRoleName.slice() : (t.helpedMeRoleName ? [String(t.helpedMeRoleName)] : []),
         IsChainTask: false,
         FromType: 0,
         RadarStoreStatus: 1,
@@ -1908,7 +1941,7 @@ function worldInfoNtf(s) {
       WorldInfo: worldInfoObj(s),
       IsFirstDayEnterGvg: false,
       MainVwid: (s.slg && s.slg.worldId) || 1,
-      ViewVwid: (s.slg && s.slg.worldId) || 1,
+      ViewVwid: (s.slg && Number(s.slg.viewVwid) > 0 ? Number(s.slg.viewVwid) : ((s.slg && s.slg.worldId) || 1)),
       BattleFieldVwid: 0,
       OrgServerId: s.player.serverId
     }
@@ -6640,6 +6673,431 @@ function chatBaseUrlFor(ctx) {
   return "ws://" + host + "/chat";
 }
 
+// ---- core P0/P1 protocol helpers (city HP/shield, guild aid, season team, alerts, shield tasks) ----
+function slgCityHpState(st) {
+  const slg = ensureSlg(st);
+  const maxHp = Math.max(1000, Math.round(playerCombatScore(st) * 10));
+  let cityMaxHp = Number(slg.cityMaxHp) || 0;
+  let cityHp = Number(slg.cityHp);
+  if (!(cityMaxHp > 0)) {
+    cityMaxHp = maxHp;
+    if (!(Number.isFinite(cityHp) && cityHp > 0 && cityHp <= maxHp)) {
+      cityHp = maxHp;
+    }
+  } else if (cityMaxHp !== maxHp) {
+    const ratio = Math.max(0, Math.min(1, (Number(cityHp) || 0) / cityMaxHp));
+    cityMaxHp = maxHp;
+    cityHp = Math.round(maxHp * ratio);
+  }
+  if (!Number.isFinite(cityHp)) cityHp = cityMaxHp;
+  cityHp = Math.max(0, Math.min(cityMaxHp, cityHp));
+  slg.cityMaxHp = cityMaxHp;
+  slg.cityHp = cityHp;
+  slg.hp = cityHp;
+  if (!Number.isFinite(Number(slg.lastRecoverHpTs)) || Number(slg.lastRecoverHpTs) <= 0) slg.lastRecoverHpTs = Date.now();
+  if (!Number.isFinite(Number(slg.protectionEnd))) slg.protectionEnd = 0;
+  if (!Number.isFinite(Number(slg.burningEnd))) slg.burningEnd = 0;
+  return {
+    maxHp: cityMaxHp,
+    hp: cityHp,
+    lastRecoverHpTs: Number(slg.lastRecoverHpTs) || Date.now(),
+    protectionEnd: Math.max(0, Number(slg.protectionEnd) || 0),
+    burningEnd: Math.max(0, Number(slg.burningEnd) || 0)
+  };
+}
+
+function gvgRoleCityInfoObj(st, targetId) {
+  const slg = ensureSlg(st);
+  const p = st.player || {};
+  const guild = st.guild || null;
+  const simple = roleSimpleStruct(st, false);
+  const hp = slgCityHpState(st);
+  return {
+    TargetRoleId: Number(p.roleId) || Number(targetId) || 0,
+    PosX: Number(slg.x) || 15,
+    PosY: Number(slg.y) || 15,
+    RoleCityInfo: {
+      NodeType: 1,
+      RoleId: Number(p.roleId) || Number(targetId) || 0,
+      Name: p.name || "",
+      GuildId: guild ? Number(guild.id) || 0 : 0,
+      GuildName: guild ? (guild.name || "") : "",
+      GuildSimpleName: guild ? (guild.simpleName || String(guild.name || "").slice(0, 2)) : "",
+      SeasonTeamId: 0,
+      PlayerFightPower: playerCombatScore(st),
+      ProtectionEndTsMillis: hp.protectionEnd,
+      Icon: "",
+      Burning: !!slg.burning || hp.burningEnd > Date.now(),
+      BurningEndTime: hp.burningEnd,
+      Smoking: !!slg.smoking,
+      SmokingEndTime: Number(slg.smokingEnd) || 0,
+      GuildFlagId: Number(guild && guild.flagId) || 1,
+      GuildFlagColorId: Number(guild && guild.flagColor) || 0,
+      SkinId: 0,
+      Size: 1,
+      RoleSimple: simple,
+      JulingZhenLevel: (st.radar && st.radar.level) || 1,
+      RoleCityMaxHp: hp.maxHp,
+      RoleCityHPLeft: hp.hp,
+      LastRecoverHpTsMillis: hp.lastRecoverHpTs,
+      DefendArmyCount: (world.data().assist[String(p.roleId)] || []).length
+    }
+  };
+}
+
+function guildHelpRewardConfig() {
+  const c = config.guildConstant ? config.guildConstant() : {};
+  const pairs = Array.isArray(c.help_reward) && c.help_reward.length ? c.help_reward : [[30, 20]];
+  const limit = Math.max(1, Number(c.help_reward_limit) || 30);
+  return { items: config.pairsToItems(pairs), limit: limit };
+}
+
+function guildHelpRewardList(s, daily, outItems) {
+  const cfg = guildHelpRewardConfig();
+  const rewarded = Number(daily && daily.rewardedCount) || 0;
+  if (rewarded >= cfg.limit) return [];
+  const granted = [];
+  cfg.items.forEach(function (it) {
+    addItem(s, it.ItemId, it.ItemNum);
+    const entry = { ItemId: it.ItemId, ItemNum: it.ItemNum };
+    granted.push(entry);
+    if (Array.isArray(outItems)) outItems.push(entry);
+  });
+  if (daily) daily.rewardedCount = rewarded + 1;
+  return granted;
+}
+
+function guildMutualAidInfo(e) {
+  if (!e || typeof e !== "object") return null;
+  const aidType = Number.isFinite(Number(e.AidType)) ? Number(e.AidType) : (e.HealSoldier ? 1 : (Number(e.GongFaCfgId) > 0 ? 3 : 0));
+  return {
+    RoleID: Number(e.RoleID) || 0,
+    AidType: aidType,
+    CreateTime: Number(e.CreateTime) || 0,
+    HelpCount: Number(e.HelpCount) || 0,
+    MaxCount: Math.max(1, Number(e.MaxCount) || 10),
+    BuildingId: aidType === 0 ? (Number(e.BuildingId) || 0) : (Number(e.BuildingId) || 0),
+    BuildingLevel: Number(e.Level || e.BuildingLevel) || 0,
+    GongFaCfgId: Number(e.GongFaCfgId) || 0,
+    GongFaLevel: Number(e.GongFaLevel) || 0,
+    SpecialAidType: Number(e.SpecialAidType) || 0
+  };
+}
+
+function guildMutualAidQueue(ws) {
+  const out = [];
+  const buildings = (ws && ws.help && ws.help.buildings) || {};
+  Object.keys(buildings).forEach(function (k) {
+    const info = guildMutualAidInfo(buildings[k]);
+    if (info && info.RoleID > 0) out.push(info);
+  });
+  const heals = (ws && ws.help && ws.help.healing) || {};
+  Object.keys(heals).forEach(function (k) {
+    const raw = heals[k];
+    if (!raw || typeof raw !== "object") return;
+    const info = guildMutualAidInfo(Object.assign({}, raw, { AidType: 1 }));
+    if (info && info.RoleID > 0) out.push(info);
+  });
+  out.sort(function (a, b) { return (Number(b.CreateTime) || 0) - (Number(a.CreateTime) || 0); });
+  return out;
+}
+
+function reduceAidTargetTime(e, now) {
+  if (!e || Number(e.RoleID) <= 0) return;
+  const key = findSaveKeyByRoleId(Number(e.RoleID));
+  if (!key) return;
+  store.runWithSave(key, function () {
+    const st = store.get();
+    if (!st) return;
+    const aidType = Number.isFinite(Number(e.AidType)) ? Number(e.AidType) : 0;
+    if (aidType === 3 && Number(e.GongFaCfgId) > 0) {
+      const tech = ensureTechnology(st);
+      const rec = tech.nodes[String(e.GongFaCfgId)];
+      if (rec && Number(rec.status) === 2 && Number(rec.endTime) > now) {
+        rec.endTime = Math.max(now, Number(rec.endTime) - 5 * 60 * 1000);
+        store.save();
+      }
+    } else if (aidType === 1) {
+      if (st.hospital && typeof st.hospital === "object") {
+        if (Number(st.hospital.endTime) > now) st.hospital.endTime = Math.max(now, Number(st.hospital.endTime) - 5 * 60 * 1000);
+        st.hospital.aidHelpedAt = now;
+        store.save();
+      }
+    } else {
+      const b = (st.buildings || []).find(function (x) { return Number(x.id) === Number(e.BuildingId); });
+      if (b && Number(b.upgradeEnd) > now) {
+        b.upgradeEnd = Math.max(now, Number(b.upgradeEnd) - 5 * 60 * 1000);
+        store.save();
+      }
+    }
+  });
+}
+
+function seasonTeamTaskRowList() {
+  const se = seasonTeamsState();
+  const seasonId = Number(se.seasonId) || Number(world.data().season && world.data().season.seasonId) || 2;
+  const rows = config.rawTable("season_tbseasontask") || [];
+  let list = rows.filter(function (r) {
+    return Number(r && r.season_id) === seasonId && Array.isArray(r.reward) && r.reward.length > 0;
+  });
+  if (!list.length) {
+    list = rows.filter(function (r) {
+      return (Number(r && r.season_id) === seasonId || Number(r && r.season_id) === 1) &&
+        Array.isArray(r.reward) && r.reward.length > 0;
+    });
+  }
+  return list;
+}
+
+function seasonTeamForRole(s) {
+  const se = seasonTeamsState();
+  const rid = Number(s.player && s.player.roleId) || 0;
+  const gid = s.guild ? Number(s.guild.id) || 0 : 0;
+  return Object.keys(se.teams).map(function (k) { return se.teams[k]; }).find(function (t) {
+    if (!t || typeof t !== "object") return false;
+    if (Number(t.leaderRoleId) === rid) return true;
+    if (gid > 0 && Array.isArray(t.guildIds) && t.guildIds.map(Number).indexOf(gid) >= 0) return true;
+    return false;
+  }) || null;
+}
+
+function seasonTeamPower(team) {
+  if (!team) return 0;
+  const entries = realGuildEntries();
+  let total = 0;
+  (team.guildIds || []).forEach(function (gid) {
+    const g = entries.find(function (x) { return Number(x.guildId) === Number(gid); });
+    if (g) total += Number(g.combat) || 0;
+  });
+  if (total <= 0) total = Number(team.power) || 0;
+  return total;
+}
+
+function seasonTeamTasksFor(s) {
+  const se = seasonTeamsState();
+  const rid = String(s.player.roleId);
+  if (!se.teamTaskRewards || typeof se.teamTaskRewards !== "object") se.teamTaskRewards = {};
+  const taken = Array.isArray(se.teamTaskRewards[rid]) ? se.teamTaskRewards[rid].map(Number) : [];
+  const team = seasonTeamForRole(s);
+  const guildCount = team ? (team.guildIds || []).length : 0;
+  const teamPower = seasonTeamPower(team);
+  return seasonTeamTaskRowList().map(function (r) {
+    const taskId = Number(r.task_id) || Number(r.id) || 0;
+    const cType = Number(r.condition_type) || 0;
+    const param = Array.isArray(r.condition_param) ? r.condition_param.map(Number) : [];
+    let need = 1;
+    let progress = 0;
+    if (cType === 301) {
+      need = 1;
+      progress = team ? 1 : 0;
+    } else if (cType === 302) {
+      need = Math.max(1, Number(param[1]) || 1);
+      const kind = Number(param[0]) || 1;
+      progress = kind === 3 ? Math.floor(teamPower / 10000) : guildCount;
+    } else {
+      need = Math.max(1, Number(param[param.length - 1]) || 1);
+      progress = team ? Math.max(guildCount, Math.floor(teamPower / 10000), 1) : 0;
+    }
+    const status = taken.indexOf(taskId) >= 0 ? 2 : (progress >= need ? 1 : 0);
+    return { TaskId: taskId, Progress: Math.min(Math.max(0, progress), need), Status: status, _row: r, _need: need };
+  });
+}
+
+function seasonTeamTasksPublic(s) {
+  return seasonTeamTasksFor(s).map(function (t) {
+    return { TaskId: t.TaskId, Progress: t.Progress, Status: t.Status };
+  });
+}
+
+function douFa3v3RevengeList(s, cfgId) {
+  const c = arenaCfgState(s, cfgId);
+  if (!Array.isArray(c.revengeList)) {
+    const defs = arenaDefendList(s, cfgId);
+    c.revengeList = defs.map(function (d) {
+      return {
+        RoleID: Number(d.roleId) || 0,
+        AttackCount: 1,
+        Info: {
+          RoleSimple: {
+            RoleId: Number(d.roleId) || 0,
+            Name: d.name || "道友",
+            Icon: "",
+            CombatScore: Number(d.combat) || 1,
+            ProfessionId: Number(d.professionId) || 1,
+            GuildId: 0,
+            GuildName: "",
+            GuildSimpleName: "",
+            GuildPos: 0,
+            Realm: 1,
+            SkinList: [],
+            Sex: Number(d.sex) || 1,
+            JuLingZhenLevel: 1,
+            ServerId: s.player.serverId,
+            LikeCount: 0,
+            Age: 18,
+            LastLoginTimeSec: 0,
+            OrgServerId: s.player.serverId
+          },
+          Score: Number(d.score) || 1000,
+          Rank: Number(d.rank) || 0,
+          LickCnt: 0,
+          MaxSoliderIdLevel: 1,
+          ServerId: s.player.serverId
+        }
+      };
+    });
+    store.save();
+  }
+  return c.revengeList;
+}
+
+function normalizeGvgAlertEntry(rec, now) {
+  if (!rec || typeof rec !== "object") return null;
+  const endTs = Number(rec.EndTsMillis || rec.endTsMillis || rec.endTs) || 0;
+  if (endTs > 0 && endTs < now) return null;
+  function summary(x) {
+    const o = x && typeof x === "object" ? x : {};
+    const gname = String(o.GuildName || o.guildName || "");
+    return {
+      PosX: Number(o.PosX || o.posX || o.x) || 0,
+      PosY: Number(o.PosY || o.posY || o.y) || 0,
+      GuildId: Number(o.GuildId || o.guildId) || 0,
+      GuildName: gname,
+      GuildSimpleName: String(o.GuildSimpleName || o.guildSimpleName || gname.slice(0, 2)),
+      RoleId: Number(o.RoleId || o.roleId) || 0,
+      RoleInfo: o.RoleInfo || o.roleInfo || null,
+      RegionId: Number(o.RegionId || o.regionId) || 0,
+      ResId: Number(o.ResId || o.resId) || 0
+    };
+  }
+  return {
+    AlertArmyId: Number(rec.AlertArmyId || rec.alertArmyId || rec.armyId || rec.id) || 0,
+    SourceSummary: summary(rec.SourceSummary || rec.sourceSummary || rec.source),
+    NodeType: Number(rec.NodeType || rec.nodeType) || 1,
+    TargetSummary: summary(rec.TargetSummary || rec.targetSummary || rec.target),
+    ArmyType: Number(rec.ArmyType || rec.armyType) || 1,
+    EndTsMillis: endTs,
+    WorkType: Number(rec.WorkType || rec.workType) || 1,
+    IsDelete: !!rec.IsDelete,
+    IsOut: !!rec.IsOut,
+    StartTs: Number(rec.StartTs || rec.startTs || rec.createTime) || now,
+    RallyTypeId: Number(rec.RallyTypeId || rec.rallyTypeId) || 0,
+    HappenVmid: Number(rec.HappenVmid || rec.happenVmid || rec.vwid) || 1
+  };
+}
+
+function gvgAlertListsForRole(s) {
+  const now = Date.now();
+  const selfId = Number(s.player && s.player.roleId) || 0;
+  const selfGuildId = s.guild ? Number(s.guild.id) || 0 : 0;
+  const ws = world.data();
+  const raw = [];
+  function collect(v) {
+    if (Array.isArray(v)) {
+      v.forEach(function (x) { raw.push(x); });
+    } else if (v && typeof v === "object") {
+      Object.keys(v).forEach(function (k) {
+        const item = v[k];
+        if (Array.isArray(item)) item.forEach(function (x) { raw.push(x); });
+        else if (item && typeof item === "object") raw.push(item);
+      });
+    }
+  }
+  collect(ws.gvg && ws.gvg.alerts);
+  if (s.slg && s.slg.alerts) collect(s.slg.alerts);
+  const seen = new Set();
+  const deduped = [];
+  raw.forEach(function (r) {
+    const a = normalizeGvgAlertEntry(r, now);
+    if (!a) return;
+    const key = String(a.AlertArmyId || (a.StartTs + ":" + a.TargetSummary.RoleId + ":" + a.TargetSummary.PosX + ":" + a.TargetSummary.PosY));
+    if (seen.has(key)) return;
+    seen.add(key);
+    deduped.push(a);
+  });
+  const selfRelate = [];
+  const alliance = [];
+  deduped.forEach(function (a) {
+    const srcRole = Number(a.SourceSummary.RoleId) || 0;
+    const tgtRole = Number(a.TargetSummary.RoleId) || 0;
+    const srcGuild = Number(a.SourceSummary.GuildId) || 0;
+    const tgtGuild = Number(a.TargetSummary.GuildId) || 0;
+    if (srcRole === selfId || tgtRole === selfId) selfRelate.push(a);
+    else if (selfGuildId > 0 && (srcGuild === selfGuildId || tgtGuild === selfGuildId)) alliance.push(a);
+  });
+  return { SelfRelateInfos: selfRelate, AllienceInfos: alliance };
+}
+
+function ensureGuildShieldState(s) {
+  const g = s.guild ? guildState(s) : null;
+  if (!g) return null;
+  if (!g.guildShield || typeof g.guildShield !== "object") {
+    g.guildShield = { lv: Math.max(1, Number(g.shieldLv) || 1), hp: 0, lastUpdateMs: Date.now(), taskRewarded: [] };
+  }
+  const sh = g.guildShield;
+  const rows = config.rawTable("slg_guild_shield_tbguildshield") || [];
+  const lv = Math.max(1, Math.min(rows.length || 1, Number(sh.lv) || Number(g.shieldLv) || 1));
+  const row = rows.find(function (r) { return Number(r.lv) === lv; }) || rows[0] || { lv: 1, recovery_speed: 100, shield_hp: 10000, lvup_task: [] };
+  const maxHp = Math.max(1, Number(row.shield_hp) || 10000);
+  const recSpeed = Math.max(0, Number(row.recovery_speed) || 0);
+  const now = Date.now();
+  if (!Number.isFinite(Number(sh.hp)) || Number(sh.hp) <= 0) sh.hp = maxHp;
+  const elapsedMin = Math.max(0, (now - (Number(sh.lastUpdateMs) || now)) / 60000);
+  if (elapsedMin > 0 && recSpeed > 0 && Number(sh.hp) < maxHp) {
+    sh.hp = Math.min(maxHp, Number(sh.hp) + Math.floor(elapsedMin * recSpeed));
+  }
+  sh.lv = lv;
+  sh.maxHp = maxHp;
+  sh.hp = Math.min(maxHp, Math.max(0, Number(sh.hp) || 0));
+  sh.lastUpdateMs = now;
+  if (!Array.isArray(sh.taskRewarded)) sh.taskRewarded = [];
+  g.shieldLv = lv;
+  g.shieldHp = sh.hp;
+  g.shieldLastUpdateMs = now;
+  return { g: g, sh: sh, row: row, rows: rows, maxHp: maxHp, recSpeed: recSpeed };
+}
+
+function guildShieldTaskStatus(s, taskId) {
+  const tid = Number(taskId) || 0;
+  const row = config.taskRow(tid) || {};
+  const param = Array.isArray(row.parameter) ? row.parameter.map(Number) : [];
+  const need = Math.max(1, Number(param[0]) || 1);
+  const tType = Number(row.task_type) || 0;
+  const g = s.guild ? guildState(s) : null;
+  const sh = g && g.guildShield ? g.guildShield : null;
+  const ctr = ensureCounters(s);
+  let val = 0;
+  if (tType === 21005) {
+    val = Number(ctr.guildHelpCount) || 0;
+  } else if (tType === 100001) {
+    val = g ? Math.max(Number(g.level) || 1, (g.members || []).length) : 0;
+  } else if (tType === 40003) {
+    val = Math.max(Number(ctr.guildHelpCount) || 0, Number(ctr.guildDonate) || 0, g ? Number(g.totalStars) || 0 : 0);
+  } else {
+    const prog = taskProgressInfo(s, row);
+    if (prog) val = prog.raw;
+    else val = g ? 1 : 0;
+  }
+  let status = 0;
+  if (sh && sh.taskRewarded.indexOf(tid) >= 0) status = 2;
+  else if (val >= need) status = 1;
+  return { TaskId: tid, TaskVal: Math.max(0, Number(val) || 0), TaskStatus: status };
+}
+
+function guildShieldTaskBeans(s) {
+  const info = ensureGuildShieldState(s);
+  if (!info) return [];
+  const tasks = Array.isArray(info.row.lvup_task) ? info.row.lvup_task.map(Number) : [];
+  return tasks.filter(function (id) { return id > 0; }).map(function (id) { return guildShieldTaskStatus(s, id); });
+}
+
+function ensureChatStructure(s) {
+  if (!s.chat || typeof s.chat !== "object") s.chat = { messages: [], nextId: 1, ready: false, readyAt: 0 };
+  if (!Array.isArray(s.chat.messages)) s.chat.messages = [];
+  if (!Number.isFinite(Number(s.chat.nextId)) || Number(s.chat.nextId) < 1) s.chat.nextId = 1;
+  return s.chat;
+}
+
 const explicit = {
   CSServerListLS: function (ctx, body) {
     const session = getSession(ctx);
@@ -7024,15 +7482,89 @@ const explicit = {
   CSPrestigeClaimBoxRewardReq: function (ctx, body) {
     const s = store.get();
     const p = ensurePrestige(s);
-    store.save();
-    return [
-      { name: "SCPrestigeClaimBoxRewardResp", obj: { Reward: [], NextBoxRewardTime: Number(p.boxRewardTime) || 0 } },
+    const now = Date.now();
+    const rewards = [];
+    if (Number(p.boxRewardTime) > 0 && now >= Number(p.boxRewardTime)) {
+      const row = prestigeCurrentRow(s);
+      const rewardId = Number(row && row.traveler_gift) || 0;
+      const items = rewardId > 0 ? config.rewardItems(rewardId) : [];
+      items.forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
+        rewards.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+      });
+      const c = config.constant ? config.constant() : {};
+      const gaps = Array.isArray(c.traveler_gift_gap_time) ? c.traveler_gift_gap_time : [];
+      const idx = Math.max(0, Math.min(gaps.length - 1, Number(p.boxClaimCount) || 0));
+      const gapMin = Number(gaps[idx]) || 30;
+      p.boxClaimCount = (Number(p.boxClaimCount) || 0) + 1;
+      p.boxRewardTime = now + Math.max(60 * 1000, gapMin * 60 * 1000);
+      store.save();
+    } else {
+      store.save();
+    }
+    const out = [
+      { name: "SCPrestigeClaimBoxRewardResp", obj: { Reward: rewards, NextBoxRewardTime: Number(p.boxRewardTime) || 0 } },
       { name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(s) }
     ];
+    if (rewards.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSPrestigeActivateEventReq: function (ctx, body) {
-    return [{ name: "SCPrestigeActivateEventResp", obj: { Events: null, Rewards: [] } }];
+    const s = store.get();
+    const p = ensurePrestige(s);
+    if (!s.prestige.events || typeof s.prestige.events !== "object") s.prestige.events = {};
+    const now = Date.now();
+    const eventId = Number(body && body.EventId) || 0;
+    const rows = config.rawTable("law_tblawconfig") || [];
+    const row = rows.find(function (r) { return Number(r && r.id) === eventId; }) || null;
+    let ev = p.events[String(eventId)] || null;
+    let changed = false;
+    const rewards = [];
+    if (eventId > 0 && row) {
+      const active = !!(ev && Number(ev.endTime) > now);
+      const cooling = !!(ev && !active && Number(ev.cdEndTime) > now);
+      const prestigeNeed = Number(row.prestige_require) || 0;
+      const curRow = prestigeCurrentRow(s);
+      const curLevel = Number(curRow && curRow.level) || 0;
+      const prestigeOk = prestigeNeed <= 0 || Number(p.value) >= prestigeNeed || curLevel >= prestigeNeed;
+      const levelNeed = Number(row.level_require) || 0;
+      const levelOk = levelNeed <= 0 || buildingLevel(s, 1001) >= levelNeed;
+      if (!active && !cooling && prestigeOk && levelOk) {
+        const costItems = config.pairsToItems(row.cost_item || []);
+        const costPrestige = Math.max(0, Number(row.cost_prestige) || 0);
+        let canPay = Number(p.value) >= costPrestige;
+        for (let i = 0; canPay && i < costItems.length; i++) {
+          if ((Number(s.items[String(costItems[i].ItemId)]) || 0) < costItems[i].ItemNum) canPay = false;
+        }
+        if (canPay) {
+          if (costPrestige > 0) {
+            p.value = Math.max(0, Number(p.value) - costPrestige);
+            p.maxValue = Math.max(Number(p.maxValue) || 0, Number(p.value) || 0);
+          }
+          costItems.forEach(function (it) { consumeItems(s, it.ItemId, it.ItemNum); });
+          const stayMs = Math.max(1, Number(row.stay_time) || 60) * 60 * 1000;
+          const cdMs = Math.max(0, Number(row.cd_time) || 0) * 60 * 1000;
+          const endTime = now + stayMs;
+          const cdEndTime = endTime + cdMs;
+          ev = { eventId: eventId, endTime: endTime, cdEndTime: cdEndTime, activatedAt: now };
+          p.events[String(eventId)] = ev;
+          changed = true;
+        }
+      }
+    }
+    if (changed) store.save();
+    const evObj = ev ? {
+      EventId: Number(ev.eventId) || eventId,
+      EndTime: Number(ev.endTime) || 0,
+      CdEndTime: Number(ev.cdEndTime) || 0
+    } : { EventId: eventId, EndTime: 0, CdEndTime: 0 };
+    const out = [{ name: "SCPrestigeActivateEventResp", obj: { Events: evObj, Rewards: rewards } }];
+    if (changed) {
+      out.push({ name: "SCPrestigeQueryInfoResp", obj: prestigeQueryObj(s) });
+      if (rewards.length) out.push(itemListPush(s));
+    }
+    return out;
   },
 
   CSTrainSolidersReq: function (ctx, body) {
@@ -8256,12 +8788,53 @@ const explicit = {
     const activityId = Number(body && body.ActivityId) || 0;
     const ast = activityState(s, activityId);
     const d = astData(ast);
-    d.basketCount = 0;
-    store.save();
-    return [
-      { name: "SCActEggsCollectBasketResp", obj: { ActivityId: activityId, Rewards: [] } },
+    const basketCount = Math.max(0, Number(d.basketCount) || 0);
+    const rewards = [];
+    if (basketCount > 0) {
+      const rewardRows = (config.rawTable("act_eggs_tbeggsreward") || []).filter(function (r) {
+        return Number(r.activity_id) === activityId;
+      });
+      const nestLevel = Math.max(1, Number(d.nestLevel) || 1);
+      const row = rewardRows.find(function (r) { return Number(r.level) === nestLevel; }) ||
+        rewardRows.find(function (r) { return Number(r.level) === 1; }) || rewardRows[0] || null;
+      const eggRow = eggsRow(activityId);
+      const giftIds = eggRow && Array.isArray(eggRow.gift_item) ? eggRow.gift_item.map(Number) : [];
+      const multiplier = Math.max(1, Number(d.nestMultiplier) || 1);
+      const merged = {};
+      if (row) {
+        const basePairs = config.pairsToItems(row.reward_id || []);
+        const cap = Math.min(basketCount, 50);
+        for (let i = 0; i < cap; i++) {
+          basePairs.forEach(function (it) {
+            const mult = giftIds.indexOf(Number(it.ItemId)) >= 0 ? multiplier : 1;
+            const cnt = Math.max(1, Number(it.ItemNum) || 1) * mult;
+            merged[it.ItemId] = (Number(merged[it.ItemId]) || 0) + cnt;
+          });
+        }
+      }
+      Object.keys(merged).forEach(function (k) {
+        const itemId = Number(k) || 0;
+        const itemNum = Number(merged[k]) || 0;
+        if (itemId > 0 && itemNum > 0) {
+          addItem(s, itemId, itemNum);
+          rewards.push({ ItemId: itemId, ItemNum: itemNum });
+        }
+      });
+      d.basketCount = 0;
+      if (rewards.length) {
+        if (!d.rewardHistoryUnread || typeof d.rewardHistoryUnread !== "object") d.rewardHistoryUnread = {};
+        rewards.forEach(function (it) {
+          d.rewardHistoryUnread[String(it.ItemId)] = (Number(d.rewardHistoryUnread[String(it.ItemId)]) || 0) + it.ItemNum;
+        });
+      }
+      store.save();
+    }
+    const out = [
+      { name: "SCActEggsCollectBasketResp", obj: { ActivityId: activityId, Rewards: rewards } },
       activityInfoPush(s, activityId)
     ].filter(Boolean);
+    if (rewards.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSActEggsOpenBoxReq: function (ctx, body) {
@@ -8421,13 +8994,18 @@ const explicit = {
     const ids = Array.isArray(body && body.CfgIds) ? body.CfgIds.map(Number) : [];
     const ast = activityState(s, activityId);
     const d = astData(ast);
+    const progress = Number(d.costItemCnt) || 0;
     const rows = (config.rawTable("acttanbao_tbtanbaotask") || []).filter(function (r) {
       return Number(r.act_id) === activityId && ids.indexOf(Number(r.id)) >= 0;
     });
     const items = [];
     rows.forEach(function (r) {
-      if (ast.rewarded.indexOf(Number(r.id)) >= 0) return;
-      if (addRewardPairs(s, r.reward || [], items).length) ast.rewarded.push(Number(r.id));
+      const rid = Number(r.id) || 0;
+      if (!rid || ast.rewarded.indexOf(rid) >= 0) return;
+      const costPairs = config.pairsToItems(r.cost_item || []);
+      const need = costPairs.length ? (Number(costPairs[0].ItemNum) || 0) : 0;
+      if (progress < need) return;
+      if (addRewardPairs(s, r.reward || [], items).length) ast.rewarded.push(rid);
     });
     if (items.length) store.save();
     const out = [{ name: "SCActTanBaoTakeTaskReward", obj: {} }];
@@ -8814,6 +9392,7 @@ const explicit = {
     const s = store.get();
     const p = s.player;
     const slg = ensureSlg(s);
+    const hp = slgCityHpState(s);
     advanceArmies(s, Date.now());
     return [{
       name: "SCQuerySlgRoleInfo",
@@ -8822,9 +9401,9 @@ const explicit = {
           ResLimitDayResetMap: {},
           ResLimitWeekResetMap: {},
           RoleBuffInfos: [],
-          RoleCityHPLeft: slg.hp || 100,
-          LastRecoverHpTsMillis: Date.now(),
-          BurnStateEndTsMillis: 0,
+          RoleCityHPLeft: hp.hp,
+          LastRecoverHpTsMillis: hp.lastRecoverHpTs,
+          BurnStateEndTsMillis: hp.burningEnd,
           RoleCityX: slg.homeX,
           RoleCityY: slg.homeY,
           ThroneScore: 0,
@@ -9208,7 +9787,19 @@ const explicit = {
   },
 
   CSMapSearchInfo: function (ctx, body) {
-    return [{ name: "SCMapSearchInfo", obj: { npcLevelLimit: 30, npcCanAttackLevel: 1 } }];
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const monRows = config.slgMonsters();
+    const maxCfgLv = monRows.reduce(function (m, r) { return Math.max(m, Number(r.level) || 0); }, 1);
+    const nodeLv = (slg.nodes || []).filter(function (n) { return Number(n.type) === 2; }).reduce(function (m, n) { return Math.max(m, Number(n.level) || 0); }, 0);
+    const npcLevelLimit = Math.max(1, Number(slg.npcLevelLimit) || nodeLv || maxCfgLv || 1);
+    const beatable = Math.max(1, Math.floor(playerCombatScore(s) / 700));
+    const npcCanAttackLevel = Math.max(1, Math.min(npcLevelLimit, beatable));
+    slg.npcLevelLimit = npcLevelLimit;
+    slg.npcCanAttackLevel = npcCanAttackLevel;
+    slg.mapSearchInfoAt = Date.now();
+    store.save();
+    return [{ name: "SCMapSearchInfo", obj: { npcLevelLimit: npcLevelLimit, npcCanAttackLevel: npcCanAttackLevel } }];
   },
 
   CSQueryMapBookMarkReq: function (ctx, body) {
@@ -10449,56 +11040,29 @@ const explicit = {
 
   CSQueryGvgRoleCityInfoReq: function (ctx, body) {
     const s = store.get();
-    const targetId = Number(body && body.TargetRoleId) || Number(s.player.roleId);
-    const entry = targetId === Number(s.player.roleId)
-      ? { state: s, roleId: Number(s.player.roleId) }
-      : realRoleById(targetId);
+    const selfId = Number(s.player.roleId);
+    const targetId = Number(body && body.TargetRoleId) || selfId;
+    const entry = targetId === selfId ? { state: s, roleId: selfId } : realRoleById(targetId);
     const st = entry && entry.state ? entry.state : s;
-    const slg = st.slg || {};
-    const p = st.player || {};
-    const guild = st.guild || null;
-    const simple = roleSimpleStruct(st, false);
-    const maxHp = Math.max(1000, playerCombatScore(st) * 10);
-    return [{
-      name: "SCQueryGvgRoleCityInfoResp",
-      obj: {
-        TargetRoleId: Number(p.roleId) || targetId,
-        PosX: Number(slg.x) || 15,
-        PosY: Number(slg.y) || 15,
-        RoleCityInfo: {
-          NodeType: 1,
-          RoleId: Number(p.roleId) || targetId,
-          Name: p.name || "",
-          GuildId: guild ? Number(guild.id) || 0 : 0,
-          GuildName: guild ? (guild.name || "") : "",
-          GuildSimpleName: guild ? (guild.simpleName || String(guild.name || "").slice(0, 2)) : "",
-          SeasonTeamId: 0,
-          PlayerFightPower: playerCombatScore(st),
-          ProtectionEndTsMillis: 0,
-          Icon: "",
-          Burning: false,
-          BurningEndTime: 0,
-          Smoking: false,
-          SmokingEndTime: 0,
-          GuildFlagId: Number(guild && guild.flagId) || 1,
-          GuildFlagColorId: Number(guild && guild.flagColor) || 0,
-          SkinId: 0,
-          Size: 1,
-          RoleSimple: simple,
-          JulingZhenLevel: (st.radar && st.radar.level) || 1,
-          RoleCityMaxHp: maxHp,
-          RoleCityHPLeft: maxHp,
-          LastRecoverHpTsMillis: Date.now(),
-          DefendArmyCount: (world.data().assist[String(p.roleId)] || []).length
-        }
-      }
-    }];
+    if (st === s) {
+      slgCityHpState(s);
+      store.save();
+    } else if (targetId > 0) {
+      applyToOtherPlayer(targetId, function (ts) { slgCityHpState(ts); });
+    }
+    const payload = gvgRoleCityInfoObj(st, targetId);
+    return [{ name: "SCQueryGvgRoleCityInfoResp", obj: payload }];
   },
 
   CSQueryGvgAttackedAlertInfosReq: function (ctx, body) {
+    const s = store.get();
+    const lists = gvgAlertListsForRole(s);
+    if (!s.slg || typeof s.slg !== "object") s.slg = ensureSlg(s);
+    s.slg.lastGvgAlertQueryAt = Date.now();
+    store.save();
     return [{
       name: "SCGvgAttackedAlertInfosNtf",
-      obj: { SelfRelateInfos: [], AllienceInfos: [] }
+      obj: { SelfRelateInfos: lists.SelfRelateInfos, AllienceInfos: lists.AllienceInfos }
     }];
   },
 
@@ -11491,6 +12055,7 @@ const explicit = {
       const b = (s.buildings || []).find(function (x) { return Number(x.id) === bid; }) || {};
       const entry = {
         RoleID: Number(s.player.roleId),
+        AidType: 0,
         BuildingId: bid,
         Level: Number(b.level) || 1,
         CreateTime: Date.now(),
@@ -11499,7 +12064,7 @@ const explicit = {
         roleName: s.player.name || ""
       };
       ws.help.buildings[key] = entry;
-      world.save();
+      world.saveNow();
       pushGuildFrame(ctx, s, [{
         name: "SCNotifyGuildMutualAidBuildingList",
         obj: {
@@ -11529,45 +12094,245 @@ const explicit = {
 
   CSGuildGetMutualAidListReq: function (ctx, body) {
     const s = store.get();
+    const ws = world.data();
     const daily = helpDailyState(s);
+    const infos = guildMutualAidQueue(ws);
+    world.saveNow();
+    store.save();
     return [
       { name: "SCGuildGetMutualAidListResp", obj: { TodayRewardedCount: Number(daily.count) || 0 } },
-      { name: "SCNotifyGuildMutualAidList", obj: { Infos: [] } }
+      { name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } }
     ];
   },
 
   CSGuildAddMutualAidHealingReq: function (ctx, body) {
-    return [{ name: "SCGuildAddMutualAidHealingResp", obj: {} }];
+    const s = store.get();
+    const ws = world.data();
+    const now = Date.now();
+    const selfId = Number(s.player.roleId) || 0;
+    if (!ws.help.healing || typeof ws.help.healing !== "object") ws.help.healing = {};
+    ws.help.healing[String(selfId)] = {
+      RoleID: selfId,
+      AidType: 1,
+      CreateTime: now,
+      HelpCount: 0,
+      MaxCount: 10,
+      BuildingId: 0,
+      BuildingLevel: 0,
+      GongFaCfgId: 0,
+      GongFaLevel: 0,
+      SpecialAidType: 0,
+      roleName: s.player.name || ""
+    };
+    if (!s.hospital || typeof s.hospital !== "object") s.hospital = {};
+    s.hospital.aidRequestAt = now;
+    const daily = helpDailyState(s);
+    const infos = guildMutualAidQueue(ws);
+    world.saveNow();
+    store.save();
+    pushGuildFrame(ctx, s, [{ name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } }]);
+    return [
+      { name: "SCGuildAddMutualAidHealingResp", obj: {} },
+      { name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } },
+      { name: "SCGuildGetMutualAidListResp", obj: { TodayRewardedCount: Number(daily.count) || 0 } }
+    ];
   },
 
   CSGuildHelpPublishReq: function (ctx, body) {
     const s = store.get();
     const ws = world.data();
+    const now = Date.now();
+    const daily = helpDailyState(s);
+    const selfId = Number(s.player.roleId) || 0;
+    let aidType = 0;
     let bid = 0;
-    (s.buildings || []).forEach(function (b) {
-      if (!bid && Number(b.upgradeEnd) > Date.now()) bid = Number(b.id);
+    let gongFaCfgId = 0;
+    let gongFaLevel = 0;
+    const tech = s.technology && s.technology.nodes ? s.technology.nodes : {};
+    Object.keys(tech).some(function (k) {
+      const rec = tech[k];
+      if (rec && Number(rec.status) === 2 && Number(rec.endTime) > now) {
+        gongFaCfgId = Number(k) || 0;
+        gongFaLevel = Number(rec.level) || 1;
+        aidType = 3;
+        return true;
+      }
+      return false;
     });
-    const key = String(s.player.roleId) + ":" + (bid || 1001);
+    if (!gongFaCfgId) {
+      (s.buildings || []).some(function (b) {
+        if (!bid && Number(b.upgradeEnd) > now) {
+          bid = Number(b.id) || 0;
+          return true;
+        }
+        return false;
+      });
+    }
+    if (!gongFaCfgId && !bid) {
+      (s.buildings || []).some(function (b) {
+        if (!bid && Number(b.id) > 0) {
+          bid = Number(b.id) || 0;
+          return true;
+        }
+        return false;
+      });
+    }
+    const key = gongFaCfgId ? ("gf:" + selfId + ":" + gongFaCfgId) : (String(selfId) + ":" + (bid || 1001));
     if (!ws.help.buildings[key]) {
       ws.help.buildings[key] = {
-        RoleID: Number(s.player.roleId), BuildingId: bid || 1001, Level: buildingLevel(s, bid || 1001) || 1,
-        CreateTime: Date.now(), HelpCount: 0, MaxCount: 10
+        RoleID: selfId,
+        AidType: aidType,
+        BuildingId: gongFaCfgId ? 0 : (bid || 1001),
+        Level: gongFaCfgId ? 0 : (buildingLevel(s, bid || 1001) || 1),
+        GongFaCfgId: gongFaCfgId,
+        GongFaLevel: gongFaLevel,
+        SpecialAidType: 0,
+        CreateTime: now,
+        HelpCount: 0,
+        MaxCount: 10,
+        roleName: s.player.name || ""
       };
-      world.save();
     }
-    pushGuildFrame(ctx, s, [{
-      name: "SCNotifyGuildMutualAidBuildingList",
-      obj: { Infos: Object.keys(ws.help.buildings).map(function (k) { const e = ws.help.buildings[k]; return { RoleID: e.RoleID, BuildingId: e.BuildingId, Level: e.Level, CreateTime: e.CreateTime, HelpCount: e.HelpCount, MaxCount: e.MaxCount }; }) }
-    }]);
-    return [];
+    s.guildHelpPublishedAt = now;
+    const infos = guildMutualAidQueue(ws);
+    const buildingInfos = Object.keys(ws.help.buildings).map(function (k) {
+      const e = ws.help.buildings[k];
+      return { RoleID: e.RoleID, BuildingId: e.BuildingId, Level: e.Level, CreateTime: e.CreateTime, HelpCount: e.HelpCount, MaxCount: e.MaxCount };
+    });
+    world.saveNow();
+    store.save();
+    pushGuildFrame(ctx, s, [{ name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } }]);
+    return [
+      { name: "SCGuildGetMutualAidListResp", obj: { TodayRewardedCount: Number(daily.count) || 0 } },
+      { name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } },
+      { name: "SCNotifyGuildMutualAidBuildingList", obj: { Infos: buildingInfos } }
+    ];
   },
 
   CSGuildHelpOthersReq: function (ctx, body) {
-    return [];
+    const s = store.get();
+    const ws = world.data();
+    const now = Date.now();
+    const daily = helpDailyState(s);
+    const selfId = Number(s.player.roleId) || 0;
+    const items = [];
+    let helpedCount = 0;
+    const targetNotify = [];
+    Object.keys(ws.help.buildings).forEach(function (k) {
+      const e = ws.help.buildings[k];
+      if (!e || Number(e.RoleID) === selfId) return;
+      if (Number(e.HelpCount) >= Number(e.MaxCount)) return;
+      e.HelpCount = (Number(e.HelpCount) || 0) + 1;
+      helpedCount++;
+      reduceAidTargetTime(e, now);
+      targetNotify.push({
+        RoleID: Number(e.RoleID) || 0,
+        HelpedCount: Number(e.HelpCount) || 0,
+        MaxCount: Number(e.MaxCount) || 0,
+        ReduceTime: 300,
+        RoleName: e.roleName || "",
+        AidType: Number(e.AidType) || 0,
+        BuildingId: Number(e.BuildingId) || 0,
+        Level: Number(e.Level) || 0,
+        GongFaCfgId: Number(e.GongFaCfgId) || 0,
+        SpecialAidType: Number(e.SpecialAidType) || 0
+      });
+    });
+    if (ws.help.healing && typeof ws.help.healing === "object") {
+      Object.keys(ws.help.healing).forEach(function (k) {
+        const e = ws.help.healing[k];
+        if (!e || Number(e.RoleID) === selfId) return;
+        if (Number(e.HelpCount) >= Number(e.MaxCount)) return;
+        e.HelpCount = (Number(e.HelpCount) || 0) + 1;
+        helpedCount++;
+        reduceAidTargetTime(e, now);
+        targetNotify.push({
+          RoleID: Number(e.RoleID) || 0,
+          HelpedCount: Number(e.HelpCount) || 0,
+          MaxCount: Number(e.MaxCount) || 0,
+          ReduceTime: 300,
+          RoleName: e.roleName || "",
+          AidType: 1,
+          BuildingId: 0,
+          Level: 0,
+          GongFaCfgId: 0,
+          SpecialAidType: Number(e.SpecialAidType) || 0
+        });
+      });
+    }
+    if (helpedCount > 0) {
+      daily.count = (Number(daily.count) || 0) + helpedCount;
+      for (let i = 0; i < helpedCount; i++) {
+        guildHelpRewardList(s, daily, items);
+        progressTrack.bump(s, "guildHelpCount", 1);
+      }
+      world.saveNow();
+    }
+    const changed = evaluateTasks(s);
+    if (helpedCount > 0 || items.length) store.save();
+    const infos = guildMutualAidQueue(ws);
+    const out = [{
+      name: "SCGuildHelpOtherReduceTimeResp",
+      obj: { Count: helpedCount, Items: items, TodayRewardedCount: Number(daily.count) || 0 }
+    }, { name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } }];
+    if (targetNotify.length) {
+      pushGuildFrame(ctx, s, targetNotify.map(function (n) {
+        return {
+          name: "SCNotifyGuildMutualAidReduceTime",
+          obj: {
+            RoleID: n.RoleID,
+            HelpedCount: n.HelpedCount,
+            MaxCount: n.MaxCount,
+            ReduceTime: n.ReduceTime,
+            RoleName: n.RoleName,
+            AidType: n.AidType,
+            BuildingId: n.BuildingId,
+            Level: n.Level,
+            GongFaCfgId: n.GongFaCfgId,
+            SpecialAidType: n.SpecialAidType
+          }
+        };
+      }));
+    }
+    const push = taskChangedPush(s, changed);
+    if (push) out.push(push);
+    if (items.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSGuildHelpProgressRewardReq: function (ctx, body) {
-    return [];
+    const s = store.get();
+    const ws = world.data();
+    const daily = helpDailyState(s);
+    const limit = guildHelpRewardConfig().limit;
+    const tiers = [Math.max(1, Math.ceil(limit / 3)), Math.max(2, Math.ceil((limit * 2) / 3)), limit];
+    if (!daily.progressClaimed || typeof daily.progressClaimed !== "object") daily.progressClaimed = {};
+    const count = Number(daily.count) || 0;
+    const items = [];
+    let claimedTiers = 0;
+    tiers.forEach(function (tier) {
+      const key = String(tier);
+      if (daily.progressClaimed[key]) return;
+      if (count < tier) return;
+      daily.progressClaimed[key] = true;
+      claimedTiers++;
+      guildHelpRewardConfig().items.forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
+        items.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+      });
+    });
+    if (claimedTiers > 0) {
+      s.guildHelpProgressRewardAt = Date.now();
+      world.saveNow();
+      store.save();
+    }
+    const infos = guildMutualAidQueue(ws);
+    const out = [{
+      name: "SCGuildHelpOtherReduceTimeResp",
+      obj: { Count: claimedTiers, Items: items, TodayRewardedCount: Number(daily.count) || 0 }
+    }, { name: "SCNotifyGuildMutualAidList", obj: { Infos: infos } }];
+    if (items.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSGuildHelpOtherReduceTimeReq: function (ctx, body) {
@@ -11582,32 +12347,53 @@ const explicit = {
       if (Number(e.HelpCount) >= Number(e.MaxCount)) return false;
       e.HelpCount = (Number(e.HelpCount) || 0) + 1;
       helped = e;
-      const key = findSaveKeyByRoleId(Number(e.RoleID));
-      if (key) {
-        store.runWithSave(key, function () {
-          const st = store.get();
-          if (!st) return;
-          const b = (st.buildings || []).find(function (x) { return Number(x.id) === Number(e.BuildingId); });
-          if (b && Number(b.upgradeEnd) > now) {
-            const cut = Math.min(Number(b.upgradeEnd) - now, 5 * 60 * 1000);
-            b.upgradeEnd = Number(b.upgradeEnd) - cut;
-          }
-          store.save();
-        });
-      }
+      reduceAidTargetTime(e, now);
       return true;
     });
-    daily.count = (Number(daily.count) || 0) + 1;
-    if (helped) progressTrack.bump(s, "guildHelpCount", 1);
-    world.save();
+    if (!helped && ws.help.healing && typeof ws.help.healing === "object") {
+      Object.keys(ws.help.healing).some(function (k) {
+        const e = ws.help.healing[k];
+        if (!e || Number(e.RoleID) === Number(s.player.roleId)) return false;
+        if (Number(e.HelpCount) >= Number(e.MaxCount)) return false;
+        e.HelpCount = (Number(e.HelpCount) || 0) + 1;
+        helped = e;
+        reduceAidTargetTime(e, now);
+        return true;
+      });
+    }
+    const items = [];
+    if (helped) {
+      daily.count = (Number(daily.count) || 0) + 1;
+      guildHelpRewardList(s, daily, items);
+      progressTrack.bump(s, "guildHelpCount", 1);
+      world.saveNow();
+    }
     const changed = evaluateTasks(s);
     store.save();
     const out = [{
       name: "SCGuildHelpOtherReduceTimeResp",
-      obj: { Count: helped ? 1 : 0, Items: [], TodayRewardedCount: Number(daily.count) || 0 }
+      obj: { Count: helped ? 1 : 0, Items: items, TodayRewardedCount: Number(daily.count) || 0 }
     }];
+    if (helped) {
+      pushGuildFrame(ctx, s, [{
+        name: "SCNotifyGuildMutualAidReduceTime",
+        obj: {
+          RoleID: Number(helped.RoleID) || 0,
+          HelpedCount: Number(helped.HelpCount) || 0,
+          MaxCount: Number(helped.MaxCount) || 0,
+          ReduceTime: 300,
+          RoleName: helped.roleName || "",
+          AidType: Number(helped.AidType) || 0,
+          BuildingId: Number(helped.BuildingId) || 0,
+          Level: Number(helped.Level) || 0,
+          GongFaCfgId: Number(helped.GongFaCfgId) || 0,
+          SpecialAidType: Number(helped.SpecialAidType) || 0
+        }
+      }]);
+    }
     const push = taskChangedPush(s, changed);
     if (push) out.push(push);
+    if (items.length) out.push(itemListPush(s));
     return out;
   },
 
@@ -11681,8 +12467,19 @@ const explicit = {
     let used = false;
     if (itemId > 0 && consumeItems(s, itemId, 1)) used = true;
     if (used) {
-      if (!s.slg || typeof s.slg !== "object") s.slg = { worldId: 1, seasonId: 1, x: 15, y: 15, hp: 100 };
-      s.slg.protectionEnd = Date.now() + 8 * 3600 * 1000;
+      const slg = ensureSlg(s);
+      const now = Date.now();
+      slg.protectionEnd = Math.max(now, Number(slg.protectionEnd) || 0) + 8 * 3600 * 1000;
+      if (!Array.isArray(slg.shieldChangeLogs)) slg.shieldChangeLogs = [];
+      slg.shieldChangeLogs.push({
+        GuildId: s.guild ? Number(s.guild.id) || 0 : 0,
+        Ms: now,
+        MapPoint1: { X: Number(slg.x) || 15, Y: Number(slg.y) || 15, Vwid: Number(slg.worldId) || 1 },
+        R1: 8,
+        MapPoint2: { X: Number(slg.homeX) || Number(slg.x) || 15, Y: Number(slg.homeY) || Number(slg.y) || 15, Vwid: Number(slg.worldId) || 1 },
+        R2: 1
+      });
+      if (slg.shieldChangeLogs.length > 100) slg.shieldChangeLogs = slg.shieldChangeLogs.slice(-100);
       store.save();
     }
     return [{ name: "SCSlgUseRoleCityShieldResp", obj: {} }];
@@ -12125,20 +12922,69 @@ const explicit = {
   },
 
   CSSeasonTeamTaskInfoReq: function (ctx, body) {
-    return [{ name: "SCSeasonTeamTaskInfoResp", obj: { Tasks: [] } }];
+    const s = store.get();
+    const tasks = seasonTeamTasksPublic(s);
+    world.saveNow();
+    return [{ name: "SCSeasonTeamTaskInfoResp", obj: { Tasks: tasks } }];
   },
 
   CSGetSeasonTeamTaskRewardReq: function (ctx, body) {
-    return [{ name: "SCGetSeasonTeamTaskRewardResp", obj: { Tasks: [], Rewards: [] } }];
+    const s = store.get();
+    const se = seasonTeamsState();
+    const rid = String(s.player.roleId);
+    if (!se.teamTaskRewards || typeof se.teamTaskRewards !== "object") se.teamTaskRewards = {};
+    if (!Array.isArray(se.teamTaskRewards[rid])) se.teamTaskRewards[rid] = [];
+    const requested = Array.isArray(body && body.TaskIds) ? body.TaskIds.map(Number) : [];
+    const tasks = seasonTeamTasksFor(s);
+    const rewards = [];
+    requested.forEach(function (tid) {
+      const task = tasks.find(function (t) { return Number(t.TaskId) === Number(tid); });
+      if (!task || Number(task.Status) !== 1) return;
+      config.pairsToItems((task._row && task._row.reward) || []).forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
+        rewards.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+      });
+      if (se.teamTaskRewards[rid].indexOf(Number(tid)) < 0) se.teamTaskRewards[rid].push(Number(tid));
+    });
+    if (rewards.length) {
+      world.saveNow();
+      store.save();
+    }
+    const out = [{
+      name: "SCGetSeasonTeamTaskRewardResp",
+      obj: { Tasks: seasonTeamTasksPublic(s), Rewards: rewards }
+    }];
+    if (rewards.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSSeasonTeamRewardReq: function (ctx, body) {
     const s = store.get();
     const se = seasonTeamsState();
-    const team = Object.keys(se.teams).map(function (k) { return se.teams[k]; }).find(function (t) { return Number(t.leaderRoleId) === Number(s.player.roleId); });
-    const ranks = Object.keys(se.teams).map(function (k) { return se.teams[k]; }).sort(function (a, b) { return (Number(b.power) || 0) - (Number(a.power) || 0); });
-    const rank = team ? ranks.findIndex(function (t) { return t.teamId === team.teamId; }) + 1 : 0;
-    return [{ name: "SCSeasonTeamRewardResp", obj: { GuildCount: team ? (team.guildIds || []).length : 0, Rank: rank } }];
+    if (!se.teamRewardTaken || typeof se.teamRewardTaken !== "object") se.teamRewardTaken = {};
+    const rid = String(s.player.roleId);
+    const team = seasonTeamForRole(s);
+    const ranks = Object.keys(se.teams).map(function (k) { return se.teams[k]; })
+      .sort(function (a, b) { return seasonTeamPower(b) - seasonTeamPower(a); });
+    const rank = team ? ranks.findIndex(function (t) { return Number(t.teamId) === Number(team.teamId); }) + 1 : 0;
+    const guildCount = team ? (team.guildIds || []).length : 0;
+    const seasonId = Number(se.seasonId) || Number(world.data().season && world.data().season.seasonId) || 2;
+    const rewards = [];
+    if (team && rank > 0 && Number(se.teamRewardTaken[rid]) !== seasonId) {
+      const rows = config.rawTable("season_tbseasonrewards") || [];
+      const row = rows.find(function (r) { return Number(r.player_rank) === rank; }) ||
+        rows.find(function (r) { return Number(r.player_rank) === 0; }) || rows[0] || null;
+      config.pairsToItems((row && row.reward) || []).forEach(function (it) {
+        addItem(s, it.ItemId, it.ItemNum);
+        rewards.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+      });
+      se.teamRewardTaken[rid] = seasonId;
+      world.saveNow();
+      store.save();
+    }
+    const out = [{ name: "SCSeasonTeamRewardResp", obj: { GuildCount: guildCount, Rank: rank } }];
+    if (rewards.length) out.push(itemListPush(s));
+    return out;
   },
 
   CSSeasonTeamQuitReq: function (ctx, body) {
@@ -12196,7 +13042,22 @@ const explicit = {
   },
 
   CSSeasonTeamKickReq: function (ctx, body) {
-    return [{ name: "SCSeasonTeamKickResp", obj: {} }];
+    const s = store.get();
+    const se = seasonTeamsState();
+    const kickGuildId = Number(body && body.KickGuildId) || 0;
+    const team = Object.keys(se.teams).map(function (k) { return se.teams[k]; })
+      .find(function (t) { return Number(t.leaderRoleId) === Number(s.player.roleId); });
+    if (!team || !kickGuildId || kickGuildId === Number(team.leaderGuildId)) {
+      return [{ name: "SCSeasonTeamKickResp", obj: { Result: 1, GuildId: kickGuildId } }];
+    }
+    const before = Array.isArray(team.guildIds) ? team.guildIds.length : 0;
+    team.guildIds = (team.guildIds || []).map(Number).filter(function (gid) { return gid !== kickGuildId; });
+    if ((team.guildIds || []).length === before) {
+      return [{ name: "SCSeasonTeamKickResp", obj: { Result: 1, GuildId: kickGuildId } }];
+    }
+    team.power = seasonTeamPower(team);
+    world.saveNow();
+    return [{ name: "SCSeasonTeamKickResp", obj: { Result: 0, GuildId: kickGuildId } }];
   },
 
   CSSeasonTeamApproveJoinReq: function (ctx, body) {
@@ -12214,11 +13075,38 @@ const explicit = {
   },
 
   CSSeasonTeamCalcelApproveJoinReq: function (ctx, body) {
-    return [{ name: "SCSeasonTeamCalcelApproveJoinResp", obj: {} }];
+    const s = store.get();
+    const se = seasonTeamsState();
+    const guildId = Number(body && body.OptGuildId) || 0;
+    const team = Object.keys(se.teams).map(function (k) { return se.teams[k]; })
+      .find(function (t) { return Number(t.leaderRoleId) === Number(s.player.roleId); });
+    if (!team || !guildId || guildId === Number(team.leaderGuildId)) {
+      return [{ name: "SCSeasonTeamCalcelApproveJoinResp", obj: { Result: 1, OptGuildId: guildId } }];
+    }
+    const idx = (team.guildIds || []).map(Number).indexOf(guildId);
+    if (idx < 0) {
+      return [{ name: "SCSeasonTeamCalcelApproveJoinResp", obj: { Result: 1, OptGuildId: guildId } }];
+    }
+    team.guildIds.splice(idx, 1);
+    if (!Array.isArray(team.pendingGuilds)) team.pendingGuilds = [];
+    if (team.pendingGuilds.map(Number).indexOf(guildId) < 0) team.pendingGuilds.push(guildId);
+    team.power = seasonTeamPower(team);
+    world.saveNow();
+    return [{ name: "SCSeasonTeamCalcelApproveJoinResp", obj: { Result: 0, OptGuildId: guildId } }];
   },
 
   CSSeasonTeamCalcelDissolveReq: function (ctx, body) {
-    return [{ name: "SCSeasonTeamCalcelDissolveResp", obj: {} }];
+    const s = store.get();
+    const se = seasonTeamsState();
+    const team = Object.keys(se.teams).map(function (k) { return se.teams[k]; })
+      .find(function (t) { return Number(t.leaderRoleId) === Number(s.player.roleId); });
+    if (!team || !(Number(team.dissolveStartSec) > 0)) {
+      return [{ name: "SCSeasonTeamCalcelDissolveResp", obj: { Result: 1 } }];
+    }
+    team.dissolveStartSec = 0;
+    team.dissolveCanceledAt = Date.now();
+    world.saveNow();
+    return [{ name: "SCSeasonTeamCalcelDissolveResp", obj: { Result: 0 } }];
   },
 
   CSSeasonTeamCalcelJoinReq: function (ctx, body) {
@@ -12714,6 +13602,11 @@ const explicit = {
 
   // ---- chat: IM is external in the original game; acknowledge locally ----
   CSChatReadyReq: function (ctx, body) {
+    const s = store.get();
+    const c = ensureChatStructure(s);
+    c.ready = true;
+    c.readyAt = Date.now();
+    store.save();
     return [{ name: "SCChatReadyResp", obj: {} }];
   },
 
@@ -12726,11 +13619,9 @@ const explicit = {
       return [{ name: "SCSendChatMessageResp", obj: { ErrCode: 2 } }];
     }
     if (s && content.length > 0) {
-      if (!s.chat || typeof s.chat !== "object") s.chat = { messages: [], nextId: 1 };
-      if (!Array.isArray(s.chat.messages)) s.chat.messages = [];
-      if (!Number.isFinite(Number(s.chat.nextId)) || Number(s.chat.nextId) < 1) s.chat.nextId = 1;
-      s.chat.messages.push({
-        id: s.chat.nextId++,
+      const cst = ensureChatStructure(s);
+      cst.messages.push({
+        id: cst.nextId++,
         msgType: Number(b.MsgType) || 0,
         channelType: Number(cp.channelType) || 0,
         channelId: String(cp.channelId || ""),
@@ -12739,7 +13630,7 @@ const explicit = {
         senderName: s.player.name || "",
         ts: Date.now()
       });
-      if (s.chat.messages.length > 100) s.chat.messages = s.chat.messages.slice(-100);
+      if (cst.messages.length > 100) cst.messages = cst.messages.slice(-100);
       store.save();
       try { chat.publishGameMessage(ctx, b, cp); } catch (e) { /* chat push failure must not block ack */ }
     }
@@ -12747,7 +13638,29 @@ const explicit = {
   },
 
   CSSendTransmissionMsg: function (ctx, body) {
-    return [{ name: "SCSendTransmissionMsg", obj: {} }];
+    const s = store.get();
+    const msg = String((body && body.Msg) || "").trim();
+    if (!msg || msg.length > 2000) {
+      return [{ name: "SCSendTransmissionMsg", obj: { Result: msg ? 2 : 1, Msg: msg.slice(0, 2000) } }];
+    }
+    const cst = ensureChatStructure(s);
+    cst.messages.push({
+      id: cst.nextId++,
+      msgType: 0,
+      channelType: 0,
+      channelId: "transmission",
+      content: msg,
+      senderUserId: Number(s.player.roleId),
+      senderName: s.player.name || "",
+      ts: Date.now()
+    });
+    if (cst.messages.length > 100) cst.messages = cst.messages.slice(-100);
+    bumpCounter(s, "chatTransmission", 1);
+    store.save();
+    try {
+      chat.publishGameMessage(ctx, { MsgType: 0, CommonPart: { channelType: 0, channelId: "transmission", content: msg } }, { channelType: 0, channelId: "transmission", content: msg });
+    } catch (e) { /* broadcast failure must not block ack */ }
+    return [{ name: "SCSendTransmissionMsg", obj: { Result: 0, Msg: msg } }];
   },
 
   // ---- buildings: real persisted state ----
@@ -15366,20 +16279,43 @@ const explicit = {
   },
 
   CSGVGDouFa3V3GetRevengeListReq: function (ctx, body) {
-    return [{ name: "SCGVGDouFa3V3GetRevengeListResp", obj: { Items: [], CfgId: arenaCfgId(body) } }];
+    const s = store.get();
+    const cfgId = Number(body && body.CfgId) > 1000 ? Number(body.CfgId) : arenaCfgId(body);
+    const list = douFa3v3RevengeList(s, cfgId);
+    store.save();
+    return [{ name: "SCGVGDouFa3V3GetRevengeListResp", obj: { Items: list, CfgId: cfgId } }];
   },
 
   CSGVGDouFa3V3DeleteRevengeReq: function (ctx, body) {
-    const cfgId = arenaCfgId(body);
-    return [{ name: "SCGVGDouFa3V3GetRevengeListResp", obj: { Items: [], CfgId: cfgId } }];
+    const s = store.get();
+    const cfgId = Number(body && body.CfgId) > 1000 ? Number(body.CfgId) : arenaCfgId(body);
+    const list = douFa3v3RevengeList(s, cfgId);
+    const c = arenaCfgState(s, cfgId);
+    const ids = Array.isArray(body && body.RevengeRoleID) ? body.RevengeRoleID.map(Number) : [];
+    if (ids.length) {
+      c.revengeList = list.filter(function (item) { return ids.indexOf(Number(item.RoleID)) < 0; });
+      store.save();
+    }
+    return [{ name: "SCGVGDouFa3V3GetRevengeListResp", obj: { Items: c.revengeList || [], CfgId: cfgId } }];
   },
 
   CSGVGDouFa3v3SetBattleOrderReq: function (ctx, body) {
+    const s = store.get();
+    const cfgId = arenaCfgId(body);
+    const c = arenaCfgState(s, cfgId);
+    const attack = Array.isArray(body && body.AttackFormations) ? body.AttackFormations.map(Number) : [];
+    const defence = Array.isArray(body && body.DefenceFormations) ? body.DefenceFormations.map(Number) : [];
+    c.battleOrder = {
+      AttackFormations: attack,
+      DefenceFormations: defence,
+      updatedAt: Date.now()
+    };
+    store.save();
     return [{
       name: "SCGVGDouFa3v3SetBattleOrderResp",
       obj: {
-        AttackFormations: ((body && body.AttackFormations) || []).map(Number),
-        DefenceFormations: ((body && body.DefenceFormations) || []).map(Number)
+        AttackFormations: attack,
+        DefenceFormations: defence
       }
     }];
   },
@@ -15636,8 +16572,22 @@ const explicit = {
   },
 
   CSApplyListCheckReq: function (ctx, body) {
-    // 仅为红点刷新信号，客户端不需要负载。
-    return [{ name: "SCApplyListCheckResp", obj: {} }];
+    const s = store.get();
+    syncPlayerGuild(s);
+    if (s.guildApply && !guildById(s.guildApply.guildId)) s.guildApply = null;
+    const g = s.guild ? guildState(s) : (s.guildApply ? guildById(s.guildApply.guildId) : null);
+    const applies = g && Array.isArray(g.applies) ? g.applies : [];
+    if (!s.guild && s.guildApply && g) {
+      // Keep pending apply consistent with guild state if already accepted.
+      if (!g.applies || !g.applies.some(function (a) { return Number(a.roleId) === Number(s.player.roleId); })) {
+        s.guildApply = null;
+      }
+    }
+    store.save();
+    return [
+      { name: "SCApplyListCheckResp", obj: {} },
+      { name: "SCGuildApplyChangeNtf", obj: { IsListEmpty: applies.length === 0 } }
+    ];
   },
 
   // ---- 仙门新活跃 / 周星星 / 灵池 ----
@@ -17089,6 +18039,646 @@ const explicit = {
       out.push({ name: "SCGetGuildClimbingChapterRewardResp", obj: Object.assign(guildClimbDetailsObj(s), { Items: [] }) });
     }
     return out;
+  },
+
+  // ---- 高优先 [N] 无响应映射协议补齐（真实逻辑 + 合法 SC 回包 + 落盘） ----
+  CSGetCounterInfoReq: function (ctx, body) {
+    const s = store.get();
+    const selfId = Number(s.player.roleId) || 0;
+    const targetId = Number(body && body.RoleId) || selfId;
+    let st = s;
+    if (targetId && targetId !== selfId) {
+      const entry = realRoleById(targetId);
+      if (entry && entry.state) st = entry.state;
+    }
+    const now = Date.now();
+    if (st === s) store.save();
+    return [{ name: "SCCounterInfo", obj: vip.counterInfoObj(st, now) }];
+  },
+
+  CSClearRedDot: function (ctx, body) {
+    const s = store.get();
+    const now = Date.now();
+    if (!s.redDots || typeof s.redDots !== "object") s.redDots = {};
+    const list = Array.isArray(body && body.RedDots) ? body.RedDots : [];
+    const out = [];
+    list.forEach(function (rd) {
+      if (!rd || typeof rd !== "object") return;
+      const type = Number(rd.RedDotType) || 0;
+      if (type <= 0) return;
+      s.redDots[String(type)] = { cnt: 0, clearedAt: now, prevCnt: Number(rd.Cnt) || 0 };
+      out.push({ RedDotType: type, Cnt: 0 });
+    });
+    s.redDotUpdatedAt = now;
+    store.save();
+    return [{ name: "SCRedDotNofity", obj: { RedDots: out } }];
+  },
+
+  CSQueryMarqueeInfoReq: function (ctx, body) {
+    const s = store.get();
+    const ws = world.data();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const raw = [];
+    function collect(v) {
+      if (Array.isArray(v)) v.forEach(function (x) { raw.push(x); });
+      else if (v && typeof v === "object") {
+        Object.keys(v).forEach(function (k) {
+          const item = v[k];
+          if (Array.isArray(item)) item.forEach(function (x) { raw.push(x); });
+          else if (item && typeof item === "object") raw.push(item);
+        });
+      }
+    }
+    collect(s.marquees);
+    collect(ws.marquees);
+    const infos = [];
+    raw.forEach(function (m) {
+      if (!m || typeof m !== "object") return;
+      const endSec = Number(m.EndTimeSec) || 0;
+      const startSec = Number(m.StartTimeSec) || 0;
+      if (endSec > 0 && endSec < nowSec) return;
+      if (startSec > 0 && startSec > nowSec) return;
+      infos.push({
+        Id: Number(m.Id) || 0,
+        CfgId: Number(m.CfgId) || 0,
+        Param: Array.isArray(m.Param) ? m.Param.map(String) : [],
+        StartTimeSec: startSec,
+        EndTimeSec: endSec,
+        ChannelType: Number(m.ChannelType) || 0,
+        Limit: Number(m.Limit) || 0,
+        Interval: Number(m.Interval) || 0,
+        FromId: Number(m.FromId) || 0
+      });
+    });
+    s.marqueeQueriedAt = Date.now();
+    store.save();
+    return [{ name: "SCNotifyMarqueeMsg", obj: { Infos: infos } }];
+  },
+
+  CSCityInfo: function (ctx, body) {
+    const s = store.get();
+    const selfId = Number(s.player.roleId) || 0;
+    const id = Number(body && body.Id) || 0;
+    const targetId = id > 0 ? id : selfId;
+    const entry = targetId === selfId ? { state: s, roleId: selfId } : realRoleById(targetId);
+    const st = entry && entry.state ? entry.state : s;
+    if (st === s) {
+      slgCityHpState(s);
+      store.save();
+    } else if (targetId > 0) {
+      applyToOtherPlayer(targetId, function (ts) { slgCityHpState(ts); });
+    }
+    const payload = gvgRoleCityInfoObj(st, targetId);
+    return [
+      { name: "SCQueryGvgRoleCityInfoResp", obj: payload },
+      {
+        name: "SCSlgRoleCityInfoNtf",
+        obj: {
+          HPLeft: payload.RoleCityInfo.RoleCityHPLeft,
+          LastRecoverTsMillis: payload.RoleCityInfo.LastRecoverHpTsMillis,
+          BurnStateEndTsMillis: payload.RoleCityInfo.BurningEndTime
+        }
+      }
+    ];
+  },
+
+  CSArmyFormSet: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const raw = body && body.MapArmyFormInfo && typeof body.MapArmyFormInfo === "object" ? body.MapArmyFormInfo : {};
+    const id = Number(raw.Id) || 0;
+    if (!slg.armyForms || typeof slg.armyForms !== "object") slg.armyForms = {};
+    const form = {
+      Id: id,
+      HeroIds: Array.isArray(raw.HeroIds) ? raw.HeroIds.map(Number) : [],
+      Soldiers: raw.Soldiers && typeof raw.Soldiers === "object" ? raw.Soldiers : {}
+    };
+    if (id > 0) slg.armyForms[String(id)] = form;
+    slg.armyFormUpdatedAt = Date.now();
+    store.save();
+    return [{
+      name: "SCSArmyFormSet",
+      obj: { Id: id, SCError: { ErrCode: id > 0 ? 0 : 1, ErrMessage: id > 0 ? "" : "invalid form id", DebugMessage: "" } }
+    }];
+  },
+
+  CSShieldChangeQuery: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    if (!Array.isArray(slg.shieldChangeLogs)) {
+      const wsLogs = world.data().gvg && Array.isArray(world.data().gvg.shieldChangeLogs) ? world.data().gvg.shieldChangeLogs : [];
+      slg.shieldChangeLogs = wsLogs.map(function (x) { return Object.assign({}, x); });
+    }
+    slg.shieldChangeQueryAt = Date.now();
+    store.save();
+    return [{ name: "SCShieldChangeSum", obj: { ShieldChangeLogs: slg.shieldChangeLogs } }];
+  },
+
+  CSShieldChangeDel: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    slg.shieldChangeLogs = [];
+    slg.shieldChangeDelAt = Date.now();
+    store.save();
+    return [{ name: "SCShieldChangeSum", obj: { ShieldChangeLogs: [] } }];
+  },
+
+  CSChangeViewVwid: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const viewVwid = Number(body && body.ViewVwid) || 0;
+    slg.viewVwid = viewVwid > 0 ? viewVwid : 0;
+    slg.viewVwidUpdatedAt = Date.now();
+    store.save();
+    return [{ name: "SCNtfWorldInfo", obj: worldInfoNtf(s).obj }];
+  },
+
+  CSRoleChangeWorld: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const oldVwid = Number(slg.worldId) || 1;
+    const vwid = Number(body && body.Vwid) || oldVwid;
+    const cx = Number(body && body.CityX) || 0;
+    const cy = Number(body && body.CityY) || 0;
+    const size = config.slgMapSize(2);
+    if (vwid !== oldVwid) {
+      slg.worldId = vwid;
+      slg.nodes = [];
+      slg.nodesCenterX = cx > 0 ? Math.min(size.width - 1, cx) : Number(slg.x) || 15;
+      slg.nodesCenterY = cy > 0 ? Math.min(size.height - 1, cy) : Number(slg.y) || 15;
+    }
+    if (cx >= 1 && cx < size.width) { slg.x = cx; slg.homeX = cx; }
+    if (cy >= 1 && cy < size.height) { slg.y = cy; slg.homeY = cy; }
+    slg.viewVwid = 0;
+    slg.worldChangedAt = Date.now();
+    ensureSlg(s);
+    store.save();
+    return [
+      { name: "SCRoleChangeWorldSuccess", obj: { FromVwid: oldVwid, NowWorldInfo: worldInfoObj(s), IsForceKick: false } },
+      worldInfoNtf(s)
+    ];
+  },
+
+  CSSLGArrmyAttack: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const formation = Number(body && body.BattleFormationType) || DEFAULT_FORMATION;
+    slg.armyAttackFormation = formation;
+    slg.armyAttackAt = Date.now();
+    store.save();
+    return [{ name: "SCSLGQueryCanAttackArmy", obj: { BattleFormationType: formation } }];
+  },
+
+  CSMarkRadarTaskHelpRead: function (ctx, body) {
+    const s = store.get();
+    const r = ensureRadar(s, Date.now());
+    const ids = Array.isArray(body && body.TaskPersistIds) ? body.TaskPersistIds.map(Number) : [];
+    r.tasks.forEach(function (t) {
+      if (!ids.length || ids.indexOf(Number(t.persistId)) >= 0) t.helpRead = true;
+    });
+    r.helpReadAt = Date.now();
+    store.save();
+    return [{ name: "SCQueryRadarInfo", obj: { RadarData: radarDataObj(s) } }];
+  },
+
+  CSGuildShieldTaskQueryReq: function (ctx, body) {
+    const s = store.get();
+    const beans = guildShieldTaskBeans(s);
+    persistGuildRegistry();
+    store.save();
+    return [{ name: "SCGuildShieldTaskInfo", obj: { GuildShieldTaskBeans: beans } }];
+  },
+
+  CSGuildShieldTaskReward: function (ctx, body) {
+    const s = store.get();
+    const ids = Array.isArray(body && body.TaskIds) ? body.TaskIds.map(Number) : [];
+    const info = ensureGuildShieldState(s);
+    const rewards = [];
+    if (info && ids.length) {
+      ids.forEach(function (tid) {
+        const bean = guildShieldTaskStatus(s, tid);
+        if (Number(bean.TaskStatus) !== 1) return;
+        if (info.sh.taskRewarded.indexOf(tid) < 0) info.sh.taskRewarded.push(tid);
+        const row = config.taskRow(tid);
+        config.pairsToItems((row && row.reward) || []).forEach(function (it) {
+          addItem(s, it.ItemId, it.ItemNum);
+          rewards.push({ ItemId: it.ItemId, ItemNum: it.ItemNum });
+        });
+      });
+      const curTasks = Array.isArray(info.row.lvup_task)
+        ? info.row.lvup_task.map(Number).filter(function (x) { return x > 0; })
+        : [];
+      if (curTasks.length && curTasks.every(function (id) { return info.sh.taskRewarded.indexOf(id) >= 0; })) {
+        const next = info.rows.find(function (r) { return Number(r.lv) === Number(info.sh.lv) + 1; });
+        if (next) {
+          info.sh.lv = Number(next.lv) || info.sh.lv + 1;
+          info.sh.hp = Number(next.shield_hp) || info.sh.hp;
+          info.g.shieldLv = info.sh.lv;
+          info.g.shieldHp = info.sh.hp;
+        }
+      }
+      info.sh.lastUpdateMs = Date.now();
+      persistGuildRegistry();
+      store.save();
+    }
+    const out = [{ name: "SCGuildShieldTaskInfo", obj: { GuildShieldTaskBeans: guildShieldTaskBeans(s) } }];
+    if (rewards.length) out.push(itemListPush(s));
+    return out;
+  },
+
+  CSQueryGuildBFMainInfoReq: function (ctx, body) {
+    const s = store.get();
+    const g = s.guild ? guildState(s) : null;
+    const slg = ensureSlg(s);
+    const vwid = Number(slg.worldId) || 1;
+    const now = Date.now();
+    if (!s.guildBF || typeof s.guildBF !== "object") s.guildBF = { battleUniqueId: 0 };
+    const teamInfos = {};
+    if (g) {
+      const members = guildMembers(g, s);
+      const score = Number(g.bfScore) || Number(g.totalStars) || playerCombatScore(s);
+      teamInfos["1"] = {
+        GuildId: Number(g.id) || 0,
+        TeamId: 1,
+        TotalScore: score,
+        GuildName: g.name || "",
+        InBattleRoleCount: members.length,
+        ScorePerSec: 0,
+        GuildInfo: {
+          GuildId: Number(g.id) || 0,
+          GuildName: g.name || "",
+          GuildFlagId: Number(g.flagId) || 1,
+          GuildFlagColor: Number(g.flagColor) || 0,
+          GuildRegionColor: 0,
+          ServerId: s.player.serverId,
+          OrgServerId: s.player.serverId,
+          GuildSimpleName: g.simpleName || String(g.name || "").slice(0, 2),
+          GuildLevel: Number(g.level) || 1,
+          GuildSect: Number(g.sect) || 0,
+          GuildBannerColor: Number(g.bannerColor) || 0,
+          CombatScore: score,
+          Score: score,
+          Rank: 1
+        }
+      };
+    }
+    s.guildBF.queriedAt = now;
+    s.guildBF.vwid = vwid;
+    store.save();
+    return [{
+      name: "SCGuildBFMainInfoNtf",
+      obj: {
+        HeadSummary: {
+          Vwid: vwid,
+          BattleUniqueId: Number(s.guildBF.battleUniqueId) || 0,
+          BattleStage: Number(s.guildBF.battleStage) || 0,
+          BattleStartTimeMs: Number(s.guildBF.battleStartTimeMs) || 0,
+          TeamInfos: teamInfos,
+          CoffinInfos: {},
+          AirDropRefreshTimeMs: [],
+          BackWaterTeamId: 0,
+          BackWaterBuffInfo: {}
+        }
+      }
+    }];
+  },
+
+  CSGetGuildRepairRankListReq: function (ctx, body) {
+    const s = store.get();
+    const list = [];
+    const known = new Set();
+    allGuilds().forEach(function (g) {
+      const obj = guildBasicObjForGuild(s, g);
+      if (obj && obj.GuildID > 0) {
+        list.push(obj);
+        known.add(Number(obj.GuildID));
+      }
+    });
+    realGuildEntries().forEach(function (rg) {
+      if (known.has(Number(rg.guildId))) return;
+      known.add(Number(rg.guildId));
+      list.push({
+        GuildID: Number(rg.guildId) || 0,
+        ServerID: Number(rg.serverId) || 1,
+        GuildName: rg.name || "",
+        GuildFlag: Number(rg.flagId) || 1,
+        CombatScore: Number(rg.combat) || 0,
+        InnerNotice: "",
+        OuterNotice: "",
+        IsDisbanded: false,
+        NeedApprove: false,
+        CreateTimestamp: 0,
+        HistoryBattleScore: 0,
+        MemberCount: Number(rg.members) || 0,
+        PresidentRoleId: 0,
+        PresidentName: "",
+        Exp: 0,
+        SevenDayActiveValue: 0,
+        Level: Number(rg.level) || 1,
+        OrgServerId: Number(rg.serverId) || 1,
+        JoinBattleScoreRequirement: 0,
+        RefuseApplyWhenFull: false,
+        WeChatInfo: "",
+        GuildFlagColor: Number(rg.flagColor) || 0,
+        RepairExp: 0,
+        RepairTime: 0,
+        SpiritPoolExp: 0,
+        JoinRoleJulingzhenRequirement: 0,
+        GuildSimpleName: rg.simpleName || "",
+        GuildSect: 1,
+        GuildBannerColor: 0
+      });
+    });
+    list.sort(function (a, b) {
+      return (Number(b.RepairExp) || 0) - (Number(a.RepairExp) || 0) ||
+        (Number(b.CombatScore) || 0) - (Number(a.CombatScore) || 0) ||
+        (Number(a.GuildID) || 0) - (Number(b.GuildID) || 0);
+    });
+    s.guildRepairRankQueriedAt = Date.now();
+    store.save();
+    return [{ name: "SCGetGuildRepaireRankListResp", obj: { Infos: list.slice(0, 100) } }];
+  },
+
+  CSQuickReplacePresidentReq: function (ctx, body) {
+    const s = store.get();
+    const g = s.guild ? guildState(s) : null;
+    const selfId = Number(s.player.roleId) || 0;
+    if (!g) return [{ name: "SCGuildTransferPresidentResp", obj: { Result: 1, TargetPlayerId: 0 } }];
+    const members = guildMembers(g, s);
+    const me = members.find(function (m) { return Number(m.roleId) === selfId; });
+    if (!me || Number(me.position) !== 1) {
+      return [{ name: "SCGuildTransferPresidentResp", obj: { Result: 1, TargetPlayerId: Number(g.presidentRoleId) || 0 } }];
+    }
+    const candidates = members.filter(function (m) { return Number(m.roleId) !== selfId; })
+      .sort(function (a, b) {
+        return (Number(a.position) || 99) - (Number(b.position) || 99) ||
+          (Number(b.battleScore) || 0) - (Number(a.battleScore) || 0);
+      });
+    const target = candidates[0] || null;
+    if (!target) {
+      return [{ name: "SCGuildTransferPresidentResp", obj: { Result: 2, TargetPlayerId: selfId } }];
+    }
+    const oldPresidentId = Number(g.presidentRoleId) || selfId;
+    members.forEach(function (m) {
+      if (Number(m.roleId) === Number(target.roleId)) m.position = 1;
+      else if (Number(m.roleId) === selfId || Number(m.roleId) === oldPresidentId) m.position = 5;
+    });
+    g.lastPresidentRoleId = oldPresidentId;
+    g.presidentRoleId = Number(target.roleId);
+    g.quickReplaceAt = Date.now();
+    guildLogPush(g, s, 9, s.player.name || String(selfId), target.name || String(target.roleId));
+    persistGuildRegistry();
+    store.save();
+    return [
+      { name: "SCGuildTransferPresidentResp", obj: { Result: 0, TargetPlayerId: Number(target.roleId) || 0 } },
+      {
+        name: "SCGuildMainInfoResp",
+        obj: {
+          Result: 0,
+          GuildInfo: guildBasicObj(s),
+          MemberInfos: members.map(function (m) { return guildMemberInfoObj(s, m); }),
+          LogInfos: [],
+          LogInfosV2: guildLogListObj(g),
+          StarData: guildStarObj(s),
+          GuildHallBasicInfo: guildHallObj(s),
+          PositionCustomNames: [],
+          RegionBuildingNum: 0,
+          RemainDeclareCount: 0,
+          RemainDeclareRecoverSec: 0,
+          ComeOnCoolDownMs: 0,
+          ComeOnFreeMap: {},
+          TransferPresidentCountdownSec: 0
+        }
+      }
+    ];
+  },
+
+  CSQuickChangeGuildCoolDownOptReq: function (ctx, body) {
+    const s = store.get();
+    const opt = Number(body && body.Opt) || 0;
+    const targetGuildId = Number(body && body.TargetGuildId) || 0;
+    const now = Date.now();
+    if (!s.guildCoolDownOpts || typeof s.guildCoolDownOpts !== "object") s.guildCoolDownOpts = {};
+    s.guildCoolDownOpts[String(targetGuildId)] = { opt: opt, ts: now, day: todayKey(now) };
+    if (s.guildApply && Number(s.guildApply.guildId) === targetGuildId) {
+      s.guildApply.coolDownOpt = opt;
+      s.guildApply.coolDownOptAt = now;
+      if (opt === 2) s.guildApply.coolDownConfirmed = true;
+      if (opt === 1) s.guildApply.coolDownCanceled = true;
+    }
+    store.save();
+    const g = targetGuildId > 0 ? guildById(targetGuildId) : null;
+    const applies = g && Array.isArray(g.applies) ? g.applies : [];
+    return [
+      { name: "SCGuildCancelApplyResp", obj: { Result: 0, GuildId: targetGuildId } },
+      { name: "SCGuildApplyChangeNtf", obj: { IsListEmpty: applies.length === 0 } }
+    ];
+  },
+
+  CSQueryGvGDuelDailyRankListReq: function (ctx, body) {
+    const s = store.get();
+    const dayNumber = Number(body && body.DayNumber) || 1;
+    const entries = realRoleEntries().slice();
+    const selfId = Number(s.player.roleId) || 0;
+    if (!entries.some(function (e) { return Number(e.roleId) === selfId; })) {
+      entries.push({ roleId: selfId, state: s, name: s.player.name || "" });
+    }
+    const rows = entries.map(function (e) {
+      const st = e.state || s;
+      const score = playerCombatScore(st);
+      const gid = st.guild ? Number(st.guild.id) || 0 : 0;
+      return {
+        RoleSimple: roleSimpleStruct(st, false),
+        CurRank: 0,
+        CurScore: score,
+        GuildId: gid,
+        _roleId: Number(e.roleId) || Number(st.player.roleId) || 0
+      };
+    });
+    rows.sort(function (a, b) {
+      return (Number(b.CurScore) || 0) - (Number(a.CurScore) || 0) ||
+        (Number(a._roleId) || 0) - (Number(b._roleId) || 0);
+    });
+    rows.forEach(function (r, i) { r.CurRank = i + 1; });
+    const selfRow = rows.find(function (r) { return Number(r._roleId) === selfId; }) || rows[0];
+    rows.forEach(function (r) { delete r._roleId; });
+    if (selfRow) delete selfRow._roleId;
+    if (!s.gvGDuelDailyRank || typeof s.gvGDuelDailyRank !== "object") s.gvGDuelDailyRank = {};
+    s.gvGDuelDailyRank[String(dayNumber)] = {
+      queriedAt: Date.now(),
+      selfRank: selfRow ? selfRow.CurRank : 0,
+      count: rows.length
+    };
+    store.save();
+    return [{
+      name: "SCQueryGvGDuelDailyRankListRespV2",
+      obj: { RankList: rows, SelfRank: selfRow || null }
+    }];
+  },
+
+  CSGoToTimeLimitedTaskTargetReq: function (ctx, body) {
+    const s = store.get();
+    const slg = ensureSlg(s);
+    const taskId = Number(body && body.TaskId) || 0;
+    const rows = config.rawTable("task_tbtaskchapterlimited") || [];
+    const row = rows.find(function (r) { return Number(r && r.id) === taskId; }) || null;
+    let x = Number(slg.x) || 15;
+    let y = Number(slg.y) || 15;
+    let monRow = null;
+    if (row && Number(row.id_boss) > 0) {
+      const mons = config.rawTable("slg_res_tbslgmonster") || [];
+      monRow = mons.find(function (r) { return Number(r && r.id) === Number(row.id_boss); }) || null;
+    }
+    if (!slg.limitedNodes || typeof slg.limitedNodes !== "object") slg.limitedNodes = {};
+    const existing = taskId > 0 ? slg.limitedNodes[String(taskId)] : null;
+    if (existing && Number(existing.x) > 0 && Number(existing.y) > 0) {
+      x = Number(existing.x);
+      y = Number(existing.y);
+    } else if (taskId > 0) {
+      const size = config.slgMapSize(2);
+      const seed = taskId * 37;
+      const mapCx = Math.floor(size.width / 2);
+      const mapCy = Math.floor(size.height / 2);
+      const fallbackX = Math.max(1, Math.min(size.width - 1, (monRow && Number(monRow.x) > 0) ? Number(monRow.x) : (mapCx + (seed % 21) - 10)));
+      const fallbackY = Math.max(1, Math.min(size.height - 1, (monRow && Number(monRow.y) > 0) ? Number(monRow.y) : (mapCy + (Math.floor(seed / 21) % 21) - 10)));
+      const nodeMatch = (slg.nodes || []).find(function (n) { return monRow && Number(n.metaId) === Number(monRow.id); }) ||
+        (slg.nodes || []).find(function (n) { return Number(n.type) === 2 && monRow && Number(n.level) === Number(monRow.level); });
+      if (nodeMatch) {
+        x = Number(nodeMatch.x) || fallbackX;
+        y = Number(nodeMatch.y) || fallbackY;
+      } else {
+        x = fallbackX;
+        y = fallbackY;
+      }
+      slg.limitedNodes[String(taskId)] = {
+        taskId: taskId,
+        metaId: monRow ? Number(monRow.id) || 0 : 0,
+        monsterId: monRow ? Number(monRow.monster_id) || 0 : 0,
+        level: monRow ? Number(monRow.level) || 1 : 1,
+        x: x,
+        y: y,
+        vwid: Number(slg.worldId) || 1,
+        updatedAt: Date.now()
+      };
+    }
+    slg.lastTimeLimitedTarget = { taskId: taskId, x: x, y: y, vwid: Number(slg.worldId) || 1, ts: Date.now() };
+    store.save();
+    return [{
+      name: "SCGoToTimeLimitedTaskResp",
+      obj: { Pos: { X: x, Y: y, Vwid: Number(slg.worldId) || 1 } }
+    }];
+  },
+
+  CSTraningGroundGetOfflineRewardReq: function (ctx, body) {
+    const s = store.get();
+    const p = s.player;
+    const now = Date.now();
+    if (!s.trainingGround || typeof s.trainingGround !== "object") s.trainingGround = { lastOfflineAt: 0 };
+    const started = Number(s.trainingGround.lastOfflineAt) || Number(p.lastOffline) || now;
+    const limitMs = 12 * 3600 * 1000;
+    const offlineMs = Math.max(0, Math.min(limitMs, now - started));
+    const stageId = (s.battle && s.battle.stage) || 1001;
+    const row = config.barrierRow(stageId);
+    const rate = Math.max(60000, Number(row && row.offline_rate) || 60000);
+    const cycles = Math.floor(offlineMs / rate);
+    const baseItems = config.pairsToItems(row && row.offline_rewards);
+    const items = baseItems.map(function (it) {
+      return { ItemId: it.ItemId, ItemNum: Math.max(0, Math.floor(it.ItemNum * cycles)) };
+    }).filter(function (it) { return it.ItemNum > 0; });
+    s.trainingGround.lastOfflineAt = now;
+    s.trainingGround.lastPreview = { offlineMs: offlineMs, cycles: cycles, items: items, at: now };
+    store.save();
+    return [{
+      name: "SCTrainingGroundPreviewOfflineRewardResp",
+      obj: { OfflineTime: Math.floor(offlineMs / 1000), Items: items }
+    }];
+  },
+
+  CSBattleHookStartReq: function (ctx, body) {
+    const s = store.get();
+    const p = s.player;
+    const stageId = Number(body && body.BattleStageId) || (s.battle && s.battle.stage) || 1001;
+    const query = !!(body && body.Query);
+    const b = pveStageBattleBundle(s, stageId);
+    const reportId = "hook-" + stageId + "-" + p.roleId + "-" + Date.now();
+    const seed = Math.floor(Math.random() * 0x7fffffff) + 1;
+    s.battle = s.battle || { open: true, stage: stageId, pass: 0 };
+    s.battle.open = true;
+    s.battle.hook = {
+      roleId: Number(body && body.RoleId) || Number(p.roleId) || 0,
+      stageId: stageId,
+      query: query,
+      startedAt: Date.now()
+    };
+    s.battle.pending = { stageId: stageId, battleType: 1, reqIndex: 0, reportId: reportId, seed: seed, createdAt: Date.now(), hook: true };
+    store.save();
+    return [
+      {
+        name: "SCBattleStartResp",
+        obj: {
+          RoleId: Number(body && body.RoleId) || Number(p.roleId) || 0,
+          BattleType: 1,
+          BattleId: stageId,
+          ReqIndex: 0,
+          Query: query,
+          BattleV2: {
+            Attacker: b.attacker,
+            Defender: b.defender,
+            RandomSeed: seed,
+            ReportUniqueId: reportId,
+            MonsterGroupId: b.monsterGroupId,
+            SceneId: b.sceneId,
+            BattleRound: 0,
+            SkillPause: false,
+            SceneBuffers: []
+          }
+        }
+      },
+      {
+        name: "SCBattleStageInfoResp",
+        obj: { RoleId: p.roleId, IsOpen: true, OfflineLimit: 12 * 3600, BattleStageInfo: battleStageObj(s) }
+      }
+    ];
+  },
+
+  CSGetRpgNormalBattleStructReq: function (ctx, body) {
+    const s = store.get();
+    const selfId = Number(s.player.roleId) || 0;
+    const roleId = Number(body && body.RoleId) || selfId;
+    const entry = roleId === selfId ? { state: s } : realRoleById(roleId);
+    const st = entry && entry.state ? entry.state : s;
+    const stageId = (st.battle && st.battle.stage) || 1001;
+    const battleTypeId = Number(body && body.BattleTypeId) || 1;
+    const withSoliders = !!(body && body.WithSoliders);
+    const bundle = pveStageBattleBundle(st, stageId);
+    if (st === s) {
+      s.battle = s.battle || { open: true, stage: stageId, pass: 0 };
+      s.battle.normalStructReq = { roleId: roleId, battleTypeId: battleTypeId, withSoliders: withSoliders, ts: Date.now() };
+      store.save();
+    }
+    return [{
+      name: "SCUpdateBattleObjectResp",
+      obj: { Attacker: bundle.attacker, battleTypeId: battleTypeId, withSoliders: withSoliders }
+    }];
+  },
+
+  CSChatForbbidReportReq: function (ctx, body) {
+    const s = store.get();
+    const targetId = Number(body && body.TargetRoleId) || 0;
+    const selfId = Number(s.player.roleId) || 0;
+    if (!Array.isArray(s.chatForbbidReports)) s.chatForbbidReports = [];
+    const now = Date.now();
+    const valid = targetId > 0 && targetId !== selfId;
+    if (valid && !s.chatForbbidReports.some(function (r) {
+      return Number(r.targetRoleId) === targetId && now - (Number(r.ts) || 0) < 60000;
+    })) {
+      s.chatForbbidReports.push({ targetRoleId: targetId, ts: now });
+      if (s.chatForbbidReports.length > 100) s.chatForbbidReports = s.chatForbbidReports.slice(-100);
+      bumpCounter(s, "chatForbbidReports", 1);
+    }
+    s.chatForbbidReportAt = now;
+    store.save();
+    return [{ name: "SCError", obj: { ErrCode: valid ? 0 : 1, ErrMessage: valid ? "" : "invalid target", DebugMessage: "" } }];
   }
 };
 
@@ -17156,7 +18746,35 @@ const explicitResponseNames = {
   CSMailNxQueryFavorites: "SCMailNxFavoritesResp",
   CSGetRechargeCounter: "SCRechargeCounter",
   CSGuildMobilizeTaskOpReq: "SCGuildMobilizeTaskSlotNtf",
-  CSGVGDouFa3V3DeleteRevengeReq: "SCGVGDouFa3V3GetRevengeListResp"
+  CSGVGDouFa3V3DeleteRevengeReq: "SCGVGDouFa3V3GetRevengeListResp",
+  // 仙门互助无独立回包的显式映射
+  CSGuildHelpPublishReq: "SCGuildGetMutualAidListResp",
+  CSGuildHelpOthersReq: "SCGuildHelpOtherReduceTimeResp",
+  CSGuildHelpProgressRewardReq: "SCGuildHelpOtherReduceTimeResp",
+  // 高优先 [N] 无响应映射协议：补齐与客户端可识别的 SC 回包映射
+  CSGetCounterInfoReq: "SCCounterInfo",
+  CSClearRedDot: "SCRedDotNofity",
+  CSQueryMarqueeInfoReq: "SCNotifyMarqueeMsg",
+  CSCityInfo: "SCQueryGvgRoleCityInfoResp",
+  CSArmyFormSet: "SCSArmyFormSet",
+  CSShieldChangeQuery: "SCShieldChangeSum",
+  CSShieldChangeDel: "SCShieldChangeSum",
+  CSChangeViewVwid: "SCNtfWorldInfo",
+  CSRoleChangeWorld: "SCRoleChangeWorldSuccess",
+  CSSLGArrmyAttack: "SCSLGQueryCanAttackArmy",
+  CSMarkRadarTaskHelpRead: "SCQueryRadarInfo",
+  CSGuildShieldTaskQueryReq: "SCGuildShieldTaskInfo",
+  CSGuildShieldTaskReward: "SCGuildShieldTaskInfo",
+  CSQueryGuildBFMainInfoReq: "SCGuildBFMainInfoNtf",
+  CSGetGuildRepairRankListReq: "SCGetGuildRepaireRankListResp",
+  CSQuickReplacePresidentReq: "SCGuildTransferPresidentResp",
+  CSQuickChangeGuildCoolDownOptReq: "SCGuildCancelApplyResp",
+  CSQueryGvGDuelDailyRankListReq: "SCQueryGvGDuelDailyRankListRespV2",
+  CSGoToTimeLimitedTaskTargetReq: "SCGoToTimeLimitedTaskResp",
+  CSTraningGroundGetOfflineRewardReq: "SCTrainingGroundPreviewOfflineRewardResp",
+  CSBattleHookStartReq: "SCBattleStartResp",
+  CSGetRpgNormalBattleStructReq: "SCUpdateBattleObjectResp",
+  CSChatForbbidReportReq: "SCError"
 };
 
 // 核心养成 / 主线后段子系统（主角/弟子成长、天赋神通天书法宝、丹房、渡劫、

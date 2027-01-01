@@ -4,6 +4,18 @@
 module.exports = function createBossHandlers(api, C) {
   const store = C.store;
   const num = C.num;
+  const SWEEP_STAMINA_ITEM_ID = 15;
+  const SWEEP_STAMINA_COST = 5;
+  const SWEEP_DAILY_LIMIT = 3;
+
+  function rangeMet(range, value) {
+    if (!Array.isArray(range) || !range.length) return false;
+    const min = num(range[0]);
+    const max = range.length > 1 ? num(range[1]) : -1;
+    if (value < min) return false;
+    if (max > 0 && value > max) return false;
+    return true;
+  }
 
   function bossCfgRow(idx) {
     const rows = C.table("slg_boss_tbslgboss");
@@ -97,11 +109,89 @@ module.exports = function createBossHandlers(api, C) {
         posY: 30,
         guildRewardRecord: 0,
         playerRewardRecords: [],
-        lastUpdateMs: now
+        lastUpdateMs: now,
+        isInBattle: false,
+        battleStartMs: 0,
+        maxSoldierCount: 1000,
+        currSoldierCount: 1000,
+        armyId: 0,
+        recallCount: 0,
+        lastRecallAt: 0
       };
     });
     if (!Array.isArray(st.playerRewardRecords)) st.playerRewardRecords = [];
+    if (!(num(st.maxSoldierCount) > 0)) st.maxSoldierCount = 1000;
+    if (!(num(st.currSoldierCount) >= 0)) st.currSoldierCount = num(st.maxSoldierCount, 1000);
     return st;
+  }
+
+  function gveAttackerInfos(s, st) {
+    const list = [];
+    const seen = new Set();
+    function addFrom(x, xst) {
+      const rid = num(x && x.player && x.player.roleId);
+      if (!(rid > 0) || seen.has(rid)) return;
+      seen.add(rid);
+      const maxSol = Math.max(1, num(xst.maxSoldierCount, 1000));
+      list.push({
+        RoleId: rid,
+        ArmyId: num(xst.armyId) || rid,
+        RoleName: (x.player && x.player.name) || "道友",
+        ArmyCombatScore: Math.max(1, Math.round(typeof api.playerCombatScore === "function" ? api.playerCombatScore(x) : 1)),
+        IsInBattle: !!xst.isInBattle,
+        BattleStartTimeMillis: num(xst.battleStartMs),
+        MaxSoldierCount: maxSol,
+        CurrSoldierCount: Math.max(0, Math.min(maxSol, num(xst.currSoldierCount, maxSol))),
+        HeadIcon: String((x.player && x.player.icon) || ""),
+        ProfessionId: num(x.player && x.player.professionId, 1)
+      });
+    }
+    addFrom(s, st);
+    if (s && s.guild && num(s.guild.id) > 0) {
+      C.allStates(30).forEach(function (other) {
+        if (other === s) return;
+        if (!other.guild || num(other.guild.id) !== num(s.guild.id)) return;
+        if (other.pve && other.pve.gveBoss && typeof other.pve.gveBoss === "object") {
+          addFrom(other, other.pve.gveBoss);
+        }
+      });
+    }
+    return list.slice(0, 20);
+  }
+
+  function gveDamageInfo(s, st) {
+    let personal = num(st.totalDamage);
+    let alliance = personal;
+    const gb = s && s.gvgBoss;
+    if (gb && typeof gb === "object") {
+      let recDamage = 0;
+      if (Array.isArray(gb.records)) {
+        gb.records.forEach(function (r) {
+          if (num(r && r.roleId) === num(s.player && s.player.roleId)) recDamage += num(r && r.damage);
+        });
+      }
+      personal = Math.max(personal, recDamage, num(gb.totalDamage));
+    }
+    alliance = personal;
+    if (s && s.guild && num(s.guild.id) > 0) {
+      C.allStates(30).forEach(function (other) {
+        if (other === s) return;
+        if (!other.guild || num(other.guild.id) !== num(s.guild.id)) return;
+        let otherDmg = 0;
+        if (other.pve && other.pve.gveBoss) otherDmg = num(other.pve.gveBoss.totalDamage);
+        if (other.gvgBoss) {
+          let otherRec = 0;
+          if (Array.isArray(other.gvgBoss.records)) {
+            other.gvgBoss.records.forEach(function (r) {
+              if (num(r && r.roleId) === num(other.player && other.player.roleId)) otherRec += num(r && r.damage);
+            });
+          }
+          otherDmg = Math.max(otherDmg, otherRec, num(other.gvgBoss.totalDamage));
+        }
+        alliance += otherDmg;
+      });
+    }
+    return { personal: personal, alliance: alliance };
   }
 
   function gveRankRows(r, cnt) {
@@ -218,21 +308,44 @@ module.exports = function createBossHandlers(api, C) {
       CSMonsterBossSweepReq: function (ctx, body) {
         const s = store.get();
         const b = body || {};
+        const roleId = num(s.player.roleId);
+        const reqRoleId = num(b.RoleId);
         const rows = C.table("slg_boss_tbslgbossreward");
-        const idx = Math.max(0, (num(b.BattleLvlId) || 1) - 1) % Math.max(1, rows.length);
-        const row = rows[idx] || null;
+        const lvlId = num(b.BattleLvlId);
+        const out = [];
+        if ((reqRoleId > 0 && reqRoleId !== roleId) || !(lvlId > 0) || !rows.length || lvlId > rows.length) {
+          return [{ name: "SCMonsterBossSweepResp", obj: { RoleId: roleId, Items: [] } }];
+        }
+        const st = C.stateFor(s, "monsterBossSweep", function () {
+          return { dayKey: C.dayKey(), count: 0, sweptLevels: {} };
+        });
+        if (!st.sweptLevels || typeof st.sweptLevels !== "object") st.sweptLevels = {};
+        const today = C.dayKey();
+        if (st.dayKey !== today) {
+          st.dayKey = today;
+          st.count = 0;
+          st.sweptLevels = {};
+        }
+        if (num(st.count) >= SWEEP_DAILY_LIMIT || st.sweptLevels[String(lvlId)]) {
+          return [{ name: "SCMonsterBossSweepResp", obj: { RoleId: roleId, Items: [] } }];
+        }
+        if (!C.consumeItem(s, SWEEP_STAMINA_ITEM_ID, SWEEP_STAMINA_COST)) {
+          return [{ name: "SCMonsterBossSweepResp", obj: { RoleId: roleId, Items: [] } }];
+        }
+        const row = rows[lvlId - 1] || null;
         let rewards = [];
         if (row) {
           rewards = C.pairsToItems(row.reward || row.reward_list || []);
         }
         if (!rewards.length) rewards = [{ ItemId: 3, ItemNum: 500 }, { ItemId: 4, ItemNum: 100 }];
-        const out = [];
         const items = C.grantItems(s, rewards);
+        st.count = num(st.count) + 1;
+        st.sweptLevels[String(lvlId)] = true;
         if (items.length) C.pushItems(s, out);
         C.save(s);
         out.unshift({
           name: "SCMonsterBossSweepResp",
-          obj: { RoleId: num(b.RoleId) || num(s.player.roleId), Items: items }
+          obj: { RoleId: roleId, Items: items }
         });
         return out;
       },
@@ -249,7 +362,7 @@ module.exports = function createBossHandlers(api, C) {
             Postion: { X: num(st.posX, 30), Y: num(st.posY, 30), Vwid: num(s.player.roleId) },
             nextTimeInterval: num(st.expectedInterval, 3600),
             RemainAttackCount: num(st.remainAttackCount),
-            CanJoin: true
+            CanJoin: num(st.remainAttackCount) > 0 && num(st.status, 1) === 1
           }
         }];
       },
@@ -293,19 +406,26 @@ module.exports = function createBossHandlers(api, C) {
         const b = body || {};
         const ids = Array.isArray(b.RewardIdList) ? b.RewardIdList.map(num).filter(function (n) { return n > 0; }) : [];
         const rows = C.table("gvg_alliance_boss_tbguildbossrank");
-        const rewards = [];
+        const dmg = gveDamageInfo(s, st);
         const grant = [];
         const list = ids.length ? ids : [num(rows[0] && rows[0].id) || 10001];
+        let claimedAny = false;
         list.forEach(function (rid) {
           if (st.playerRewardRecords.indexOf(rid) >= 0) return;
-          const row = rows.find(function (r) { return num(r.id) === rid; }) || rows[(rid - 1) % Math.max(1, rows.length)];
-          let prefix = row ? C.pairsToItems(row.single_damage_reward || row.alliance_damage_reward || []) : [];
-          if (!prefix.length) prefix = [{ ItemId: 3, ItemNum: 1000 }, { ItemId: 30, ItemNum: 100 }];
-          C.grantItems(s, prefix).forEach(function (it) { grant.push(it); });
+          const row = rows.find(function (r) { return num(r.id) === rid; }) || null;
+          if (!row) return;
+          const singleOk = rangeMet(row.single_damage, dmg.personal);
+          const allianceOk = rangeMet(row.alliance_damage, dmg.alliance);
+          if (!singleOk && !allianceOk) return;
+          const items = [];
+          if (singleOk) C.pairsToItems(row.single_damage_reward).forEach(function (it) { items.push(it); });
+          if (allianceOk) C.pairsToItems(row.alliance_damage_reward).forEach(function (it) { items.push(it); });
+          if (!items.length) return;
+          C.grantItems(s, items).forEach(function (it) { grant.push(it); });
           st.playerRewardRecords.push(rid);
-          rewards.push(rid);
+          claimedAny = true;
         });
-        st.guildRewardRecord = 1;
+        if (claimedAny) st.guildRewardRecord = 1;
         const out = [];
         if (grant.length) C.pushItems(s, out);
         C.save(s);
@@ -337,7 +457,7 @@ module.exports = function createBossHandlers(api, C) {
             Result: 1,
             Position: { X: num(st.posX, 30), Y: num(st.posY, 30), Vwid: num(s.player.roleId) },
             BossNodeDetailInfo: {
-              AttackerInfos: [],
+              AttackerInfos: gveAttackerInfos(s, st),
               LastUpdateTimeMillies: num(st.lastUpdateMs, C.now()),
               BossId: num(st.bossId, 10101)
             }
@@ -346,10 +466,25 @@ module.exports = function createBossHandlers(api, C) {
       },
 
       CSSlgFetchGveBossNodeInfoReq: function () {
-        return [{ name: "SCSlgFetchGveBossNodeInfoResp", obj: { AttackerInfos: [] } }];
+        const s = store.get();
+        const st = gveState(s);
+        return [{
+          name: "SCSlgFetchGveBossNodeInfoResp",
+          obj: { AttackerInfos: gveAttackerInfos(s, st) }
+        }];
       },
 
       CSSlgGveBossRecallAllReq: function () {
+        const s = store.get();
+        const st = gveState(s);
+        const now = C.now();
+        st.isInBattle = false;
+        st.battleStartMs = 0;
+        st.currSoldierCount = num(st.maxSoldierCount, 1000);
+        st.recallCount = num(st.recallCount) + 1;
+        st.lastRecallAt = now;
+        st.lastUpdateMs = now;
+        C.save(s);
         return [{ name: "SCSlgGveBossRecallAllResp", obj: {} }];
       }
     },

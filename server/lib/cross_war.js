@@ -35,6 +35,29 @@ function createCrossWar(api, C) {
   // =====================================================================
   const BF_MATCH_TIMEOUT_MS = 60 * 1000;
   const BF_MATCH_DURATION_MS = 30 * 1000;
+  const AUTO_SOLDIER_COOLDOWN_MS = 60 * 1000;
+
+  function tempGroup(gid) {
+    const id = C.num(gid, 1) || 1;
+    return {
+      groupId: id, phase: 1, phaseEndMs: C.nowMs() + 3600 * 1000,
+      signups: {}, matches: [], logs: [], buildings: {}, autoSoldiers: {},
+      autoSoldiersLastMs: {}, streaks: {}, nextMatchId: 0
+    };
+  }
+
+  function peekGroup(gid) {
+    const w = warWorld();
+    const key = String(C.num(gid, 1) || 1);
+    return w.battlefield.groups[key] || null;
+  }
+
+  function buildingLocation(row) {
+    if (!row || typeof row !== "object") return null;
+    if (Array.isArray(row.location) && row.location.length >= 2) return row.location;
+    if (Array.isArray(row.coordinate) && row.coordinate.length >= 2) return row.coordinate;
+    return null;
+  }
 
   function ensureGroup(groupId) {
     const w = warWorld();
@@ -44,7 +67,7 @@ function createCrossWar(api, C) {
       w.battlefield.groups[key] = {
         groupId: gid, phase: 1, phaseEndMs: C.nowMs() + 3600 * 1000,
         signups: {}, matches: [], logs: [], buildings: {}, autoSoldiers: {},
-        streaks: {}, nextMatchId: 0
+        autoSoldiersLastMs: {}, streaks: {}, nextMatchId: 0
       };
     }
     const g = w.battlefield.groups[key];
@@ -54,6 +77,7 @@ function createCrossWar(api, C) {
     if (!Array.isArray(g.logs)) g.logs = [];
     if (!g.buildings || typeof g.buildings !== "object") g.buildings = {};
     if (!g.autoSoldiers || typeof g.autoSoldiers !== "object") g.autoSoldiers = {};
+    if (!g.autoSoldiersLastMs || typeof g.autoSoldiersLastMs !== "object") g.autoSoldiersLastMs = {};
     if (!g.streaks || typeof g.streaks !== "object") g.streaks = {};
     if (!Number.isFinite(Number(g.phaseEndMs)) || C.num(g.phaseEndMs) <= C.nowMs()) {
       g.phaseEndMs = C.nowMs() + 3600 * 1000;
@@ -232,7 +256,7 @@ function createCrossWar(api, C) {
   }
 
   function bfFinalizeMatch(g, m) {
-    if (m.status === 2) return;
+    if (m.status === 2) return false;
     if (!m.rightRoleId) bfEnsureBotOpponent(m);
     if (!m.frames || !m.frames.length) bfBuildFrames(m);
     m.status = 2;
@@ -250,18 +274,25 @@ function createCrossWar(api, C) {
       rightSn.streak = C.num(rightSn.streak) + (m.winnerRoleId === rightSn.roleId ? 1 : 0);
       rightSn.matched = false;
     }
-    if (winnerSn && winnerSn.guildId) {
-      const key = String(winnerSn.guildId);
+    if (winnerSn && C.num(winnerSn.guildId) > 0) {
+      const key = String(C.num(winnerSn.guildId));
       g.streaks[key] = C.num(g.streaks[key]) + 1;
     }
     bfAddLog(g, 4, ["战斗结束", winnerSn ? winnerSn.roleName : "胜者", "积分" + Math.max(m.leftScore, m.rightScore)], C.nowMs());
+    return true;
   }
 
   function advanceGroup(g, now) {
+    let changed = false;
     // 1) 超时未匹配到对手，用镜像补位，保证单人也能完成匹配；
     g.matches.forEach(function (m) {
-      if (m.status === 0 && now >= C.num(m.endMs)) bfEnsureBotOpponent(m);
-      if (m.status === 1 && now >= C.num(m.endMs)) bfFinalizeMatch(g, m);
+      if (m.status === 0 && now >= C.num(m.endMs)) {
+        bfEnsureBotOpponent(m);
+        changed = true;
+      }
+      if (m.status === 1 && now >= C.num(m.endMs)) {
+        if (bfFinalizeMatch(g, m)) changed = true;
+      }
     });
     // 2) 让等待中的真实玩家里能配对的进入同一场战斗
     const waiting = Object.keys(g.signups).map(function (k) { return g.signups[k]; }).filter(function (sn) {
@@ -304,6 +335,7 @@ function createCrossWar(api, C) {
       }
       a.matched = true;
       b.matched = true;
+      changed = true;
     }
     // 3) 单个等待玩家：优先补位到别人已开启的匹配队列，其次自己开一间
     waiting.forEach(function (sn) {
@@ -323,27 +355,35 @@ function createCrossWar(api, C) {
         bfBuildFrames(openOther);
         const leftSn = g.signups[String(openOther.leftRoleId)];
         bfAddLog(g, 3, ["跨服匹配成功", leftSn ? leftSn.roleName : "", sn.roleName], now);
+        changed = true;
         return;
       }
       const ownOpen = g.matches.find(function (m) { return m.status === 0 && C.num(m.leftRoleId) === sn.roleId && !C.num(m.rightRoleId); });
       if (ownOpen) return;
       sn.matched = true;
       bfCreateMatch(g, sn, null);
+      changed = true;
     });
+    return changed;
   }
 
   function advanceAllBattlefields(now) {
     const w = warWorld();
+    let changed = false;
     [1, 2, 3].forEach(function (gid) {
       const key = String(gid);
       if (!w.battlefield.groups[key]) return;
-      advanceGroup(w.battlefield.groups[key], now);
+      if (advanceGroup(w.battlefield.groups[key], now)) changed = true;
     });
+    if (changed) C.saveWorld();
+    return changed;
   }
 
   function bfRecordsFor(g, roleId) {
+    const rid = C.num(roleId);
+    if (!(rid > 0)) return [];
     const list = g.matches.filter(function (m) {
-      return m.status >= 1 || C.num(m.leftRoleId) === C.num(roleId);
+      return C.num(m.leftRoleId) === rid || C.num(m.rightRoleId) === rid;
     }).slice().sort(function (a, b) { return C.num(b.startMs) - C.num(a.startMs); });
     return list.map(function (m) { return bfRecordFromMatch(g, m, roleId); });
   }
@@ -533,15 +573,11 @@ function createCrossWar(api, C) {
   }
 
   function bossAttackers(serverId) {
-    const totals = C.serverTotals();
-    const info = totals.byServer[C.num(serverId, 1) || 1] || {};
     const map = {};
-    if (info.topRole && info.topRole.state) {
-      map[String(info.topRole.roleId)] = info.topRole;
-    }
+    const sid = C.num(serverId, 1) || 1;
     C.realRoles().forEach(function (r) {
       const st = r.state || {};
-      if (C.num(st.player && st.player.serverId, 1) !== (C.num(serverId, 1) || 1)) return;
+      if (C.num(st.player && st.player.serverId, 1) !== sid) return;
       const slg = st.slg || {};
       if (Array.isArray(slg.armies) && slg.armies.length) map[String(r.roleId)] = r;
     });
@@ -576,61 +612,63 @@ function createCrossWar(api, C) {
       if (elapsed >= 1000) {
         boss.evilLayerInfo.LastReduceEvilTimeMs = now;
       }
-      if (boss.alive && elapsed >= 1000) {
+      // Boss 血量只能由真实参战玩家（已派出军队）扣减；无人攻打时不掉血、不自造伤害帧
+      if (boss.alive && elapsed >= 1000 && attackers.length > 0) {
         const seconds = Math.floor(elapsed / 1000);
         let perSec = 0;
         attackers.forEach(function (r) {
           perSec += Math.min(20000, Math.max(200, Math.floor(C.num(r.combat, 1) * 0.05)));
         });
-        if (!(perSec > 0)) perSec = 500;
-        const damage = Math.max(1, perSec * seconds);
-        const before = C.num(boss.currentHp);
-        const after = Math.max(0, before - damage);
-        boss.currentHp = after;
-        boss.totalSoldierLoss = C.num(boss.totalSoldierLoss) + Math.max(1, Math.floor(damage / 200));
-        const pct = Math.round((after / Math.max(1, boss.maxHp)) * 100);
-        const newPhase = pct > 66 ? 1 : (pct > 33 ? 2 : 3);
-        if (newPhase !== C.num(boss.phaseId)) {
-          boss.phaseId = newPhase;
+        if (perSec > 0) {
+          const damage = Math.max(1, perSec * seconds);
+          const before = C.num(boss.currentHp);
+          const after = Math.max(0, before - damage);
+          boss.currentHp = after;
+          boss.totalSoldierLoss = C.num(boss.totalSoldierLoss) + Math.max(1, Math.floor(damage / 200));
+          const pct = Math.round((after / Math.max(1, boss.maxHp)) * 100);
+          const newPhase = pct > 66 ? 1 : (pct > 33 ? 2 : 3);
+          if (newPhase !== C.num(boss.phaseId)) {
+            boss.phaseId = newPhase;
+            changed = true;
+          }
+          const actor = attackers[0] || null;
+          const actorId = actor ? C.num(actor.roleId) : 0;
+          const actorName = actor ? (actor.name || (actor.state && actor.state.player && actor.state.player.name) || "道友") : "";
+          if (actorId) {
+            const p = boss.participants[String(actorId)] || { roleId: actorId, name: actorName, damage: 0, lastHitMs: 0 };
+            p.damage = C.num(p.damage) + damage;
+            p.lastHitMs = now;
+            boss.participants[String(actorId)] = p;
+            boss.lastHitRoleId = actorId;
+            boss.lastHitName = actorName;
+          }
+          const frame = {
+            timeMs: now,
+            damage: damage,
+            hpLeft: after,
+            hpPercent: pct,
+            phaseId: C.num(boss.phaseId),
+            actorRoleId: actorId
+          };
+          boss.frames.push(frame);
+          if (boss.frames.length > 50) boss.frames = boss.frames.slice(-50);
+          w.throneBoss.frames.push(frame);
+          if (w.throneBoss.frames.length > 100) w.throneBoss.frames = w.throneBoss.frames.slice(-100);
+          if (after <= 0 && boss.alive) {
+            boss.alive = false;
+            boss.battleEndMs = now;
+            w.throneBoss.history.push({
+              serverId: sid,
+              metaId: boss.metaId,
+              killedMs: now,
+              lastHitRoleId: actorId,
+              lastHitName: actorName,
+              totalDamage: boss.maxHp
+            });
+            if (w.throneBoss.history.length > 50) w.throneBoss.history = w.throneBoss.history.slice(-50);
+          }
           changed = true;
         }
-        const actor = attackers[0] || null;
-        const actorId = actor ? C.num(actor.roleId) : 0;
-        const actorName = actor ? (actor.name || (actor.state && actor.state.player && actor.state.player.name) || "道友") : "";
-        if (actorId) {
-          const p = boss.participants[String(actorId)] || { roleId: actorId, name: actorName, damage: 0, lastHitMs: 0 };
-          p.damage = C.num(p.damage) + damage;
-          p.lastHitMs = now;
-          boss.participants[String(actorId)] = p;
-          boss.lastHitRoleId = actorId;
-          boss.lastHitName = actorName;
-        }
-        const frame = {
-          timeMs: now,
-          damage: damage,
-          hpLeft: after,
-          hpPercent: pct,
-          phaseId: C.num(boss.phaseId),
-          actorRoleId: actorId
-        };
-        boss.frames.push(frame);
-        if (boss.frames.length > 50) boss.frames = boss.frames.slice(-50);
-        w.throneBoss.frames.push(frame);
-        if (w.throneBoss.frames.length > 100) w.throneBoss.frames = w.throneBoss.frames.slice(-100);
-        if (after <= 0 && boss.alive) {
-          boss.alive = false;
-          boss.battleEndMs = now;
-          w.throneBoss.history.push({
-            serverId: sid,
-            metaId: boss.metaId,
-            killedMs: now,
-            lastHitRoleId: actorId,
-            lastHitName: actorName,
-            totalDamage: boss.maxHp
-          });
-          if (w.throneBoss.history.length > 50) w.throneBoss.history = w.throneBoss.history.slice(-50);
-        }
-        changed = true;
       }
       boss.lastUpdateMs = now;
     });
@@ -671,78 +709,87 @@ function createCrossWar(api, C) {
     };
   }
 
-  function ensureEvilDefendNode(nodeId, s) {
+  function buildEvilDefendNode(nodeId, s) {
     const w = warWorld();
     const id = C.num(nodeId) || (880501 + C.serverIdOf(s));
     const key = String(id);
-    const cfg = bossConfigRows();
-    let node = w.throneBoss.evilDefends[key];
-    if (!node || typeof node !== "object") {
-      const positions = String((cfg[0] && cfg[0].isolated_debuff) || "").split(";");
-      const tentaclePos = String(C.table("slg_mapgameplay_s0_tbmgs0constant")[0] && C.table("slg_mapgameplay_s0_tbmgs0constant")[0].tentacle_position || "10;10|24;10|24;24|10;24")
-        .split("|").map(function (p) { return p.split(";").map(C.num); });
-      const idx = Math.abs(id) % Math.max(1, tentaclePos.length);
-      const pos = tentaclePos[idx] || [12, 12];
-      node = {
-        nodeId: id,
-        serverId: C.serverIdOf(s),
-        posX: C.num(pos[0], 12),
-        posY: C.num(pos[1], 12),
-        nodeType: 43,
-        garrisonRoleIds: [],
-        updateMs: C.nowMs()
-      };
-      w.throneBoss.evilDefends[key] = node;
+    const existing = w.throneBoss.evilDefends[key];
+    if (existing && typeof existing === "object") {
+      if (!Array.isArray(existing.garrisonRoleIds)) existing.garrisonRoleIds = [];
+      return existing;
     }
-    if (!Array.isArray(node.garrisonRoleIds)) node.garrisonRoleIds = [];
-    return node;
+    const tentaclePos = String(C.table("slg_mapgameplay_s0_tbmgs0constant")[0] && C.table("slg_mapgameplay_s0_tbmgs0constant")[0].tentacle_position || "10;10|24;10|24;24|10;24")
+      .split("|").map(function (p) { return p.split(";").map(C.num); });
+    const idx = Math.abs(id) % Math.max(1, tentaclePos.length);
+    const pos = tentaclePos[idx] || [12, 12];
+    return {
+      nodeId: id,
+      serverId: C.serverIdOf(s),
+      posX: C.num(pos[0], 12),
+      posY: C.num(pos[1], 12),
+      nodeType: 43,
+      garrisonRoleIds: [],
+      updateMs: C.nowMs()
+    };
   }
 
-  function ensureCapturePointNode(nodeId, s) {
+  function buildCapturePointNode(nodeId, s) {
     const w = warWorld();
     const id = C.num(nodeId) || 980001;
     const key = String(id);
-    let node = w.throneBoss.capturePoints[key];
-    if (!node || typeof node !== "object") {
-      const row = C.table("gvg_gvg_building_tbgvgbuilding").find(function (r) {
-        return C.num(r.id) === id;
-      }) || null;
-      node = {
-        nodeId: id,
-        serverId: C.serverIdOf(s),
-        posX: 100 + (Math.abs(id) % 60),
-        posY: 100 + (Math.abs(id) % 37),
-        nodeType: 35,
-        guildId: s.guild ? C.num(s.guild.id) : 0,
-        guildName: s.guild ? (s.guild.name || "") : "",
-        guildSimpleName: s.guild ? (s.guild.simpleName || String(s.guild.name || "").slice(0, 2)) : "",
-        garrisonRoleIds: [],
-        updateMs: C.nowMs()
-      };
-      if (row && Array.isArray(row.coordinate)) {
-        node.posX = C.num(row.coordinate[0], node.posX);
-        node.posY = C.num(row.coordinate[1], node.posY);
-      }
-      w.throneBoss.capturePoints[key] = node;
+    const existing = w.throneBoss.capturePoints[key];
+    if (existing && typeof existing === "object") {
+      if (!Array.isArray(existing.garrisonRoleIds)) existing.garrisonRoleIds = [];
+      return existing;
     }
-    if (!Array.isArray(node.garrisonRoleIds)) node.garrisonRoleIds = [];
-    return node;
+    const row = C.table("gvg_gvg_building_tbgvgbuilding").find(function (r) {
+      return C.num(r.id) === id;
+    }) || null;
+    const loc = buildingLocation(row);
+    return {
+      nodeId: id,
+      serverId: C.serverIdOf(s),
+      posX: loc ? C.num(loc[0], 100 + (Math.abs(id) % 60)) : (100 + (Math.abs(id) % 60)),
+      posY: loc ? C.num(loc[1], 100 + (Math.abs(id) % 37)) : (100 + (Math.abs(id) % 37)),
+      nodeType: 35,
+      guildId: 0,
+      guildName: "",
+      guildSimpleName: "",
+      garrisonRoleIds: [],
+      updateMs: C.nowMs()
+    };
   }
 
   function roleIdsForGarrison(node, s, preferGuild) {
     const ids = [];
-    const add = function (rid) { const n = C.num(rid); if (n && ids.indexOf(n) < 0) ids.push(n); };
-    (node.garrisonRoleIds || []).forEach(add);
-    add(C.roleIdOf(s));
-    const guildId = preferGuild ? C.num(node.guildId) : 0;
-    C.realRoles().forEach(function (r) {
-      if (ids.length >= 12) return;
-      if (guildId > 0 && C.num(r.guildId) !== guildId) return;
-      if (guildId <= 0 && C.num(r.serverId, 1) !== C.num(node.serverId, 1)) return;
-      add(r.roleId);
+    if (!node || !Array.isArray(node.garrisonRoleIds)) return ids;
+    node.garrisonRoleIds.forEach(function (rid) {
+      const n = C.num(rid);
+      if (n > 0 && ids.indexOf(n) < 0 && ids.length < 12) ids.push(n);
     });
-    node.garrisonRoleIds = ids.slice(0, 12);
-    return node.garrisonRoleIds;
+    return ids;
+  }
+
+  function successCountForRole(s) {
+    const rid = C.roleIdOf(s);
+    const guildId = s.guild ? C.num(s.guild.id) : 0;
+    const w = warWorld();
+    let best = 0;
+    [1, 2, 3].forEach(function (gid) {
+      const g = w.battlefield.groups[String(gid)];
+      if (!g) return;
+      const sn = g.signups && g.signups[String(rid)];
+      if (sn) best = Math.max(best, C.num(sn.streak));
+      if (guildId > 0 && g.streaks) best = Math.max(best, C.num(g.streaks[String(guildId)]));
+      if (Array.isArray(g.matches)) {
+        let wins = 0;
+        g.matches.forEach(function (m) {
+          if (C.num(m.status) === 2 && C.num(m.winnerRoleId) === rid) wins++;
+        });
+        best = Math.max(best, wins);
+      }
+    });
+    return best;
   }
 
   // =====================================================================
@@ -773,12 +820,10 @@ function createCrossWar(api, C) {
       const now = C.nowMs();
       advanceThroneBoss(now);
       const w = warWorld();
-      if (!w.throneBoss.hdBossDefends || typeof w.throneBoss.hdBossDefends !== "object") {
-        w.throneBoss.hdBossDefends = {};
-      }
+      const hdMap = (w.throneBoss.hdBossDefends && typeof w.throneBoss.hdBossDefends === "object") ? w.throneBoss.hdBossDefends : {};
       const id = C.num(body && body.NodeId) || (880601 + C.serverIdOf(s));
       const key = String(id);
-      let node = w.throneBoss.hdBossDefends[key];
+      let node = hdMap[key];
       if (!node || typeof node !== "object") {
         const constRow = C.table("slg_mapgameplay_s0_tbmgs0constant")[0] || {};
         const positions = String(constRow.final_boss_battle_position || "12;12|22;12|22;22|12;22")
@@ -794,15 +839,10 @@ function createCrossWar(api, C) {
           garrisonRoleIds: [],
           updateMs: now
         };
-        w.throneBoss.hdBossDefends[key] = node;
       }
-      if (!Array.isArray(node.garrisonRoleIds)) node.garrisonRoleIds = [];
       const roleIds = roleIdsForGarrison(node, s, false);
       const armies = armyEntriesForRoles(roleIds, node.posX, node.posY);
       const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
-      if (!players.length) players.push(C.roleSimple(s));
-      node.updateMs = now;
-      C.saveWorld();
       return [C.buildResponse("SCQueryHdBossDefenderDetailResp", {
         NodeId: node.nodeId,
         PosX: node.posX,
@@ -817,13 +857,10 @@ function createCrossWar(api, C) {
       const s = store.get();
       const now = C.nowMs();
       advanceThroneBoss(now);
-      const node = ensureEvilDefendNode(C.num(body && body.NodeId), s);
+      const node = buildEvilDefendNode(C.num(body && body.NodeId), s);
       const roleIds = roleIdsForGarrison(node, s, false);
       const armies = armyEntriesForRoles(roleIds, node.posX, node.posY);
       const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
-      if (!players.length) players.push(C.roleSimple(s));
-      node.updateMs = now;
-      C.saveWorld();
       return [C.buildResponse("SCQueryThroneBossEvilDefendDetailResp", {
         NodeId: node.nodeId,
         PosX: node.posX,
@@ -836,14 +873,10 @@ function createCrossWar(api, C) {
 
     CSQueryCapturePointGarrisonDetailReq: function (ctx, body) {
       const s = store.get();
-      const now = C.nowMs();
-      const node = ensureCapturePointNode(C.num(body && body.NodeId), s);
+      const node = buildCapturePointNode(C.num(body && body.NodeId), s);
       const roleIds = roleIdsForGarrison(node, s, true);
       const armies = armyEntriesForRoles(roleIds, node.posX, node.posY);
       const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
-      if (!players.length) players.push(C.roleSimple(s));
-      node.updateMs = now;
-      C.saveWorld();
       return [C.buildResponse("SCQueryCapturePointGarrisonDetailResp", {
         NodeId: node.nodeId,
         PosX: node.posX,
@@ -860,11 +893,15 @@ function createCrossWar(api, C) {
     CSFetchGvGBubbleInfoReq: function (ctx, body) {
       const s = store.get();
       advanceThroneBoss(C.nowMs());
-      const aliveLines = [1, 2].filter(function (sid) { return ensureBoss(sid).alive; }).length;
+      const tb = warWorld().throneBoss;
+      const aliveLines = [1, 2].filter(function (sid) {
+        const b = tb.bosses[String(sid)];
+        return b ? !!b.alive : true;
+      }).length;
       const mingxiao = [1, 2].map(function (sid) {
         const roles = C.realRoles().filter(function (r) { return C.num(r.serverId, 1) === sid; });
-        const defendNodes = Object.keys(warWorld().throneBoss.evilDefends).filter(function (k) {
-          return C.num(warWorld().throneBoss.evilDefends[k].serverId, 1) === sid;
+        const defendNodes = Object.keys(tb.evilDefends).filter(function (k) {
+          return C.num(tb.evilDefends[k].serverId, 1) === sid;
         }).length;
         return { RegionId: sid, TotalDefendCount: Math.max(1, roles.length + defendNodes) };
       });
@@ -879,8 +916,8 @@ function createCrossWar(api, C) {
       const s = store.get();
       const gid = C.num(body && body.GroupId, 1) || 1;
       const now = C.nowMs();
-      const g = ensureGroup(gid);
-      advanceGroup(g, now);
+      const g = peekGroup(gid) || tempGroup(gid);
+      const changed = advanceGroup(g, now);
       const selfSn = g.signups[String(C.roleIdOf(s))] || null;
       const signups = Object.keys(g.signups).map(function (k) { return g.signups[k]; });
       const mainIds = signups.filter(function (x) { return C.num(x.signupStatus) === 1; }).map(function (x) { return C.num(x.guildId) || C.num(x.roleId); });
@@ -892,7 +929,7 @@ function createCrossWar(api, C) {
         Score: C.num(selfSn && selfSn.score, Math.max(1, C.num(api.playerCombatScore ? api.playerCombatScore(s) : 1)))
       });
       const topSn = signups.slice().sort(function (a, b) { return C.num(b.score, b.combat) - C.num(a.score, a.combat); })[0] || null;
-      C.saveWorld();
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCQueryBattleFieldActInfoResp", {
         Status: C.num(g.phase, 1) || 1,
         CurGuildRank: 1,
@@ -924,9 +961,10 @@ function createCrossWar(api, C) {
     CSQueryAllBattleFieldActInfoReq: function (ctx, body) {
       const s = store.get();
       const now = C.nowMs();
+      let changed = false;
       const infos = [1, 2, 3].map(function (gid) {
-        const g = ensureGroup(gid);
-        advanceGroup(g, now);
+        const g = peekGroup(gid) || tempGroup(gid);
+        if (advanceGroup(g, now)) changed = true;
         const signups = Object.keys(g.signups).map(function (k) { return g.signups[k]; });
         const selfSn = g.signups[String(C.roleIdOf(s))] || null;
         return {
@@ -957,15 +995,15 @@ function createCrossWar(api, C) {
           BFVwid: C.serverIdOf(s)
         };
       });
-      C.saveWorld();
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCQueryAllBattleFieldActInfoResp", { ActInfos: infos })];
     },
 
     CSQueryBattleFieldSignupListReq: function (ctx, body) {
       const s = store.get();
       const gid = C.num(body && body.GroupId, 1) || 1;
-      const g = ensureGroup(gid);
-      advanceGroup(g, C.nowMs());
+      const g = peekGroup(gid) || tempGroup(gid);
+      if (advanceGroup(g, C.nowMs())) C.saveWorld();
       const all = Object.keys(g.signups).map(function (k) { return g.signups[k]; });
       const main = all.filter(function (x) { return C.num(x.signupStatus) === 1 && C.num(x.serverId, 1) === C.serverIdOf(s); });
       const back = all.filter(function (x) { return C.num(x.signupStatus) === 2 && C.num(x.serverId, 1) === C.serverIdOf(s); });
@@ -979,8 +1017,8 @@ function createCrossWar(api, C) {
     CSQueryBattleFieldSettingInfoReq: function (ctx, body) {
       const s = store.get();
       const gid = C.num(body && body.GroupId, 1) || 1;
-      const g = ensureGroup(gid);
-      advanceGroup(g, C.nowMs());
+      const g = peekGroup(gid) || tempGroup(gid);
+      if (advanceGroup(g, C.nowMs())) C.saveWorld();
       const all = Object.keys(g.signups).map(function (k) { return g.signups[k]; });
       const list = all.length ? all : [{ roleId: C.roleIdOf(s), signupStatus: 0 }];
       return [C.buildResponse("SCQueryBattleFieldSettingInfoResp", {
@@ -1022,15 +1060,21 @@ function createCrossWar(api, C) {
     CSBattleFieldChangeSettingReq: function (ctx, body) {
       const s = store.get();
       const now = C.nowMs();
-      const targetRoleId = C.num(body && body.RoleId) || C.roleIdOf(s);
+      const selfRid = C.roleIdOf(s);
+      const requestedRid = C.num(body && body.RoleId);
+      if (requestedRid > 0 && requestedRid !== selfRid) {
+        return [C.buildResponse("SCError", { ErrCode: 1, ErrMessage: "无权修改他人跨服战场设置", DebugMessage: "" })];
+      }
+      const targetRoleId = selfRid;
       const groupId = C.num(body && body.GroupId, 1) || 1;
       const setStatus = C.num(body && body.SetStatus);
+      if (setStatus < 0 || setStatus > 2) {
+        return [C.buildResponse("SCError", { ErrCode: 2, ErrMessage: "无效的跨服战场设置状态", DebugMessage: "" })];
+      }
       const g = ensureGroup(groupId);
       let sn = g.signups[String(targetRoleId)];
       if (!sn) {
-        const entry = C.realRoleEntry(targetRoleId);
-        if (entry && entry.state) sn = snapshotForState(entry.state);
-        else sn = snapshotForState(s);
+        sn = snapshotForState(s);
         sn.roleId = targetRoleId;
         sn.signupMs = now;
         sn.score = sn.combat;
@@ -1039,8 +1083,8 @@ function createCrossWar(api, C) {
       }
       sn.signupStatus = setStatus;
       sn.joined = setStatus > 0 ? 1 : 0;
-      sn.serverId = C.num(sn.serverId, 1) || 1;
-      sn.combat = C.num(sn.combat, 1) || 1;
+      sn.serverId = C.serverIdOf(s);
+      sn.combat = Math.max(1, C.num(api.playerCombatScore ? api.playerCombatScore(s) : 1, 1));
       bfAddLog(g, 1, ["战场设置变更", sn.roleName, "状态" + setStatus], now);
       advanceGroup(g, now);
       C.saveWorld();
@@ -1051,30 +1095,31 @@ function createCrossWar(api, C) {
       const s = store.get();
       const rid = C.roleIdOf(s);
       const now = C.nowMs();
-      const groups = [1, 2, 3].map(ensureGroup);
-      groups.forEach(function (g) { advanceGroup(g, now); });
-      let records = [];
-      groups.forEach(function (g) {
+      let changed = false;
+      const records = [];
+      [1, 2, 3].forEach(function (gid) {
+        const g = peekGroup(gid);
+        if (!g) return;
+        if (advanceGroup(g, now)) changed = true;
         bfRecordsFor(g, rid).forEach(function (r) { records.push(r); });
       });
-      if (!records.length) {
-        const g = ensureGroup(1);
-        if (!g.signups[String(rid)]) {
-          const sn = snapshotForState(s);
-          sn.signupMs = now;
-          sn.score = sn.combat;
-          sn.streak = 0;
-          sn.signupStatus = 0;
-          g.signups[String(rid)] = sn;
-        }
-        advanceGroup(g, now);
-        records = bfRecordsFor(g, rid);
-      }
       records.sort(function (a, b) { return C.num(b.BattleTimeSec) - C.num(a.BattleTimeSec); });
-      const winCount = records.filter(function (r) {
-        return C.num(r.WinGuildId) > 0 && C.num(r.WinGuildId) === C.num(s.guild && s.guild.id);
-      }).length;
-      C.saveWorld();
+      const ownGuildId = s.guild ? C.num(s.guild.id) : 0;
+      let winCount = 0;
+      if (ownGuildId > 0) {
+        winCount = records.filter(function (r) {
+          return C.num(r.WinGuildId) > 0 && C.num(r.WinGuildId) === ownGuildId;
+        }).length;
+      } else {
+        [1, 2, 3].forEach(function (gid) {
+          const g = peekGroup(gid);
+          if (!g || !Array.isArray(g.matches)) return;
+          g.matches.forEach(function (m) {
+            if (C.num(m.status) === 2 && C.num(m.winnerRoleId) === rid) winCount++;
+          });
+        });
+      }
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCQueryBattleFieldHistoryRecordResp", {
         RecordList: records.slice(0, 50),
         HistoryBattleCount: records.length,
@@ -1087,23 +1132,28 @@ function createCrossWar(api, C) {
       const rid = C.roleIdOf(s);
       const now = C.nowMs();
       const wanted = C.num(body && body.RecordId) || 0;
+      const wantedStr = String((body && body.RecordIdStr) || "");
       let foundG = null;
       let foundM = null;
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const g = ensureGroup(gid);
-        advanceGroup(g, now);
+        const g = peekGroup(gid);
+        if (!g) return;
+        if (advanceGroup(g, now)) changed = true;
         if (foundM) return;
-        const m = g.matches.find(function (x) {
+        const m = (g.matches || []).find(function (x) {
           return (wanted && C.num(x.id) === wanted) ||
-            (String(body && body.RecordIdStr || "") === "bf-" + C.num(x.id));
+            (wantedStr && wantedStr === "bf-" + C.num(x.id));
         });
         if (m) { foundG = g; foundM = m; }
       });
+      if (changed) C.saveWorld();
       if (!foundM) {
-        const g = ensureGroup(1);
-        advanceGroup(g, now);
-        foundG = g;
-        foundM = g.matches[g.matches.length - 1] || bfCreateMatch(g, g.signups[String(rid)] || null, null);
+        // 不存在的战报直接返回空结构，不回退他人战报/不新建对局
+        return [C.buildResponse("SCQueryBattlFieldRecordDetailResp", {
+          SelfRankList: [],
+          EnemyRankList: []
+        })];
       }
       const rec = bfRecordFromMatch(foundG, foundM, rid);
       const leftSn = foundG.signups[String(foundM.leftRoleId)] || null;
@@ -1123,7 +1173,6 @@ function createCrossWar(api, C) {
         enemyList.push({ RoleSimple: C.roleSimpleOfState(r.state, false), Score: C.num(r.combat), Rank: enemyList.length + 1 });
       });
       if (!enemyList.length && rightSn) enemyList.push(mkRank(rightSn, 0));
-      C.saveWorld();
       return [C.buildResponse("SCQueryBattlFieldRecordDetailResp", {
         RecordSimple: rec,
         SelfRankList: selfSorted.length ? selfSorted : [{ RoleSimple: C.roleSimple(s), Score: Math.max(1, C.num(api.playerCombatScore ? api.playerCombatScore(s) : 1)), Rank: 1 }],
@@ -1158,15 +1207,18 @@ function createCrossWar(api, C) {
       const s = store.get();
       const rid = C.roleIdOf(s);
       const now = C.nowMs();
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const g = ensureGroup(gid);
+        const g = peekGroup(gid);
+        if (!g) return;
         const sn = g.signups[String(rid)];
         if (sn && sn.entered) {
           sn.entered = false;
           bfAddLog(g, 5, ["离开跨服战场", sn.roleName], now);
+          changed = true;
         }
       });
-      C.saveWorld();
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCBattleFieldPlayerQuitResp", {})];
     },
 
@@ -1174,20 +1226,24 @@ function createCrossWar(api, C) {
       const s = store.get();
       const rid = C.roleIdOf(s);
       const now = C.nowMs();
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const g = ensureGroup(gid);
+        const g = peekGroup(gid);
+        if (!g) return;
         if (g.signups[String(rid)]) {
           g.signups[String(rid)].signupStatus = 0;
           g.signups[String(rid)].joined = 0;
           g.signups[String(rid)].entered = false;
           g.signups[String(rid)].matched = false;
           bfAddLog(g, 5, ["重置战场信息", g.signups[String(rid)].roleName], now);
+          changed = true;
         }
       });
       const cs = C.ensureCross(s, "battleField", function () { return {}; });
+      const prevRewarded = cs.streak && Array.isArray(cs.streak.rewarded) ? cs.streak.rewarded.slice() : [];
       cs.autoSoldiers = 0;
-      cs.streak = { count: 0, rewarded: [] };
-      C.saveWorld();
+      cs.streak = { count: 0, rewarded: prevRewarded };
+      if (changed) C.saveWorld();
       C.save(s);
       return [C.buildResponse("SCBattleFieldPlayerQuitResp", {})];
     },
@@ -1195,16 +1251,31 @@ function createCrossWar(api, C) {
     CSBattleFieldPlayerCollectAutoSoldiersReq: function (ctx, body) {
       const s = store.get();
       const rid = C.roleIdOf(s);
-      const gid = C.num(body && body.GroupId, 1) || 1;
+      const gid = C.num(body && (body.GroupId || body.BattleFieldType), 1) || 1;
+      const existingGroup = peekGroup(gid);
+      const existingSn = existingGroup && existingGroup.signups ? existingGroup.signups[String(rid)] : null;
+      if (!existingSn) {
+        return [C.buildResponse("SCBattleFieldPlayerCollectAutoSoldiersResp", { CollectNum: existingGroup ? C.num(existingGroup.autoSoldiers[String(rid)]) : 0 })];
+      }
       const g = ensureGroup(gid);
+      const now = C.nowMs();
+      const sn = g.signups[String(rid)] || existingSn;
+      if (!g.autoSoldiersLastMs || typeof g.autoSoldiersLastMs !== "object") g.autoSoldiersLastMs = {};
+      const cs = C.ensureCross(s, "battleField", function () { return {}; });
+      const last = Math.max(C.num(g.autoSoldiersLastMs[String(rid)]), C.num(cs.lastAutoCollectMs));
+      if (last > 0 && now - last < AUTO_SOLDIER_COOLDOWN_MS) {
+        // 冷却期内重复征收不再发放，堵住无限刷兵力漏洞
+        return [C.buildResponse("SCBattleFieldPlayerCollectAutoSoldiersResp", { CollectNum: C.num(g.autoSoldiers[String(rid)]) })];
+      }
       const gain = 1000 + Math.max(0, Object.keys(g.signups).filter(function (k) {
         return C.num(g.signups[k].signupStatus) > 0 && C.num(g.signups[k].serverId, 1) === C.serverIdOf(s);
       }).length * 100);
       const total = C.num(g.autoSoldiers[String(rid)]) + gain;
       g.autoSoldiers[String(rid)] = total;
-      const cs = C.ensureCross(s, "battleField", function () { return {}; });
+      g.autoSoldiersLastMs[String(rid)] = now;
       cs.autoSoldiers = total;
-      bfAddLog(g, 6, ["征收自动兵力", g.signups[String(rid)] ? g.signups[String(rid)].roleName : (s.player.name || ""), "+" + gain], C.nowMs());
+      cs.lastAutoCollectMs = now;
+      bfAddLog(g, 6, ["征收自动兵力", sn.roleName || (s.player.name || ""), "+" + gain], now);
       C.saveWorld();
       C.save(s);
       return [C.buildResponse("SCBattleFieldPlayerCollectAutoSoldiersResp", { CollectNum: total })];
@@ -1214,53 +1285,42 @@ function createCrossWar(api, C) {
       const s = store.get();
       const id = C.num(body && body.BuildingId) || 1;
       const gid = C.num(body && body.GroupId, 1) || 1;
-      const g = ensureGroup(gid);
+      const g = peekGroup(gid) || tempGroup(gid);
       const now = C.nowMs();
-      advanceGroup(g, now);
+      const changed = advanceGroup(g, now);
       const rows = C.table("battlefield_tbbattlefieldbuilding");
-      const cfg = rows.find(function (r) { return C.num(r.id) === id; }) || rows[0] || {};
-      const coord = Array.isArray(cfg.coordinate) ? cfg.coordinate : [id * 10, id * 5];
-      const posX = C.num(coord[0], id * 10) || id * 10;
-      const posY = C.num(coord[1], id * 5) || id * 5;
-      if (!g.buildings[String(id)]) {
-        const garrison = Object.keys(g.signups).map(function (k) { return g.signups[k]; })
-          .filter(function (x) { return C.num(x.signupStatus) > 0 && C.num(x.serverId, 1) === C.serverIdOf(s); });
-        if (!garrison.length) {
-          const sn = snapshotForState(s);
-          sn.signupMs = now;
-          sn.score = sn.combat;
-          sn.streak = 0;
-          sn.signupStatus = 1;
-          g.signups[String(sn.roleId)] = g.signups[String(sn.roleId)] || sn;
-          garrison.push(g.signups[String(sn.roleId)]);
-        }
-        g.buildings[String(id)] = {
-          buildingId: id,
-          guildId: s.guild ? C.num(s.guild.id) : 0,
-          guildName: s.guild ? (s.guild.name || "") : "",
-          guildSimpleName: s.guild ? (s.guild.simpleName || String(s.guild.name || "").slice(0, 2)) : "",
-          posX: posX,
-          posY: posY,
-          teamId: 1,
-          garrisonRoleIds: garrison.map(function (x) { return x.roleId; }),
-          ownerServerId: C.serverIdOf(s),
-          updateMs: now
-        };
-      }
-      const b = g.buildings[String(id)];
+      const cfg = rows.find(function (r) { return C.num(r.id) === id; }) || null;
+      const loc = buildingLocation(cfg);
+      const defPosX = loc ? C.num(loc[0], id * 10) : id * 10;
+      const defPosY = loc ? C.num(loc[1], id * 5) : id * 5;
+      const stored = (g.buildings && g.buildings[String(id)]) || null;
+      // 查询只读取/展示配置与已有驻防，不自动创建建筑或塞入假驻防
+      const b = stored || {
+        buildingId: id,
+        guildId: 0,
+        guildName: "",
+        guildSimpleName: "",
+        posX: defPosX,
+        posY: defPosY,
+        teamId: 1,
+        garrisonRoleIds: [],
+        ownerServerId: C.serverIdOf(s),
+        updateMs: now
+      };
       const roleIds = roleIdsForGarrison({ garrisonRoleIds: b.garrisonRoleIds }, s, false);
-      b.garrisonRoleIds = roleIds;
       const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
-      const armies = armyEntriesForRoles(roleIds, b.posX, b.posY);
-      C.saveWorld();
+      const posX = C.num(b.posX, defPosX);
+      const posY = C.num(b.posY, defPosY);
+      const armies = armyEntriesForRoles(roleIds, posX, posY);
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCBattleFieldQueryBuildingDetailResp", {
         BuildingId: id,
-        PosX: C.num(b.posX, posX),
-        PosY: C.num(b.posY, posY),
+        PosX: posX,
+        PosY: posY,
         GuildId: C.num(b.guildId),
         GuildName: b.guildName || "",
         ArmyInfos: armies,
-        PlayerInfos: players.length ? players : [C.roleSimple(s)],
+        PlayerInfos: players,
         TeamInfos: [1],
         BuildingBelongTeamId: 1,
         GuildSimpleName: b.guildSimpleName || "",
@@ -1272,14 +1332,20 @@ function createCrossWar(api, C) {
       const s = store.get();
       const id = C.num(body && body.BuildingId) || 1;
       const gid = C.num(body && body.GroupId, 1) || 1;
-      const g = ensureGroup(gid);
-      advanceGroup(g, C.nowMs());
-      const b = g.buildings[String(id)] || null;
-      const roleIds = b ? roleIdsForGarrison({ garrisonRoleIds: b.garrisonRoleIds }, s, false) : roleIdsForGarrison({ garrisonRoleIds: [] }, s, false);
-      const posX = b ? C.num(b.posX, 102) : 102;
-      const posY = b ? C.num(b.posY, 102) : 102;
+      const g = peekGroup(gid) || tempGroup(gid);
+      const changed = advanceGroup(g, C.nowMs());
+      const b = (g.buildings && g.buildings[String(id)]) || null;
+      const rows = C.table("battlefield_tbbattlefieldbuilding");
+      const cfg = rows.find(function (r) { return C.num(r.id) === id; }) || null;
+      const loc = buildingLocation(cfg);
+      const defPosX = loc ? C.num(loc[0], 102) : 102;
+      const defPosY = loc ? C.num(loc[1], 102) : 102;
+      const roleIds = b ? roleIdsForGarrison({ garrisonRoleIds: b.garrisonRoleIds }, s, false) : [];
+      const posX = b ? C.num(b.posX, defPosX) : defPosX;
+      const posY = b ? C.num(b.posY, defPosY) : defPosY;
       const players = roleIds.map(function (rid) { return C.realRoleSimple(rid); });
       const armies = armyEntriesForRoles(roleIds, posX, posY);
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCBattleFieldQueryBuildingGarrisonResp", {
         Vwid: C.serverIdOf(s),
         BuildingId: id,
@@ -1287,7 +1353,7 @@ function createCrossWar(api, C) {
         PosY: posY,
         TeamId: 1,
         ArmyInfos: armies,
-        PlayerInfos: players.length ? players : [C.roleSimple(s)]
+        PlayerInfos: players
       })];
     },
 
@@ -1296,9 +1362,11 @@ function createCrossWar(api, C) {
       const rid = C.roleIdOf(s);
       const now = C.nowMs();
       const map = {};
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const g = ensureGroup(gid);
-        advanceGroup(g, now);
+        const g = peekGroup(gid);
+        if (!g) return;
+        if (advanceGroup(g, now)) changed = true;
         Object.keys(g.signups).forEach(function (k) {
           const sn = g.signups[k];
           if (C.num(sn.signupStatus) <= 0) return;
@@ -1319,6 +1387,7 @@ function createCrossWar(api, C) {
       const list = Object.keys(map).map(function (k) { return map[k]; });
       list.sort(function (a, b) { return C.num(b.score, b.combat) - C.num(a.score, a.combat); });
       const ranks = list.map(function (sn, i) { return bfRankEntry(sn, i); });
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCQueryBattleFieldRankResp", {
         Vwid: C.num(body && body.Vwid) || C.serverIdOf(s),
         RankList: ranks
@@ -1329,28 +1398,29 @@ function createCrossWar(api, C) {
       const s = store.get();
       const now = C.nowMs();
       const logs = [];
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const g = ensureGroup(gid);
-        advanceGroup(g, now);
-        g.logs.slice(-20).forEach(function (l) { logs.push(l); });
+        const g = peekGroup(gid);
+        if (!g) return;
+        if (advanceGroup(g, now)) changed = true;
+        (g.logs || []).slice(-20).forEach(function (l) { logs.push(l); });
       });
-      if (!logs.length) {
-        logs.push({ LogType: 1, TimestampMs: now, Args: [s.player.name || "道友", "驻守跨服战场"] });
-      }
+      // 无日志时返回空列表，不再现造“驻守跨服战场”假记录
       logs.sort(function (a, b) { return C.num(a.TimestampMs) - C.num(b.TimestampMs); });
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCBattleFieldQueryBattleLogResp", { Logs: logs.slice(-30) })];
     },
 
     CSQueryBattleFieldStreakRankListReq: function (ctx, body) {
       const s = store.get();
       const now = C.nowMs();
-      const g = ensureGroup(1);
-      advanceGroup(g, now);
       // 汇总三个分组里所有报名仙门的积分，作为连胜榜
       const guildMap = {};
+      let changed = false;
       [1, 2, 3].forEach(function (gid) {
-        const gg = ensureGroup(gid);
-        advanceGroup(gg, now);
+        const gg = peekGroup(gid);
+        if (!gg) return;
+        if (advanceGroup(gg, now)) changed = true;
         bfGuildRankList(gg).forEach(function (gld) {
           const key = String(C.num(gld.GuildId));
           if (!guildMap[key]) guildMap[key] = Object.assign({}, gld, { Score: 0, SignupNum: 0, AttackNum: 0 });
@@ -1399,8 +1469,8 @@ function createCrossWar(api, C) {
       } : null);
       const cs = C.ensureCross(s, "battleField", function () { return {}; });
       const rewarded = Array.isArray(cs.streak && cs.streak.rewarded) ? cs.streak.rewarded.map(C.num) : [];
-      const maxStreak = Math.max(0, C.num(g.streaks[String(s.guild ? s.guild.id : 0)], cs.streak && cs.streak.count || 0));
-      C.saveWorld();
+      const maxStreak = successCountForRole(s);
+      if (changed) C.saveWorld();
       return [C.buildResponse("SCQueryBattleFieldStreakRankListResp", {
         RankList: pbList,
         SelfRank: selfGuild || {},
@@ -1411,27 +1481,30 @@ function createCrossWar(api, C) {
 
     CSGetBattleFieldStreakRewardReq: function (ctx, body) {
       const s = store.get();
-      const ids = Array.isArray(body && body.RewardIdList) ? body.RewardIdList.map(C.num).filter(function (n) { return n > 0; }) : [];
+      const rawIds = Array.isArray(body && body.RewardIdList) ? body.RewardIdList.map(C.num).filter(function (n) { return n > 0; }) : [];
+      const ids = Array.from(new Set(rawIds));
       const rows = C.table("battlefield_tbbattlefieldsuccessreward");
       const cs = C.ensureCross(s, "battleField", function () { return {}; });
       if (!cs.streak || typeof cs.streak !== "object") cs.streak = { count: 0, rewarded: [] };
       if (!Array.isArray(cs.streak.rewarded)) cs.streak.rewarded = [];
-      const rewarded = cs.streak.rewarded.slice();
+      const rewarded = cs.streak.rewarded.map(C.num).filter(function (n) { return n > 0; });
+      const successCount = successCountForRole(s);
       const rewards = [];
       ids.forEach(function (rid) {
         if (rewarded.indexOf(rid) >= 0) return;
-        const row = rows.find(function (r) { return C.num(r.id) === rid; }) ||
-          rows[Math.max(0, (rid - 1) % Math.max(1, rows.length))];
-        const items = row ? C.pairsToItems(row.reward) : [{ ItemId: 3, ItemNum: 500 }];
-        if (!items.length) items.push({ ItemId: 3, ItemNum: 500 });
+        const row = rows.find(function (r) { return C.num(r.id) === rid; });
+        if (!row) return;
+        const need = C.num(row.success_num, 0);
+        if (!(need > 0) || successCount < need) return;
+        const items = C.pairsToItems(row.reward);
+        if (!items.length) return;
         C.grantItems(s, items).forEach(function (it) { rewards.push(it); });
         rewarded.push(rid);
       });
       if (rewards.length) {
         cs.streak.rewarded = rewarded;
-        cs.streak.count = C.num(cs.streak.count) + 1;
+        cs.streak.count = successCount;
         C.save(s);
-        C.saveWorld();
       }
       const out = [C.buildResponse("SCGetBattleFieldStreakRewardResp", {
         RewardedList: rewarded,

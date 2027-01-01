@@ -55,6 +55,37 @@ module.exports = function createRoleHandlers(api, C) {
 
   function apprenticeRealmRows() { return C.table("disciple_tbdisciplejingjie"); }
 
+  function pickDisciplePoolQuality(s) {
+    const pool = C.table("disciple_tbdisciplepool");
+    let lv = 0;
+    if (typeof api.buildingLevel === "function") lv = Math.max(0, num(api.buildingLevel(s, 8001)));
+    const maxLv = pool.reduce(function (m, r) { return Math.max(m, num(r.building_lv)); }, 0);
+    const useLv = Math.max(0, Math.min(maxLv, lv));
+    let rows = pool.filter(function (r) {
+      return num(r.version) === 2 && num(r.building_lv) === useLv && num(r.pool_weight) > 0;
+    });
+    if (!rows.length) {
+      const lower = pool.filter(function (r) {
+        return num(r.version) === 2 && num(r.building_lv) <= useLv && num(r.pool_weight) > 0;
+      }).sort(function (a, b) { return num(b.building_lv) - num(a.building_lv); });
+      const topLv = lower.length ? num(lower[0].building_lv) : -1;
+      rows = lower.filter(function (r) { return num(r.building_lv) === topLv; });
+    }
+    if (!rows.length) {
+      rows = pool.filter(function (r) {
+        return num(r.version) === 1 && num(r.building_lv) === 0 && num(r.pool_weight) > 0;
+      });
+    }
+    if (!rows.length) return 1;
+    const total = rows.reduce(function (a, r) { return a + num(r.pool_weight, 1); }, 0) || 1;
+    let roll = Math.random() * total;
+    for (let i = 0; i < rows.length; i++) {
+      roll -= num(rows[i].pool_weight, 1);
+      if (roll <= 0) return Math.max(1, num(rows[i].pool_quality, 1));
+    }
+    return Math.max(1, num(rows[rows.length - 1].pool_quality, 1));
+  }
+
   function tryApprenticeRealmUp(s, a) {
     if (!a) return false;
     C.apprenticeExt(s, a);
@@ -127,8 +158,11 @@ module.exports = function createRoleHandlers(api, C) {
         const p = C.roleGrowth(s);
         const cur = num(p.realm, 1);
         const curRow = realmRow(cur);
-        const nextId = curRow ? num(curRow.next_id) : cur + 1;
-        if (nextId > cur && nextId <= maxRoleRealm()) {
+        const nextId = curRow ? num(curRow.next_id) : (cur < maxRoleRealm() ? cur + 1 : 0);
+        const needRow = roleLevelRow(cur);
+        const needExp = needRow ? Math.max(0, num(needRow.need_exp, 0)) : cur * 5000;
+        const haveExp = Math.max(0, num(p.realmExp)) + Math.max(0, num(p.pillBonus));
+        if (curRow && nextId > cur && nextId <= maxRoleRealm() && haveExp >= needExp) {
           p.realm = nextId;
           p.realmExp = 0;
           p.pillBonus = 0;
@@ -269,11 +303,40 @@ module.exports = function createRoleHandlers(api, C) {
       CSRoleZongMenRealmLevelUpReq: function (ctx, body) {
         const s = store.get();
         const p = C.roleGrowth(s);
-        const realm = Math.max(1, num(p.realm, 1));
-        return [{
+        const jjRows = C.table("buildingv2_tbbuildingv2jingjie");
+        const cur = Math.max(1, num(p.zongMenRealm, 1));
+        p.zongMenRealm = cur;
+        if (!Array.isArray(p.zongMenRealmRewarded)) p.zongMenRealmRewarded = [];
+        const roleRealmRow = realmRow(p.realm);
+        const jjByRealm = roleRealmRow
+          ? Math.max(1, num(roleRealmRow.buildingV2_jingjie, num(p.realm, 1)))
+          : Math.max(1, num(p.realm, 1));
+        const clubLv = typeof api.buildingLevel === "function" ? Math.max(0, num(api.buildingLevel(s, 1001))) : 0;
+        const cap = Math.max(jjByRealm, clubLv);
+        const maxJj = jjRows.reduce(function (m, r) { return Math.max(m, num(r.id)); }, 0);
+        const nextId = cur + 1;
+        const nextRow = jjRows.find(function (r) { return num(r.id) === nextId; }) || null;
+        const rewards = [];
+        let newRealm = cur;
+        if (nextRow && nextId <= cap && nextId <= maxJj) {
+          newRealm = nextId;
+          p.zongMenRealm = newRealm;
+          if (p.zongMenRealmRewarded.indexOf(newRealm) < 0 && Array.isArray(nextRow.jingjie_reward) && nextRow.jingjie_reward.length) {
+            C.grantItems(s, C.pairListToItems(nextRow.jingjie_reward), rewards);
+            p.zongMenRealmRewarded.push(newRealm);
+            if (p.zongMenRealmRewarded.length > 100) p.zongMenRealmRewarded = p.zongMenRealmRewarded.slice(-100);
+          }
+          if (typeof api.evaluateTasks === "function") {
+            try { api.evaluateTasks(s); } catch (e) {}
+          }
+          store.save();
+        }
+        const out = [{
           name: "SCRoleZongMenRealmLevelUpResp",
-          obj: { ZongMenRealm: realm, Rewards: [] }
+          obj: { ZongMenRealm: newRealm, Rewards: rewards }
         }];
+        if (rewards.length) C.pushItems(s, out);
+        return out;
       },
 
       // ---------------- 弟子养成扩展 ----------------
@@ -405,19 +468,52 @@ module.exports = function createRoleHandlers(api, C) {
       CSApprenticeLotteryReq: function (ctx, body) {
         const s = store.get();
         const cnt = Math.max(1, Math.min(10, num(body && body.Cnt, 1)));
-        const pool = C.table("disciple_tbdisciple").filter(function (r) { return num(r.id) > 0; });
+        const canPay70 = C.hasItem(s, 70, cnt);
+        const canPay2 = C.hasItem(s, 2, 100 * cnt);
         const items = [];
-        for (let i = 0; i < cnt && pool.length; i++) {
-          const row = pool[Math.floor(Math.random() * Math.min(pool.length, 60))];
-          const d = api.buildDiscipleFromConfig ? api.buildDiscipleFromConfig(s, num(row.id), Date.now() + i) : null;
-          if (d) items.push(d);
+        if (canPay70) {
+          C.consumeItem(s, 70, cnt);
+        } else if (canPay2) {
+          C.consumeItem(s, 2, 100 * cnt);
+        } else {
+          return [
+            { name: "SCApprenticeLotteryResp", obj: { Items: [] } },
+            { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) },
+            C.api.itemListPush(s)
+          ];
         }
         if (!Array.isArray(s.buildingApprentices)) s.buildingApprentices = [];
+        const pool = C.table("disciple_tbdisciple").filter(function (r) { return num(r.id) > 0 && !r.only; });
+        const usedIds = new Set();
+        (s.apprentices || []).forEach(function (a) { usedIds.add(num(a.id)); });
+        s.buildingApprentices.forEach(function (a) { usedIds.add(num(a.id)); });
+        let seq = Math.max(50000, num(s.counters && s.counters.candidateSeq, 50000));
+        usedIds.forEach(function (id) { if (id > seq) seq = id; });
+        const picked = [];
+        for (let i = 0; i < cnt; i++) {
+          if (!pool.length) break;
+          const quality = pickDisciplePoolQuality(s);
+          let candidates = pool.filter(function (r) { return num(r.color) === quality && picked.indexOf(num(r.id)) < 0; });
+          if (!candidates.length) candidates = pool.filter(function (r) { return picked.indexOf(num(r.id)) < 0; });
+          if (!candidates.length) candidates = pool;
+          const row = candidates[Math.floor(Math.random() * candidates.length)];
+          const d = api.buildDiscipleFromConfig ? api.buildDiscipleFromConfig(s, num(row.id), Date.now() + i) : null;
+          if (!d) continue;
+          do { seq += 1; } while (usedIds.has(seq));
+          usedIds.add(seq);
+          d.id = seq;
+          d.buildingId = 0;
+          d.createTime = Date.now();
+          picked.push(num(row.id));
+          items.push(d);
+        }
         items.forEach(function (d) { s.buildingApprentices.push(d); });
+        if (s.counters) s.counters.candidateSeq = Math.max(num(s.counters.candidateSeq, 50000), seq);
         if (items.length) store.save();
         return [
           { name: "SCApprenticeLotteryResp", obj: { Items: items.map(api.apprenticeObj) } },
-          { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) }
+          { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) },
+          C.api.itemListPush(s)
         ];
       },
 
@@ -455,7 +551,7 @@ module.exports = function createRoleHandlers(api, C) {
           if (typeof taken !== "number") { taken = 0; a.lvRewardTaken = taken; }
           if (!Number.isFinite(taken)) taken = 0;
           const seen = a.lvRewardRealm === undefined ? null : String(a.lvRewardRealm);
-          if (seen !== realmKey || taken === 0) {
+          if (seen !== realmKey) {
             const jrow = apprenticeRealmRows().find(function (r) { return num(r.id) === num(a.realm); });
             const lv = jrow ? num(jrow.lvl, 1) : 1;
             items = [

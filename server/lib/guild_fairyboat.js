@@ -43,6 +43,20 @@ function createGuildFairyBoat(api, C) {
   function robLimit() {
     return Math.max(1, Number(constVal("xianzhou_robbed_num", 2)) || 2);
   }
+  function dailyRobWinLimit() {
+    return Math.max(1, Number(constVal("xianzhou_rob_num", 4)) || 4);
+  }
+  function paidBoatItemIds() {
+    const rows = C.table("item_tbitems") || [];
+    const ids = [];
+    rows.forEach(function (r) {
+      if (Number(r && r.func_type) === 34 || Number(r && r.quick_kind) === 8) {
+        const id = Number(r.id) || 0;
+        if (id > 0 && ids.indexOf(id) < 0) ids.push(id);
+      }
+    });
+    return ids.length ? ids : [900, 901];
+  }
   function thankChatMax() {
     const arr = constVal("thanks_bubble_content", []);
     return Array.isArray(arr) && arr.length ? arr.length : 3;
@@ -177,6 +191,11 @@ function createGuildFairyBoat(api, C) {
     if (!Array.isArray(st.boats)) st.boats = [];
     if (!Number(st.nextUid)) st.nextUid = 1;
     if (!Number(st.paidCount)) st.paidCount = 0;
+    const today = C.dayKey(Math.floor(nowMs() / 1000));
+    if (st.paidDay !== today) {
+      st.paidDay = today;
+      st.paidCount = 0;
+    }
     if (!st.boats.length) {
       st.boats.push(makeBoat(g, st, false, false));
     }
@@ -330,45 +349,53 @@ function createGuildFairyBoat(api, C) {
 
   function enemyGuildBoat(targetGuildId, bootUid, s) {
     const gid = Number(targetGuildId) || 0;
+    if (!(gid > 0)) return null;
     const targetGuild = typeof api.guildById === "function" ? api.guildById(gid) : null;
-    if (targetGuild) {
-      const st = ensureBoatState(targetGuild);
-      clockBoats(targetGuild, st, nowMs());
-      const boat = st.boats.find(function (b) { return Number(b.uid) === Number(bootUid); }) || st.boats[0];
-      if (boat) {
-        const guardId = Number(boat.guardRoleId) || Number(targetGuild.presidentRoleId) || 0;
-        return {
-          guild: targetGuild,
-          boat: boat,
-          guardRole: guardId > 0 ? C.memberSimple(targetGuild, guardId, s) : placeholderRole(gid, targetGuild.name, 100, gid * 100 + 1, "仙门守护者")
-        };
-      }
-    }
-    const selfPower = Math.max(100, (api.playerCombatScore ? api.playerCombatScore(s) : 100) || 100);
-    const seed = (gid * 2654435761 + (Number(bootUid) || 1) * 40503) >>> 0;
-    const rnd = seedRand(seed);
-    const quality = 1 + Math.floor(rnd() * 5);
-    const combat = Math.max(50, Math.round(selfPower * (0.4 + rnd() * 0.4)));
-    const uid = Number(bootUid) || (gid * 100 + 1);
-    const row = rewardRows().find(function (r) { return Number(r.quality) === quality && Number(r.id) >= 1000; }) || {};
-    const cfgId = Number(row.id) || 1001;
-    const fakeGuild = { id: gid, name: targetGuild ? targetGuild.name : "敌对仙门", simpleName: "敌对", members: [], presidentRoleId: gid * 100 + 1 };
-    const cabins = [];
-    for (let i = 0; i < carbinNum(); i++) cabins.push(buildCabin(i, quality, false));
-    const boat = {
-      uid: uid, guildId: gid, cfgId: cfgId, guardRoleId: gid * 100 + 1,
-      guardRewards: buildGuardRewards(false).guard,
-      guardRobRewards: [{ ItemId: (cabinRewardPair(quality, 0, false)).ItemId, ItemNum: 1 }],
-      refreshCount: 0, robCount: 0, startTimeMs: nowMs() - 60000, endTimeMs: nowMs() + 3600000,
-      lastRobbedTimeMs: 0, guildBoatType: 1, cabins: cabins, thankList: [], fightRecords: [],
-      roleRobMap: {}, nextThankId: 1, posX: 300 + ((uid * 7) % 300), posY: 300 + ((uid * 11) % 300),
-      synthetic: true, enemyCombat: combat
-    };
+    // 禁止对不存在目标合成虚拟敌船，防止重复刷取掠夺奖励。
+    if (!targetGuild) return null;
+    const st = ensureBoatState(targetGuild);
+    if (!st) return null;
+    if (clockBoats(targetGuild, st, nowMs())) persist();
+    const uid = Number(bootUid) || 0;
+    const boat = uid > 0
+      ? st.boats.find(function (b) { return Number(b.uid) === uid; })
+      : st.boats[0];
+    if (!boat) return null;
+    const guardId = Number(boat.guardRoleId) || Number(targetGuild.presidentRoleId) || 0;
     return {
-      guild: fakeGuild,
+      guild: targetGuild,
       boat: boat,
-      guardRole: placeholderRole(gid, fakeGuild.name, combat, gid * 100 + 1, "敌对守护者")
+      guardRole: guardId > 0
+        ? C.memberSimple(targetGuild, guardId, s)
+        : placeholderRole(gid, targetGuild.name, 100, gid * 100 + 1, "仙门守护者")
     };
+  }
+
+  function takeRobRewards(s, boat) {
+    const items = [];
+    if (!boat) return items;
+    const pools = [];
+    if (Array.isArray(boat.guardRobRewards)) pools.push(boat.guardRobRewards);
+    (boat.cabins || []).forEach(function (c) {
+      if (Array.isArray(c.curRewards)) pools.push(c.curRewards);
+    });
+    const source = pools.find(function (arr) {
+      return arr.some(function (it) { return (Number(it && it.ItemId) || 0) > 0 && (Number(it && it.ItemNum) || 0) > 0; });
+    });
+    if (!source) return items;
+    let taken = 0;
+    for (let i = source.length - 1; i >= 0 && taken < 2; i--) {
+      const it = source[i];
+      const iid = Number(it && it.ItemId) || 0;
+      const num = Number(it && it.ItemNum) || 0;
+      if (!(iid > 0) || !(num > 0)) continue;
+      const give = num;
+      if (api.addItem) api.addItem(s, iid, give);
+      items.push({ ItemId: iid, ItemNum: give });
+      source.splice(i, 1);
+      taken++;
+    }
+    return items;
   }
 
   function boatInfoObj(g, s, boat, opts) {
@@ -484,8 +511,9 @@ function createGuildFairyBoat(api, C) {
       const s = store.get();
       const g = currentGuild(s);
       if (!g) return [{ name: "SCQueryGuildFairyBoatResp", obj: { Boat: [], SetOutPaidGuildFairyBoatCount: 0 } }];
+      const resp = queryResp(g, s);
       store.save();
-      return [queryResp(g, s)];
+      return [resp];
     },
 
     CSQueryGuildFairyBoatDetailReq: function (ctx, body) {
@@ -501,6 +529,7 @@ function createGuildFairyBoat(api, C) {
         return [detailResp(own, s, boat, {})];
       }
       const enemy = enemyGuildBoat(gid, uid, s);
+      if (!enemy) return [{ name: "SCQueryGuildFairyBoatDetailResp", obj: { Boat: {} } }];
       return [detailResp(enemy.guild, s, enemy.boat, { fromShare: !!body.IsFromShare, enemyGuard: enemy.guardRole })];
     },
 
@@ -517,6 +546,7 @@ function createGuildFairyBoat(api, C) {
         return [detailResp(own, s, boat, { fromShare: true })];
       }
       const enemy = enemyGuildBoat(gid, uid, s);
+      if (!enemy) return [{ name: "SCQueryGuildFairyBoatDetailResp", obj: { Boat: {} } }];
       return [detailResp(enemy.guild, s, enemy.boat, { fromShare: true, enemyGuard: enemy.guardRole })];
     },
 
@@ -583,10 +613,22 @@ function createGuildFairyBoat(api, C) {
 
     CSAttackGuildFairyBoatPreviewReq: function (ctx, body) {
       const s = store.get();
-      const uid = Number(body && body.Id) || 0;
+      const uid = Number(body && (body.Id || body.UId || body.Uid)) || 0;
       const gid = Number(body && body.GuildId) || 0;
+      const own = currentGuild(s);
       const selfPower = Math.max(1, (api.playerCombatScore ? api.playerCombatScore(s) : 100) || 100);
-      const enemy = enemyGuildBoat(gid, uid, s);
+      const enemy = (own && Number(own.id) === gid) ? null : enemyGuildBoat(gid, uid, s);
+      if (!enemy) {
+        return [{
+          name: "SCAttackGuildFairyBoatPreviewResp",
+          obj: {
+            SelfRoleSimple: roleSimpleFor(s),
+            EnemyRoleSimple: {},
+            SelfArmyDetail: selfArmyDetails(s),
+            EnemyArmyDetail: []
+          }
+        }];
+      }
       return [{
         name: "SCAttackGuildFairyBoatPreviewResp",
         obj: {
@@ -621,60 +663,49 @@ function createGuildFairyBoat(api, C) {
     CSAttackGuildFairyBoatReq: function (ctx, body) {
       const s = store.get();
       const roleId = roleIdOf(s);
-      const uid = Number(body && body.Id) || 0;
+      const uid = Number(body && (body.Id || body.UId || body.Uid)) || 0;
       const gid = Number(body && body.GuildId) || 0;
       const own = currentGuild(s);
       const selfPower = Math.max(1, (api.playerCombatScore ? api.playerCombatScore(s) : 100) || 100);
+      const reject = function (errCode) {
+        return [{
+          name: "SCAttackGuildFairyBoatResp",
+          obj: { Items: [], result: 2, ErrCode: errCode, SelfArmyDetail: [], EnemyArmyDetail: [], BattleResult: [], ReplayUrlList: [] }
+        }];
+      };
+      if (!own || gid <= 0 || Number(own.id) === gid || !(uid > 0)) return reject(1);
       const enemy = enemyGuildBoat(gid, uid, s);
-      if (!enemy.guild || (own && Number(own.id) === gid) || gid <= 0) {
-        return [{
-          name: "SCAttackGuildFairyBoatResp",
-          obj: { Items: [], result: 2, ErrCode: 1, SelfArmyDetail: [], EnemyArmyDetail: [], BattleResult: [], ReplayUrlList: [] }
-        }];
-      }
+      if (!enemy || !enemy.guild || !enemy.boat) return reject(1);
+      // 目标飞舟被掠夺次数上限（xianzhou_robbed_num）
+      if ((Number(enemy.boat.robCount) || 0) >= robLimit()) return reject(3);
       const enemyCombat = Number(enemy.boat.enemyCombat) || Math.max(1, (Number(enemy.guardRole.CombatScore) || 1));
-      // 攻击次数上限（按角色每日，可用性从宽：>= 上限才拒绝）
-      if (!s.guildBoatDaily || s.guildBoatDaily.day !== C.dayKey(Math.floor(nowMs() / 1000))) {
-        s.guildBoatDaily = { day: C.dayKey(Math.floor(nowMs() / 1000)), attackCount: 0 };
+      // 攻击次数上限（按角色每日）与每日成功掠夺上限（xianzhou_rob_num）
+      const today = C.dayKey(Math.floor(nowMs() / 1000));
+      if (!s.guildBoatDaily || s.guildBoatDaily.day !== today) {
+        s.guildBoatDaily = { day: today, attackCount: 0, robWinCount: 0 };
       }
+      if (!Number.isFinite(Number(s.guildBoatDaily.robWinCount))) s.guildBoatDaily.robWinCount = 0;
       const attackMax = Math.max(1, Number(constVal("xianzhou_attack_limit", 10)) || 10);
-      if (Number(s.guildBoatDaily.attackCount) >= attackMax) {
-        return [{
-          name: "SCAttackGuildFairyBoatResp",
-          obj: { Items: [], result: 2, ErrCode: 2, SelfArmyDetail: [], EnemyArmyDetail: [], BattleResult: [], ReplayUrlList: [] }
-        }];
-      }
+      if (Number(s.guildBoatDaily.attackCount) >= attackMax) return reject(2);
+      if (Number(s.guildBoatDaily.robWinCount) >= dailyRobWinLimit()) return reject(4);
       const win = selfPower >= enemyCombat;
-      const items = [];
-      if (win) {
-        const robSource = enemy.boat.guardRobRewards && enemy.boat.guardRobRewards.length
-          ? enemy.boat.guardRobRewards
-          : (enemy.boat.cabins[0] && enemy.boat.cabins[0].curRewards) || [];
-        robSource.slice(0, 2).forEach(function (it) {
-          const iid = Number(it.ItemId) || 0;
-          const num = Math.max(1, Number(it.ItemNum) || 1);
-          if (iid > 0) {
-            if (api.addItem) api.addItem(s, iid, num);
-            items.push({ ItemId: iid, ItemNum: num });
-          }
-        });
-      }
+      const items = win ? takeRobRewards(s, enemy.boat) : [];
+      if (win) s.guildBoatDaily.robWinCount = Number(s.guildBoatDaily.robWinCount) + 1;
       s.guildBoatDaily.attackCount = Number(s.guildBoatDaily.attackCount) + 1;
-      // 记录到目标飞舟（仅真实的本地仙门飞舟）
-      if (enemy.boat && !enemy.boat.synthetic) {
-        enemy.boat.robCount = (Number(enemy.boat.robCount) || 0) + 1;
-        enemy.boat.lastRobbedTimeMs = nowMs();
-        enemy.boat.roleRobMap = enemy.boat.roleRobMap || {};
-        enemy.boat.roleRobMap[String(roleId)] = (Number(enemy.boat.roleRobMap[String(roleId)]) || 0) + 1;
-        enemy.boat.fightRecords.unshift({
-          roleSimple: roleSimpleFor(s),
-          isWin: win,
-          rewards: items,
-          attackTimeMs: nowMs()
-        });
-        if (enemy.boat.fightRecords.length > 50) enemy.boat.fightRecords.length = 50;
-        if (enemy.guild && enemy.guild !== own && typeof api.guildById === "function") persist();
-      }
+      // 记录到真实目标仙门飞舟并落盘
+      enemy.boat.robCount = (Number(enemy.boat.robCount) || 0) + (win ? 1 : 0);
+      enemy.boat.lastRobbedTimeMs = nowMs();
+      enemy.boat.roleRobMap = enemy.boat.roleRobMap || {};
+      enemy.boat.roleRobMap[String(roleId)] = (Number(enemy.boat.roleRobMap[String(roleId)]) || 0) + 1;
+      if (!Array.isArray(enemy.boat.fightRecords)) enemy.boat.fightRecords = [];
+      enemy.boat.fightRecords.unshift({
+        roleSimple: roleSimpleFor(s),
+        isWin: win,
+        rewards: items,
+        attackTimeMs: nowMs()
+      });
+      if (enemy.boat.fightRecords.length > 50) enemy.boat.fightRecords.length = 50;
+      persist();
       const battleResult = [120001, 120002, 120003].map(function (leftType, i) {
         const rightType = 110001 + i;
         return {
@@ -784,19 +815,29 @@ function createGuildFairyBoat(api, C) {
       const st = ensureBoatState(g);
       clockBoats(g, st, nowMs());
       if (Number(st.paidCount) < extraTrainNum()) {
-        st.paidCount = (Number(st.paidCount) || 0) + 1;
-        const gold = makeBoat(g, st, true, true);
-        gold.guardRoleId = roleIdOf(s);
-        gold.startTimeMs = nowMs();
-        gold.endTimeMs = nowMs() + DEFAULT_TRIP_MS;
-        st.boats.unshift(gold);
-        persist();
+        // 校验并消耗配置的玄金鲲鹏令（func_type=34 / quick_kind=8），不足或超次不发舟。
+        const costIds = paidBoatItemIds();
+        let costItem = 0;
+        for (let i = 0; i < costIds.length; i++) {
+          if (C.hasItems(s, costIds[i], 1)) { costItem = costIds[i]; break; }
+        }
+        if (costItem > 0 && C.consumeItems(s, costItem, 1)) {
+          st.paidCount = (Number(st.paidCount) || 0) + 1;
+          const gold = makeBoat(g, st, true, true);
+          gold.guardRoleId = roleIdOf(s);
+          gold.startTimeMs = nowMs();
+          gold.endTimeMs = nowMs() + DEFAULT_TRIP_MS;
+          st.boats.unshift(gold);
+          persist();
+        }
       }
       store.save();
-      return [
+      const paidOut = [
         { name: "SCSetOutPaidGuildFairyBoatResp", obj: {} },
         queryResp(g, s)
       ];
+      if (api.itemListPush) paidOut.push(api.itemListPush(s));
+      return paidOut;
     },
 
     CSThankGuildFairyBoatGuardReq: function (ctx, body) {

@@ -199,12 +199,15 @@ function createSeason(api, C) {
       };
     });
     const cycleLen = Math.max(parsed[parsed.length - 1].endOff + 86400000, 86400000);
+    let anchorChanged = false;
     if (!s2.periodAnchorMs || s2.periodAnchorMs <= 0) {
       // 让当前时间落在第 1 个周期中段。
       s2.periodAnchorMs = now - 3 * 86400000;
+      anchorChanged = true;
     }
-    while (now >= s2.periodAnchorMs + cycleLen) s2.periodAnchorMs += cycleLen;
-    while (now < s2.periodAnchorMs - cycleLen) s2.periodAnchorMs -= cycleLen;
+    while (now >= s2.periodAnchorMs + cycleLen) { s2.periodAnchorMs += cycleLen; anchorChanged = true; }
+    while (now < s2.periodAnchorMs - cycleLen) { s2.periodAnchorMs -= cycleLen; anchorChanged = true; }
+    if (anchorChanged) C.saveWorld();
     const anchor = s2.periodAnchorMs;
     let curIdx = parsed.length - 1;
     for (let i = 0; i < parsed.length; i++) {
@@ -343,12 +346,27 @@ function createSeason(api, C) {
   // 终赛季预演
   // =====================================================================
   function preActTimes() {
-    const nowSec = C.nowSec();
+    const w = seasonWorld().finalPreAct;
+    const seasonId = C.num(C.seasonState().seasonId, 2) || 2;
+    let t = w.times;
+    if (!t || typeof t !== "object" ||
+        !(C.num(t.EndTime) > 0) ||
+        C.num(t.SeasonId, seasonId) !== seasonId) {
+      const nowSec = C.nowSec();
+      t = {
+        ActStartTime: nowSec - 86400,
+        EndTime: nowSec + 7 * 86400,
+        MigrateEndTime: nowSec + 2 * 86400,
+        SeasonId: seasonId
+      };
+      w.times = t;
+      C.saveWorld();
+    }
     return {
-      ActStartTime: nowSec - 86400,
-      EndTime: nowSec + 7 * 86400,
-      MigrateEndTime: nowSec + 2 * 86400,
-      SeasonId: C.num(C.seasonState().seasonId, 2) || 2
+      ActStartTime: C.num(t.ActStartTime),
+      EndTime: C.num(t.EndTime),
+      MigrateEndTime: C.num(t.MigrateEndTime),
+      SeasonId: C.num(t.SeasonId, seasonId) || seasonId
     };
   }
 
@@ -477,25 +495,37 @@ function createSeason(api, C) {
     return ids.length ? Array.from(new Set(ids)) : [101, 102, 103, 104];
   }
 
+  function sanitizeVol(rawVol) {
+    const allowed = initialAreaIds();
+    const arr = Array.isArray(rawVol) ? rawVol.map(C.num).filter(function (n) { return n > 0; }) : [];
+    const valid = arr.filter(function (n) { return allowed.indexOf(n) >= 0; });
+    return Array.from(new Set(valid));
+  }
+
   function serverVolListObj(s, useRoleSelection) {
     const w = seasonWorld().finalPreAct;
     const mySid = C.serverIdOf(s);
+    let changed = false;
     if (useRoleSelection) {
       const cs = C.ensureCross(s, "finalPreAct", function () { return {}; });
-      if (Array.isArray(cs.serverVol) && cs.serverVol.length && !w.serverVol[String(mySid)]) {
-        w.serverVol[String(mySid)] = cs.serverVol.map(C.num).filter(function (n) { return n > 0; });
+      const legacyVol = sanitizeVol(cs.serverVol);
+      if (legacyVol.length && !(Array.isArray(w.serverVol[String(mySid)]) && w.serverVol[String(mySid)].length)) {
+        w.serverVol[String(mySid)] = legacyVol;
         w.serverVolResult[String(mySid)] = 1;
+        changed = true;
       }
     }
-    return [1, 2].map(function (sid) {
-      const stored = w.serverVol[String(sid)];
-      const hasStored = Array.isArray(stored) && stored.length > 0;
+    const list = [1, 2].map(function (sid) {
+      const stored = sanitizeVol(w.serverVol[String(sid)]);
+      const hasStored = stored.length > 0;
       return {
         ServerId: sid,
-        Vol: hasStored ? stored.map(C.num) : initialAreaIds(),
+        Vol: hasStored ? stored : initialAreaIds(),
         VolResult: hasStored ? (C.num(w.serverVolResult[String(sid)], 1) || 1) : 0
       };
     });
+    if (changed) C.saveWorld();
+    return list;
   }
 
   function coldResistLevelRows() {
@@ -504,12 +534,14 @@ function createSeason(api, C) {
     });
   }
 
-  function coldResistExp(s) {
+  function ensureColdResistExp(s) {
     const st = C.ensureCross(s, "finalPreAct", function () { return {}; });
-    if (Number.isFinite(Number(st.coldResistExp))) return Math.max(0, C.num(st.coldResistExp));
+    if (Number.isFinite(Number(st.coldResistExp))) {
+      return { exp: Math.max(0, C.num(st.coldResistExp)), changed: false };
+    }
     const exp = Math.max(10, C.num(s.counters && s.counters.loginDays, 1) * 10);
     st.coldResistExp = exp;
-    return exp;
+    return { exp: exp, changed: true };
   }
 
   function coldResistLevelInfo(exp) {
@@ -795,31 +827,34 @@ function createSeason(api, C) {
 
     CSFinalSeasonPreActServerVolReq: function (ctx, body) {
       const s = store.get();
-      const list = serverVolListObj(s, false);
-      const cs = C.ensureCross(s, "finalPreAct", function () { return {}; });
-      if (cs.serverVol && cs.serverVol.length) {
-        const mySid = String(C.serverIdOf(s));
-        const w = seasonWorld().finalPreAct;
-        if (!Array.isArray(w.serverVol[mySid]) || !w.serverVol[mySid].length) {
-          w.serverVol[mySid] = cs.serverVol.map(C.num).filter(function (n) { return n > 0; });
+      const mySid = String(C.serverIdOf(s));
+      const w = seasonWorld().finalPreAct;
+      if (C.isPresident(s)) {
+        const cs = C.ensureCross(s, "finalPreAct", function () { return {}; });
+        const legacyVol = sanitizeVol(cs.serverVol);
+        if (legacyVol.length && !(Array.isArray(w.serverVol[mySid]) && w.serverVol[mySid].length)) {
+          w.serverVol[mySid] = legacyVol;
           w.serverVolResult[mySid] = 1;
           C.saveWorld();
-          return [C.buildResponse("SCFinalSeasonPreActServerVolResp", { ServerVolList: serverVolListObj(s, false) })];
         }
       }
-      return [C.buildResponse("SCFinalSeasonPreActServerVolResp", { ServerVolList: list })];
+      return [C.buildResponse("SCFinalSeasonPreActServerVolResp", { ServerVolList: serverVolListObj(s, false) })];
     },
 
     CSFinalSeasonPreActServerVolUpdateReq: function (ctx, body) {
       const s = store.get();
+      if (!C.isPresident(s)) {
+        return [C.buildResponse("SCError", { ErrCode: 403, ErrMessage: "仅本服天尊可修改初始地选择", DebugMessage: "" })];
+      }
       const mySid = C.serverIdOf(s);
-      const allowed = initialAreaIds();
       const vol = Array.isArray(body && body.Vol) ? body.Vol.map(C.num).filter(function (n) { return n > 0; }) : [];
-      const valid = vol.filter(function (n) { return allowed.indexOf(n) >= 0; });
-      const finalVol = valid.length ? valid : vol;
+      const finalVol = sanitizeVol(vol);
+      if (!finalVol.length) {
+        return [C.buildResponse("SCError", { ErrCode: 1, ErrMessage: "初始地选择无效", DebugMessage: "" })];
+      }
       const w = seasonWorld().finalPreAct;
       w.serverVol[String(mySid)] = finalVol;
-      w.serverVolResult[String(mySid)] = finalVol.length ? 1 : 0;
+      w.serverVolResult[String(mySid)] = 1;
       const cs = C.ensureCross(s, "finalPreAct", function () { return {}; });
       cs.serverVol = finalVol;
       C.saveWorld();
@@ -829,10 +864,11 @@ function createSeason(api, C) {
 
     CSFinalSeasonColdResistInfoReq: function (ctx, body) {
       const s = store.get();
-      const exp = coldResistExp(s);
-      const lvl = coldResistLevelInfo(exp);
+      const res = ensureColdResistExp(s);
+      if (res.changed) C.save(s);
+      const lvl = coldResistLevelInfo(res.exp);
       return [C.buildResponse("SCFinalSeasonColdResistInfoResp", {
-        TotalExp: exp,
+        TotalExp: res.exp,
         Level: lvl.level,
         ColdResist: lvl.cold_resist
       })];
@@ -844,8 +880,10 @@ function createSeason(api, C) {
       const row = C.table("item_tbitems").find(function (r) { return C.num(r.id) === itemId; }) || null;
       const funcType = row ? C.num(row.func_type) : 0;
       const params = row && Array.isArray(row.func_params) ? row.func_params : [];
-      const gainExp = funcType === 112 ? Math.max(0, C.num(params[0])) : Math.max(0, C.num(params[0]));
-      const curExp = coldResistExp(s);
+      const gainExp = funcType === 112 ? Math.max(0, C.num(params[0])) : 0;
+      const curRes = ensureColdResistExp(s);
+      if (curRes.changed) C.save(s);
+      const curExp = curRes.exp;
       const cur = coldResistLevelInfo(curExp);
       const targetExp = curExp + gainExp;
       const target = coldResistLevelInfo(targetExp);

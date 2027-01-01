@@ -250,11 +250,45 @@ function createGuildCelebration(api, C) {
   function clockChest(g, c, s, now) {
     const before = Number(c.chest.status) || 0;
     const status = chestStatus(c, now);
-    let changed = status !== before;
+    const opened = before < 2 && status === 2;
+    let changed = status !== before || opened;
+    let newChests = [];
     if (status === 2) {
-      if (generateWaves(g, c, s, now)) changed = true;
+      const beforeLen = c.chest.chests.length;
+      if (generateWaves(g, c, s, now)) {
+        changed = true;
+        newChests = c.chest.chests.slice(beforeLen);
+      }
     }
-    return changed;
+    return { changed: changed, opened: opened, status: status, newChests: newChests };
+  }
+
+  function chestOpenNtfObj(g, c) {
+    return {
+      GuildId: Number(g.id) || 0,
+      StartTimeSec: Number(c.chest.startTimeSec) || 0,
+      EndTimeSec: Number(c.chest.endTimeSec) || 0
+    };
+  }
+
+  function chestChangedNtfObj(upserted, removed) {
+    return {
+      UpsertedChests: (upserted || []).map(chestObj),
+      RemovedChestIds: (removed || []).map(function (n) { return Number(n) || 0; }).filter(function (n) { return n > 0; })
+    };
+  }
+
+  function appendClockChestFrames(out, g, c, clock) {
+    if (!clock) return;
+    if (clock.opened) {
+      out.push({ name: "SCGuildCelebrationChestActOpenNtf", obj: chestOpenNtfObj(g, c) });
+    }
+    if (clock.newChests && clock.newChests.length) {
+      out.push({
+        name: "SCGuildCelebrationChestActChestChangedNtf",
+        obj: chestChangedNtfObj(clock.newChests, [])
+      });
+    }
   }
 
   function chestObj(chest) {
@@ -273,6 +307,15 @@ function createGuildCelebration(api, C) {
 
   function snapshotObj(g, c, roleId) {
     const ch = c.chest;
+    const myLiked = [];
+    Object.keys(ch.likedBy || {}).forEach(function (cid) {
+      const list = ch.likedBy[cid];
+      if (Array.isArray(list) && list.some(function (x) { return Number(x && x.roleId) === Number(roleId); })) {
+        const id = Number(cid) || 0;
+        if (id > 0) myLiked.push(id);
+      }
+    });
+    myLiked.sort(function (a, b) { return a - b; });
     return {
       GuildId: Number(g.id) || 0,
       StartTimeSec: Number(ch.startTimeSec) || 0,
@@ -281,7 +324,7 @@ function createGuildCelebration(api, C) {
       Claims: ch.claims.map(function (x) { return { ChestId: Number(x.ChestId) || 0, ClaimTimeMs: Number(x.ClaimTimeMs) || 0 }; }),
       LifetimeClaimCount: Number(ch.lifetimeClaimCount) || 0,
       LifetimeClaimLimit: chestLimit(),
-      MyLikedChestIds: (ch.likedBy[String(roleId)] || []).map(Number)
+      MyLikedChestIds: myLiked
     };
   }
 
@@ -320,7 +363,8 @@ function createGuildCelebration(api, C) {
       }
       const c = ensureCelebration(g);
       const now = nowSec();
-      const changed = clockChest(g, c, s, now);
+      const clock = clockChest(g, c, s, now);
+      const changed = clock.changed;
       const p = personalOf(c, roleId);
       const claimed = (c.claimedStages[String(roleId)] || []).map(Number);
       const status = chestStatus(c, now);
@@ -339,7 +383,8 @@ function createGuildCelebration(api, C) {
           DonateParticipantCount: participantCount(c)
         }
       }];
-      if (!changed) persist(g);
+      if (changed) persist(g);
+      appendClockChestFrames(out, g, c, clock);
       if (status === 2) {
         out.push({ name: "SCGuildCelebrationChestActSnapshotNtf", obj: snapshotObj(g, c, roleId) });
       }
@@ -721,12 +766,13 @@ function createGuildCelebration(api, C) {
         }];
       }
       const c = ensureCelebration(g);
-      clockChest(g, c, s, now);
+      const clock = clockChest(g, c, s, now);
       const ch = c.chest;
       const chest = ch.chests.find(function (x) { return Number(x.ChestId) === chestId; });
       const limit = chestLimit();
       let items = [];
       let claimTimeMs = 0;
+      let claimedNow = false;
       if (chest && Number(ch.status) === 2 &&
         nowMs >= Number(chest.GrantTimeMs) &&
         !ch.claims.some(function (x) { return Number(x.ChestId) === chestId; }) &&
@@ -737,6 +783,7 @@ function createGuildCelebration(api, C) {
         claimTimeMs = nowMs;
         ch.claims.push({ ChestId: chestId, ClaimTimeMs: claimTimeMs, roleId: roleId, items: items });
         ch.lifetimeClaimCount = (Number(ch.lifetimeClaimCount) || 0) + 1;
+        claimedNow = true;
         persist(g);
         store.save();
       } else {
@@ -756,6 +803,13 @@ function createGuildCelebration(api, C) {
           LifetimeClaimLimit: limit
         }
       }];
+      appendClockChestFrames(out, g, c, clock);
+      if (claimedNow && chest) {
+        out.push({
+          name: "SCGuildCelebrationChestActChestChangedNtf",
+          obj: chestChangedNtfObj([chest], [])
+        });
+      }
       if (items.length && api.itemListPush) out.push(api.itemListPush(s));
       return out;
     },
@@ -768,10 +822,13 @@ function createGuildCelebration(api, C) {
         return [{ name: "SCGuildCelebrationChestActDetailResp", obj: { ChestId: chestId } }];
       }
       const c = ensureCelebration(g);
-      clockChest(g, c, s, nowSec());
+      const clock = clockChest(g, c, s, nowSec());
       const chest = c.chest.chests.find(function (x) { return Number(x.ChestId) === chestId; });
+      const out = [];
+      appendClockChestFrames(out, g, c, clock);
       if (!chest) {
-        return [{ name: "SCGuildCelebrationChestActDetailResp", obj: { ChestId: chestId } }];
+        out.unshift({ name: "SCGuildCelebrationChestActDetailResp", obj: { ChestId: chestId } });
+        return out;
       }
       const claims = c.chest.claims
         .filter(function (x) { return Number(x.ChestId) === chestId; })
@@ -785,7 +842,7 @@ function createGuildCelebration(api, C) {
       const ownerRole = Number(chest.OwnerRoleId) > 0
         ? C.memberSimple(g, chest.OwnerRoleId, s)
         : { RoleId: 0, Name: g.name || "", GuildId: Number(g.id) || 0, GuildName: g.name || "" };
-      return [{
+      out.unshift({
         name: "SCGuildCelebrationChestActDetailResp",
         obj: {
           ChestId: chestId,
@@ -795,7 +852,8 @@ function createGuildCelebration(api, C) {
           Claims: claims,
           LikeCount: Number(chest.LikeCount) || 0
         }
-      }];
+      });
+      return out;
     },
 
     CSGuildCelebrationChestActLikeReq: function (ctx, body) {
@@ -807,22 +865,32 @@ function createGuildCelebration(api, C) {
         return [{ name: "SCGuildCelebrationChestActLikeResp", obj: { ChestId: chestId, LikeCount: 0, GuildId: 0 } }];
       }
       const c = ensureCelebration(g);
-      clockChest(g, c, s, nowSec());
+      const clock = clockChest(g, c, s, nowSec());
       const chest = c.chest.chests.find(function (x) { return Number(x.ChestId) === chestId; });
       let likeCount = 0;
+      let liked = false;
       if (chest) {
-        likeChest(c.chest, chest, roleId, (s.player && s.player.name) || "道友");
+        liked = likeChest(c.chest, chest, roleId, (s.player && s.player.name) || "道友");
         likeCount = Number(chest.LikeCount) || 0;
         persist(g);
         store.save();
       }
-      return [{
+      const out = [];
+      appendClockChestFrames(out, g, c, clock);
+      out.push({
         name: "SCGuildCelebrationChestActLikeInfoNtf",
         obj: { ChestId: chestId }
       }, {
         name: "SCGuildCelebrationChestActLikeResp",
         obj: { ChestId: chestId, LikeCount: likeCount, GuildId: Number(g.id) || 0 }
-      }];
+      });
+      if (chest && liked) {
+        out.push({
+          name: "SCGuildCelebrationChestActChestChangedNtf",
+          obj: chestChangedNtfObj([chest], [])
+        });
+      }
+      return out;
     },
 
     CSGuildCelebrationChestActLikeInfoQueryReq: function (ctx, body) {
@@ -833,7 +901,7 @@ function createGuildCelebration(api, C) {
         return [{ name: "SCGuildCelebrationChestActLikeInfoQueryResp", obj: { GuildId: guildId, LikeInfos: [] } }];
       }
       const c = ensureCelebration(g);
-      clockChest(g, c, s, nowSec());
+      const clock = clockChest(g, c, s, nowSec());
       const ids = ((body && body.ChestIds) || []).map(Number).filter(function (n) { return n > 0; });
       const infos = ids.map(function (cid) {
         const chest = c.chest.chests.find(function (x) { return Number(x.ChestId) === cid; });
@@ -846,10 +914,12 @@ function createGuildCelebration(api, C) {
           })
         };
       });
-      return [{
+      const out = [{
         name: "SCGuildCelebrationChestActLikeInfoQueryResp",
         obj: { GuildId: Number(g.id) || 0, LikeInfos: infos }
       }];
+      appendClockChestFrames(out, g, c, clock);
+      return out;
     }
   };
 

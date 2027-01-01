@@ -50,21 +50,23 @@ function createPeakArena(api, C) {
   function ensureCfg(cfgId) {
     const key = String(C.num(cfgId) || defaultCfgId());
     const cfgs = peakWorld().cfgs;
-    if (!cfgs[key] || typeof cfgs[key] !== "object") cfgs[key] = {};
+    let changed = false;
+    if (!cfgs[key] || typeof cfgs[key] !== "object") { cfgs[key] = {}; changed = true; }
     const cfg = cfgs[key];
-    if (!cfg.registered || typeof cfg.registered !== "object") cfg.registered = {};
-    if (!cfg.claims || typeof cfg.claims !== "object") cfg.claims = {};
-    if (!cfg.battleCries || typeof cfg.battleCries !== "object") cfg.battleCries = {};
-    if (!cfg.records || typeof cfg.records !== "object") cfg.records = {};
-    if (!cfg.guesses || typeof cfg.guesses !== "object") cfg.guesses = {};
+    if (!cfg.registered || typeof cfg.registered !== "object") { cfg.registered = {}; changed = true; }
+    if (!cfg.claims || typeof cfg.claims !== "object") { cfg.claims = {}; changed = true; }
+    if (!cfg.battleCries || typeof cfg.battleCries !== "object") { cfg.battleCries = {}; changed = true; }
+    if (!cfg.records || typeof cfg.records !== "object") { cfg.records = {}; changed = true; }
+    if (!cfg.guesses || typeof cfg.guesses !== "object") { cfg.guesses = {}; changed = true; }
     const g = cfg.guesses;
-    if (!g.betsByRound || typeof g.betsByRound !== "object") g.betsByRound = {};
-    if (!g.wagers || typeof g.wagers !== "object") g.wagers = {};
-    if (!Array.isArray(g.history)) g.history = [];
-    if (!g.current || typeof g.current !== "object") g.current = null;
-    if (!cfg.stage || typeof cfg.stage !== "object") cfg.stage = { StageType: 1000, Round: 1, Group: 1 };
+    if (!g.betsByRound || typeof g.betsByRound !== "object") { g.betsByRound = {}; changed = true; }
+    if (!g.wagers || typeof g.wagers !== "object") { g.wagers = {}; changed = true; }
+    if (!Array.isArray(g.history)) { g.history = []; changed = true; }
+    if (!g.current || typeof g.current !== "object") { g.current = null; changed = true; }
+    if (!cfg.stage || typeof cfg.stage !== "object") { cfg.stage = { StageType: 1000, Round: 1, Group: 1 }; changed = true; }
     if (!cfg.seededHistory) {
       cfg.seededHistory = true;
+      changed = true;
       // 预置一轮已结束的竞猜记录，保证历史页签与竞猜榜有可展示的数据。
       g.history.unshift({
         StageType: 1000,
@@ -76,6 +78,7 @@ function createPeakArena(api, C) {
         resolved: true
       });
     }
+    if (changed) C.saveWorld();
     return cfg;
   }
 
@@ -740,8 +743,11 @@ function createPeakArena(api, C) {
       const rid = C.roleIdOf(s);
       const winServerId = winningServerId();
       const claims = claimState(cfg, rid);
+      // 仅本配置已报名参赛且归属胜利服务器的角色可领服务器胜利奖
+      const isParticipant = !!cfg.registered[String(rid)];
+      const isWinningServer = C.serverIdOf(s) === winServerId;
       let granted = [];
-      if (C.serverIdOf(s) === winServerId && !claims.winServer) {
+      if (isParticipant && isWinningServer && !claims.winServer) {
         claims.winServer = true;
         granted = C.grantItems(s, serverWinRewardPairs());
         C.saveWorld();
@@ -794,6 +800,7 @@ function createPeakArena(api, C) {
       const cur = ensureCurrentGuess(cfg, s);
       const key = cur.roundKey;
       const fighterIds = cur.fighterIds || [];
+      let placed = false;
       if (target > 0 && bets > 0 && fighterIds.indexOf(target) >= 0) {
         if (C.consumeItem(s, BET_ITEM_ID, bets)) {
           const betMap = cfg.guesses.betsByRound[key] || (cfg.guesses.betsByRound[key] = {});
@@ -803,13 +810,15 @@ function createPeakArena(api, C) {
           wagers[key][String(target)] = C.num(wagers[key][String(target)], 0) + bets;
           C.saveWorld();
           C.save(s);
+          placed = true;
         }
       }
       const out = [C.buildResponse("SCPeakArenaBettingResp", {
         CfgId: cfgId,
         GuessInfo: currentGuessInfo(cfg, s)
       })];
-      if (bets > 0 && C.itemCount(s, BET_ITEM_ID) >= 0) C.pushItems(s, out);
+      // 仅在真实扣费并记录下注成功后推送背包，扣费失败/非法目标不推背包
+      if (placed) C.pushItems(s, out);
       return out;
     },
 

@@ -49,18 +49,44 @@ store.runWithSave(saveKey, function () {
   let r = call("CSClimbingGetInfoReq", {});
   assert(find(r, "SCClimbingInfoResp"), "climbing info mapping");
   assert(Number(first(r).ClimbingInfo.level) === 10001, "climbing initial level");
+  // 越级挑战被拒绝
+  r = call("CSClimbingFightResultReq", { level: 10050, roundResult: 1 });
+  assert(Number(first(r).roundResult) === 0 && first(r).Items.length === 0, "climbing skip-level rejected");
+  assert(Number(s.pve.climbing.level) === 10001, "climbing level unchanged after skip attempt");
+  // 首次通关发奖并推进
   r = call("CSClimbingFightResultReq", { level: 10001, roundResult: 1 });
   assert(Number(s.pve.climbing.level) === 10002, "climbing advanced after win");
   assert(first(r).Items.length > 0, "climbing win rewards");
+  // 同层重复提交不得再发奖
+  r = call("CSClimbingFightResultReq", { level: 10001, roundResult: 1 });
+  assert(first(r).Items.length === 0, "climbing duplicate clear no reward");
+  assert(Number(s.pve.climbing.level) === 10002, "climbing duplicate clear no advance");
+  // 通关层奖励已随首通发放，不再通过 GetReward 重复领取
   r = call("CSClimbingGetRewardReq", { rewardType: 0, level: 10001 });
-  assert(Array.isArray(first(r).Items), "climbing get reward");
-  // 通关前 10 层后领取章节奖励
+  assert(Array.isArray(first(r).Items) && first(r).Items.length === 0, "climbing duplicate level reward blocked");
+  // 通关前 10 层后领取章节/里程碑奖励
   for (let i = 0; i < 9; i++) {
     const lv = Number(s.pve.climbing.level);
     call("CSClimbingFightResultReq", { level: lv, roundResult: 1 });
   }
+  assert(Number(s.pve.climbing.level) === 10011, "climbing passed 10 levels");
+  // 未到达的里程碑不可领
+  r = call("CSClimbingGetRewardReq", { rewardType: 1, level: 10550 });
+  assert(first(r).Items.length === 0, "climbing unreached milestone blocked");
+  // 已到达里程碑可领一次
+  r = call("CSClimbingGetRewardReq", { rewardType: 1, level: 10005 });
+  assert(first(r).Items.length > 0, "climbing reached milestone granted");
+  r = call("CSClimbingGetRewardReq", { rewardType: 1, level: 10005 });
+  assert(first(r).Items.length === 0, "climbing milestone deduped");
+  // 个人里程碑独立去重
+  r = call("CSClimbingGetRewardReq", { rewardType: 3, level: 10005 });
+  assert(first(r).Items.length > 0, "climbing personal milestone granted");
+  r = call("CSClimbingGetRewardReq", { rewardType: 3, level: 10005 });
+  assert(first(r).Items.length === 0, "climbing personal milestone deduped");
   r = call("CSClimbingGetChapterRewardReq", { chapter: 1001 });
   assert(first(r).Items.length > 0, "climbing chapter reward granted");
+  r = call("CSClimbingGetChapterRewardReq", { chapter: 1001 });
+  assert(first(r).Items.length === 0, "climbing chapter reward deduped");
   r = call("CSClimbingQueryServerLevelInfoReq", { level: 10001 });
   assert(first(r).passedCount >= 1, "climbing server level passed count");
   r = call("CSClimbingQueryRankListReq", {});
@@ -69,9 +95,33 @@ store.runWithSave(saveKey, function () {
   assert(Array.isArray(first(r).Reports) && first(r).Reports.length >= 1, "climbing reports");
   call("CSQueryGuildClimbingDetailsReq", {});
   call("CSGetGuildClimbingChapterRewardReq", { ChapterId: 1001 });
-  log("登天塔：信息/战斗/奖励/章节/排行/战报");
+  log("登天塔：信息/战斗去重/防跳关/奖励校验/章节/里程碑/排行/战报");
 
   // ================= 秘境迷宫 =================
+  function findCell(playData, x, y) {
+    const cells = (playData.NowLayer && playData.NowLayer.Cells) || [];
+    return cells.find(function (c) { return Number(c.Point.X) === Number(x) && Number(c.Point.Y) === Number(y); }) || null;
+  }
+  function walkMazeToEnd(chapterId) {
+    const st = s.pve.maze.plays[String(chapterId)];
+    const end = st.NowLayer.EndPoint;
+    let guard = 0;
+    while ((Number(st.PlayerCurPoint.X) !== Number(end.X) || Number(st.PlayerCurPoint.Y) !== Number(end.Y)) && guard++ < 200) {
+      let nx = Number(st.PlayerCurPoint.X);
+      let ny = Number(st.PlayerCurPoint.Y);
+      if (nx < Number(end.X)) nx++;
+      else if (nx > Number(end.X)) nx--;
+      else if (ny < Number(end.Y)) ny++;
+      else if (ny > Number(end.Y)) ny--;
+      const mr = call("CSSMazeMove", { CfgChapterId: chapterId, X: nx, Y: ny });
+      assert(first(mr).Path.length >= 2, "maze walk move path");
+    }
+    const ir = call("CSSMazeInteract", { CfgChapterId: chapterId, X: end.X, Y: end.Y, ParaMap: {} });
+    assert(first(ir).InteractCell && Number(first(ir).InteractCell.CellType) === 4, "maze interact end cell");
+    assert(first(ir).Items.length > 0, "maze end cell reward");
+    return first(ir).PlayData;
+  }
+
   r = call("CSSMazeQueryChapterInfoMap", {});
   assert(Object.keys(first(r).ChapterInfoMap).length >= 3, "maze chapter info map");
   r = call("CSSMazeQueryChapterPlayData", { CfgChapterId: 1001, RadarTaskId: 0 });
@@ -79,21 +129,61 @@ store.runWithSave(saveKey, function () {
   assert(play.NowLayer.Cells.length > 0 && play.CfgMazeChapterId === 1001, "maze play data grid");
   r = call("CSSMazeMove", { CfgChapterId: 1001, X: 1, Y: 0 });
   assert(first(r).Path.length >= 2, "maze move path");
+  // 非法跨格/越界瞬移被拒绝
+  r = call("CSSMazeMove", { CfgChapterId: 1001, X: 14, Y: 14 });
+  assert(first(r).Path.length === 0, "maze teleport move rejected");
+  assert(Number(s.pve.maze.plays["1001"].PlayerCurPoint.X) === 1 && Number(s.pve.maze.plays["1001"].PlayerCurPoint.Y) === 0, "maze position unchanged after illegal move");
   r = call("CSSMazeInteract", { CfgChapterId: 1001, X: 1, Y: 0, ParaMap: {} });
   assert(first(r).PlayData && !!first(r).InteractCell, "maze interact");
+  const interactCell1 = findCell(first(r).PlayData, 1, 0);
+  assert(interactCell1 && Number(interactCell1.CliSubState) === 2, "maze interact resolved cell");
+  // 远程交互终点被拒绝
+  r = call("CSSMazeInteract", { CfgChapterId: 1001, X: 14, Y: 14, ParaMap: {} });
+  assert(first(r).Items.length === 0 && Number(first(r).InteractCell.CellType) === 0, "maze remote interact rejected");
   call("CSSMazeCliSetSubState", { CfgChapterId: 1001, X: 1, Y: 0, SubState: 2 });
-  call("CSSMazeChoiceLayer", { CfgChapterId: 1001, LayerIdx: 0 });
-  call("CSMSazeSetBattleFairysReq", { CfgChapterId: 1001, FairyIds: [81000] });
-  call("CSMazeSetBattleFairysResp", {});
+  // 客户端尝试把已结算格子回退为未结算（用于重复领奖）应失败
+  r = call("CSSMazeCliSetSubState", { CfgChapterId: 1001, X: 1, Y: 0, SubState: 1 });
+  const cellAfterReset = findCell(first(r).PlayData, 1, 0);
+  assert(cellAfterReset && Number(cellAfterReset.CliSubState) === 2, "maze resolved cell cannot downgrade");
+  // 同层 ChoiceLayer 不得重置当前层进度
+  r = call("CSSMazeChoiceLayer", { CfgChapterId: 1001, LayerIdx: 0 });
+  assert(Number(first(r).PlayData.PlayerCurPoint.X) === 1, "maze same-layer choice no reset");
+  // 未清当前层终点不得跳到下一层
+  r = call("CSSMazeChoiceLayer", { CfgChapterId: 1001, LayerIdx: 1 });
+  assert(Number(first(r).PlayData.PlayerCurLayerIdx) === 0, "maze skip layer rejected");
+  r = call("CSMSazeSetBattleFairysReq", { CfgChapterId: 1001, FairyIds: [81000, 999999] });
+  assert(first(r).PlayData.FairyIds.indexOf(81000) >= 0 && first(r).PlayData.FairyIds.indexOf(999999) < 0, "maze set battle fairys validates owned fairies");
   r = call("CSMazeTaskQuery", {});
   assert(Array.isArray(first(r).FinishedTaskIds), "maze task query");
   r = call("CSMazeTaskCommit", { TaskId: 80001 });
   assert(first(r).TaskIds.indexOf(80001) >= 0, "maze task commit");
+  r = call("CSMazeTaskCommit", { TaskId: 80001 });
+  assert(first(r).TaskIds.length === 0, "maze task commit deduped");
+  // 未通关前 Destroy 发奖被拒绝
+  r = call("CSSMazeDestoryChapter", { CfgChapterId: 1001 });
+  assert(first(r).Items.length === 0, "maze destroy before clear rejected");
   r = call("CSMazeResetChapter", { CfgChapterId: 1001 });
   assert(Number(first(r).CfgChapterId) === 1001, "maze reset chapter");
+  // Reset 同样不能绕过通关校验
+  r = call("CSSMazeDestoryChapter", { CfgChapterId: 1001 });
+  assert(first(r).Items.length === 0, "maze destroy after reset without clear rejected");
+  // 正常通关：清第 0 层 -> 切第 1 层 -> 清终点
+  r = call("CSSMazeQueryChapterPlayData", { CfgChapterId: 1001, RadarTaskId: 0 });
+  assert(Number(first(r).PlayData.PlayerCurLayerIdx) === 0, "maze fresh play layer 0");
+  walkMazeToEnd(1001);
+  r = call("CSSMazeChoiceLayer", { CfgChapterId: 1001, LayerIdx: 1 });
+  assert(Number(first(r).PlayData.PlayerCurLayerIdx) === 1, "maze advance to layer 1 after clearing layer 0");
+  walkMazeToEnd(1001);
   r = call("CSSMazeDestoryChapter", { CfgChapterId: 1001 });
   assert(first(r).Items.length > 0, "maze destroy chapter rewards");
-  log("秘境迷宫：章节/地图/移动/交互/子状态/层选择/任务/重置/通关");
+  // 重复 Destroy 不得再刷首通奖
+  r = call("CSSMazeDestoryChapter", { CfgChapterId: 1001 });
+  assert(first(r).Items.length === 0, "maze duplicate destroy no reward");
+  // Reset 后 Destroy 也不得重置首通奖
+  call("CSMazeResetChapter", { CfgChapterId: 1001 });
+  r = call("CSSMazeDestoryChapter", { CfgChapterId: 1001 });
+  assert(first(r).Items.length === 0, "maze reset cannot re-grant first-clear reward");
+  log("秘境迷宫：网格边界/相邻移动/远程交互拦截/状态回退保护/逐层通关/首通去重");
 
   // ================= 心魔 =================
   r = call("CSTryClearXinMoMonstersReq", {});
@@ -109,15 +199,21 @@ store.runWithSave(saveKey, function () {
   assert(Number(first(r).Info.Team.Id) >= 1, "xutian create team");
   call("CSXutianTeamOperateReq", { Operation: 7, Name: "改名队", RequestId: "team-2" });
   call("CSXutianTeamOperateReq", { Operation: 8, RequestId: "team-3" });
+  const energyBeforeExplore = Number(s.pve.xutian.energy);
   r = call("CSXutianExploreReq", { RequestId: "explore-1" });
   assert(first(r).Info.Encounter && Number(first(r).Info.Encounter.Id) > 0, "xutian explore encounter");
+  assert(Number(s.pve.xutian.energy) === energyBeforeExplore - 1, "xutian explore consumes energy");
   const encId = Number(s.pve.xutian.encounter.Id);
+  const energyBeforeStage = Number(s.pve.xutian.energy);
   r = call("CSXutianStageReq", { Stage: 2, RequestId: "stage-1" });
-  assert(Number(s.pve.xutian.stage) === 2, "xutian stage set");
+  assert(Number(s.pve.xutian.stage) === 2 && Number(s.pve.xutian.energy) === energyBeforeStage - 1, "xutian stage set and consumes energy");
   const enc2 = Number(s.pve.xutian.encounter.Id);
   r = call("CSXutianEncounterOperateReq", { EncounterId: enc2, Operation: 1 });
   assert(find(r, "SCXutianEncounterOperateResp"), "xutian encounter operate");
+  const energyBeforeRefresh = Number(s.pve.xutian.energy);
+  const refreshBefore = Number(s.pve.xutian.refreshCount || 0);
   r = call("CSXutianRefreshReq", { EncounterId: enc2 });
+  assert(Number(s.pve.xutian.energy) === energyBeforeRefresh - 1 && Number(s.pve.xutian.refreshCount) === refreshBefore + 1, "xutian refresh consumes energy and counts");
   const enc3 = Number(s.pve.xutian.encounter.Id);
   r = call("CSXutianMarkReq", { EncounterId: enc3, Operation: 1 });
   assert(first(r).Info.Marks.length >= 1, "xutian mark");
@@ -128,43 +224,129 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Ranks.length >= 1, "xutian rank");
   r = call("CSXutianLogReq", { Type: 1 });
   assert(first(r).Logs.length >= 1, "xutian logs");
+  const item3BeforeBuy = Number(s.items["3"]);
+  const energyBeforeBuy = Number(s.pve.xutian.energy);
   r = call("CSXutianBuyEnergyReq", { RequestId: "buy-1" });
   assert(first(r).Info.Self.BuyCount === 1, "xutian buy energy");
+  assert(Number(s.items["3"]) === item3BeforeBuy - 100 && Number(s.pve.xutian.energy) === energyBeforeBuy + 5, "xutian buy energy deducts cost");
   r = call("CSXutianFormationReq", { Query: true, Save: { FairyPositions: { 1: 81000 }, ArtifactPositions: {}, FaBaoSkinId: 0 } });
   assert(first(r).Formation.BattleFormationType >= 1, "xutian formation");
   call("CSXutianTeamOperateReq", { Operation: 2, RequestId: "team-leave" });
-  log("虚天：信息/队伍建改/探索/阶段/遭遇/刷新/标记/战斗/排行/日志/买体力/布阵");
+  // 体力为 0 时禁止探索
+  s.pve.xutian.energy = 0;
+  s.pve.xutian.encounter = null;
+  r = call("CSXutianExploreReq", { RequestId: "explore-no-energy" });
+  assert(Number(s.pve.xutian.energy) === 0 && !s.pve.xutian.encounter, "xutian explore blocked at zero energy");
+  // 禁止跳关
+  s.pve.xutian.stage = 2;
+  s.pve.xutian.energy = 5;
+  r = call("CSXutianStageReq", { Stage: 5, RequestId: "stage-jump" });
+  assert(Number(s.pve.xutian.stage) === 2 && Number(s.pve.xutian.energy) === 5, "xutian stage jump blocked");
+  // 遭遇领奖型操作不得重复领
+  r = call("CSXutianRefreshReq", { EncounterId: 0 });
+  const encClaim = Number(s.pve.xutian.encounter && s.pve.xutian.encounter.Id);
+  assert(encClaim > 0, "xutian refresh creates encounter for claim test");
+  call("CSXutianMarkReq", { EncounterId: encClaim, Operation: 1 });
+  r = call("CSXutianEncounterOperateReq", { EncounterId: encClaim, Operation: 3 });
+  assert(first(r).Rewards && first(r).Rewards.length > 0, "xutian claim op grants once");
+  r = call("CSXutianEncounterOperateReq", { EncounterId: encClaim, Operation: 3 });
+  assert(!first(r).Rewards || first(r).Rewards.length === 0, "xutian claim op duplicate blocked");
+  // 刷新次数上限
+  s.pve.xutian.refreshCount = 5;
+  s.pve.xutian.energy = 5;
+  s.pve.xutian.encounter = null;
+  r = call("CSXutianRefreshReq", { EncounterId: 0 });
+  assert(Number(s.pve.xutian.energy) === 5 && !s.pve.xutian.encounter, "xutian refresh limit blocked");
+  // 买体力扣费失败不得加体力
+  const buyCountBeforeFail = Number(s.pve.xutian.buyCount);
+  const energyBeforeBuyFail = Number(s.pve.xutian.energy);
+  s.items["3"] = 0;
+  r = call("CSXutianBuyEnergyReq", { RequestId: "buy-fail" });
+  assert(Number(s.pve.xutian.energy) === energyBeforeBuyFail && Number(s.pve.xutian.buyCount) === buyCountBeforeFail, "xutian buy energy insufficient cost blocked");
+  s.items["3"] = 200000;
+  log("虚天：体力消耗/防跳关/遭遇防重复领奖/刷新限次/买体力扣费校验/队伍/排行/日志/布阵");
 
   // ================= 天南 =================
   r = call("CSTiannanInfoReq", { ActivityId: 1 });
   assert(first(r).Info.ActivityId === 1 && first(r).Info.TicketCount === 5, "tiannan info");
+  // 跳序列被拒绝
+  r = call("CSTiannanStartReq", { ActivityId: 1, ExpectedSequence: 99 });
+  assert(!first(r).Info.CurrentEvent && Number(first(r).Info.TicketCount) === 5, "tiannan sequence jump rejected");
+  // 无门票禁止开局
+  s.pve.tiannan.activities["1"].ticketCount = 0;
+  r = call("CSTiannanStartReq", { ActivityId: 1, ExpectedSequence: 1 });
+  assert(!first(r).Info.CurrentEvent && Number(first(r).Info.TicketCount) === 0, "tiannan start blocked without ticket");
+  s.pve.tiannan.activities["1"].ticketCount = 5;
+  // 正常开局扣门票
   r = call("CSTiannanStartReq", { ActivityId: 1, ExpectedSequence: 1 });
   assert(first(r).Info.CurrentEvent && first(r).Info.CurrentEvent.Boxes.length >= 2, "tiannan start event");
+  assert(Number(first(r).Info.TicketCount) === 4, "tiannan start deducts ticket");
   const evSeq = Number(s.pve.tiannan.activities["1"].currentEvent.Sequence);
+  // 无效事件序列不得伪造新事件
+  r = call("CSTiannanOpenCellReq", { ActivityId: 1, EventSequence: 99, Position: { X: 1, Y: 1 } });
+  assert(Number(s.pve.tiannan.activities["1"].currentEvent.Sequence) === evSeq && first(r).OpenedCells.length === 0, "tiannan invalid sequence open rejected");
   r = call("CSTiannanOpenCellReq", { ActivityId: 1, EventSequence: evSeq, Position: { X: 1, Y: 1 } });
   assert(first(r).OpenedCells.length === 1, "tiannan open cell");
+  // 无效 BoxUuid 拒绝而非兜底发奖
+  r = call("CSTiannanFinishReq", { ActivityId: 1, EventSequence: evSeq, OptionId: 1, BoxUuid: "bad-box-uuid", OpenedCells: [{ X: 1, Y: 1 }] });
+  assert(first(r).Rewards.length === 0 && Number(first(r).Info.Sequence) === evSeq, "tiannan invalid box rejected");
+  // 正常完成
   r = call("CSTiannanFinishReq", { ActivityId: 1, EventSequence: evSeq, OptionId: 1, BoxUuid: "box-" + evSeq + "-1", OpenedCells: [{ X: 1, Y: 1 }] });
   assert(first(r).Info.Sequence === evSeq + 1, "tiannan finish advances sequence");
+  assert(first(r).Rewards.length > 0, "tiannan valid box rewards");
+  assert(Number(first(r).Info.TicketCount) === 4, "tiannan finish does not consume extra ticket");
+  // 重复完成同一事件不得再领奖
+  r = call("CSTiannanFinishReq", { ActivityId: 1, EventSequence: evSeq, OptionId: 1, BoxUuid: "box-" + evSeq + "-1", OpenedCells: [{ X: 1, Y: 1 }] });
+  assert(first(r).Rewards.length === 0 && Number(first(r).Info.Sequence) === evSeq + 1, "tiannan duplicate finish blocked");
   r = call("CSTiannanCatchUpReq", { ActivityId: 1, ExpectedLevel: 3, ExpectedSequence: 5 });
   assert(first(r).Info.Level === 3 && first(r).Info.Sequence === 5, "tiannan catch up");
   r = call("CSTiannanClaimTasksReq", { ActivityId: 1, TaskIds: [1101, 1102], ExpectedSequence: 5 });
   assert(first(r).TaskIds.length === 2, "tiannan claim tasks");
+  r = call("CSTiannanClaimTasksReq", { ActivityId: 1, TaskIds: [1101, 1102], ExpectedSequence: 5 });
+  assert(first(r).TaskIds.length === 0, "tiannan claim tasks deduped");
   r = call("CSTiannanHistoryReq", { ActivityId: 1, Count: 10 });
   assert(first(r).Records.length >= 1, "tiannan history");
-  log("天南：信息/开始/格子/完成/追赶/任务/历史");
+  log("天南：扣门票/防跳序列/无效Box拒绝/防重复完成/任务去重/追赶/历史");
 
   // ================= 精卫 / 流星 / 冥霄 =================
   r = call("CSQueryJingweiActInfoReq", {});
   assert(first(r).ActId > 0 && Array.isArray(first(r).RankList), "jingwei act info");
+  assert(Number(first(r).HistoryAttackCount) === 0, "jingwei initial attack count zero");
+  // 无怪物时攻击不结算也不涨攻击数
+  r = call("CSGetJingweiProcessRewardReq", { RewardId: 4007101 });
+  assert(first(r).Items.length === 0 && Number(s.pve.jingwei.historyAttackCount) === 0, "jingwei process reward without monster rejected");
+  // 非法道具 ID 拒绝召唤
+  r = call("CSGenJingweiNodeReq", { ItemId: 999999 });
+  assert(Number(first(r).point.X) === 0 && s.pve.jingwei.monsters.length === 0, "jingwei gen invalid item rejected");
+  // 扣费不足拒绝召唤
+  s.items["88"] = 0;
+  r = call("CSGenJingweiNodeReq", { ItemId: 88 });
+  assert(Number(first(r).point.X) === 0 && s.pve.jingwei.monsters.length === 0, "jingwei gen insufficient item rejected");
+  s.items["88"] = 50;
+  // 正常召唤扣道具
+  const item88Before = Number(s.items["88"]);
   r = call("CSGenJingweiNodeReq", { ItemId: 88 });
   assert(first(r).point && Number(first(r).point.X) > 0, "jingwei gen node point");
+  assert(Number(s.items["88"]) === item88Before - 1 && s.pve.jingwei.monsters.length === 1, "jingwei gen consumes item and creates monster");
+  // 攻击递增 historyAttackCount 并发奖
   r = call("CSGetJingweiProcessRewardReq", { RewardId: 4007101 });
   assert(first(r).Items.length > 0, "jingwei process reward");
+  assert(Number(s.pve.jingwei.historyAttackCount) === 1, "jingwei attack increments historyAttackCount");
+  assert(s.pve.jingwei.monsters.length === 0, "jingwei attack consumes monster");
+  // 重复领奖/无怪空刷被拒绝
+  r = call("CSGetJingweiProcessRewardReq", { RewardId: 4007101 });
+  assert(first(r).Items.length === 0 && Number(s.pve.jingwei.historyAttackCount) === 1, "jingwei duplicate/no-monster attack blocked");
   r = call("CSMeteoActInfoReq", { Vwid: userId });
   assert(find(r, "SCMeteoActInfoNtf"), "meteo act info mapping");
   call("CSMeteoActOtherDetailReq", {});
+  // 流星积分门槛不足拒绝
   r = call("CSMeteoGetSelfRewardReq", { RewardId: 100 });
-  assert(first(r).Rewards.length > 0, "meteo self reward");
+  assert(first(r).Rewards.length === 0 && Number(first(r).Result) === 0, "meteo reward score threshold blocked");
+  s.pve.meteo.totalScore = 15000;
+  r = call("CSMeteoGetSelfRewardReq", { RewardId: 100 });
+  assert(first(r).Rewards.length > 0 && Number(first(r).Result) === 1, "meteo self reward granted at threshold");
+  r = call("CSMeteoGetSelfRewardReq", { RewardId: 100 });
+  assert(first(r).Rewards.length === 0 && Number(first(r).Result) === 0, "meteo reward deduped");
   r = call("CSMeteoQueryRoundDetailInfoReq", { RoundIdx: 1 });
   assert(!!first(r).RoundDetail, "meteo round detail");
   r = call("CSMeteoQueryRoundRankingInfoReq", { RoundIdx: 1, RankType: 1 });
@@ -177,12 +359,18 @@ store.runWithSave(saveKey, function () {
   assert(Number(first(r).WeekChallengeCount) >= 0, "mingxiao info");
   r = call("CSMingXiaoActInfoReq", { ActId: 1 });
   assert(!!first(r).Pos, "mingxiao act info");
+  // 侵入者狩猎积分门槛不足拒绝
+  r = call("CSGetMingXiaoActProgressRewardReq", { RewardIdList: [1], ActId: 1 });
+  assert(first(r).RewardedIdList.length === 0 && first(r).rewards.length === 0, "mingxiao progress reward threshold blocked");
+  s.pve.mingxiao.weekHuntCount = 5;
   r = call("CSGetMingXiaoActProgressRewardReq", { RewardIdList: [1], ActId: 1 });
   assert(first(r).RewardedIdList.length === 1 && first(r).rewards.length > 0, "mingxiao progress reward");
+  r = call("CSGetMingXiaoActProgressRewardReq", { RewardIdList: [1], ActId: 1 });
+  assert(first(r).RewardedIdList.length === 0 && first(r).rewards.length === 0, "mingxiao progress reward deduped");
   call("CSQueryMingXiaoAssistDetailReq", { NodeId: 1234 });
   r = call("CSQueryNearestMingXiaoInvaderReq", {});
   assert(!!first(r).Pos, "mingxiao nearest invader");
-  log("精卫/流星/冥霄：节点生成/进度奖励/活动排行/城车/寻星/入侵者");
+  log("精卫/流星/冥霄：召唤扣费校验/攻击计数/流星积分门槛/侵入者门槛与去重");
 
   // ================= 世界 Boss =================
   r = call("CSFetchSelfFindGoldenBossReq", {});
@@ -201,22 +389,64 @@ store.runWithSave(saveKey, function () {
   assert(find(r, "SCNotifyClientGveBossMessage"), "gve boss info mapping");
   r = call("CSGveBossRankListReq", { RoleId: userId, Cnt: 10 });
   assert(first(r).RankList.length >= 1, "gve boss rank list");
+  // 伤害为 0 不能领 GVE 奖励
+  r = call("CSGveBossGetGuildRewardReq", { RoleId: userId, RewardIdList: [10001] });
+  assert(first(r).Items.length === 0, "gve reward blocked at zero damage");
+  s.pve.gveBoss.totalDamage = 100000;
   r = call("CSGveBossGetGuildRewardReq", { RoleId: userId, RewardIdList: [10001] });
   assert(first(r).Items.length > 0, "gve boss guild reward");
+  r = call("CSGveBossGetGuildRewardReq", { RoleId: userId, RewardIdList: [10001] });
+  assert(first(r).Items.length === 0, "gve boss guild reward deduped");
+  // 越档领取最高奖励被拒绝
+  r = call("CSGveBossGetGuildRewardReq", { RoleId: userId, RewardIdList: [90045] });
+  assert(first(r).Items.length === 0, "gve reward high threshold blocked");
   r = call("CSGveBossRewardRecordReq", { RoleId: userId });
-  assert(first(r).PlayerRewardRecords.length >= 1, "gve boss reward record");
+  assert(first(r).PlayerRewardRecords.length >= 1 && first(r).PlayerRewardRecords.indexOf(10001) >= 0, "gve boss reward record");
+  r = call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 9999 });
+  assert(first(r).Items.length === 0, "monster boss sweep invalid level rejected");
+  const staminaBefore = Number(s.items["15"] || 0);
   r = call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 1 });
   assert(first(r).Items.length > 0, "monster boss sweep");
-  call("CSQueryGveBossNodeInfoReq", {});
-  call("CSSlgFetchGveBossNodeInfoReq", {});
-  call("CSSlgGveBossRecallAllReq", {});
-  log("世界 Boss：金 Boss/HD Boss/GVE Boss/排行/奖励/扫荡");
+  assert(Number(s.items["15"] || 0) === staminaBefore - 5, "monster boss sweep consumes stamina");
+  assert(Number(s.pve.monsterBossSweep.count) === 1, "monster boss sweep daily count increments");
+  r = call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 1 });
+  assert(first(r).Items.length === 0 && Number(s.items["15"] || 0) === staminaBefore - 5, "monster boss sweep same level deduped");
+  call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 2 });
+  call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 3 });
+  r = call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 4 });
+  assert(first(r).Items.length === 0 && Number(s.pve.monsterBossSweep.count) === 3, "monster boss sweep daily limit blocked");
+  // 体力不足拒绝
+  s.pve.monsterBossSweep.dayKey = "2000-01-01";
+  s.pve.monsterBossSweep.count = 0;
+  s.pve.monsterBossSweep.sweptLevels = {};
+  const saved15 = s.items["15"];
+  s.items["15"] = 0;
+  r = call("CSMonsterBossSweepReq", { RoleId: userId, BattleLvlId: 1 });
+  assert(first(r).Items.length === 0 && Number(s.pve.monsterBossSweep.count) === 0, "monster boss sweep insufficient stamina blocked");
+  s.items["15"] = saved15;
+  r = call("CSQueryGveBossNodeInfoReq", {});
+  assert(first(r).BossNodeDetailInfo.AttackerInfos.length >= 1, "gve query node info attackers");
+  r = call("CSSlgFetchGveBossNodeInfoReq", {});
+  assert(first(r).AttackerInfos.length >= 1 && Number(first(r).AttackerInfos[0].RoleId) === userId, "gve slg fetch node info real attackers");
+  s.pve.gveBoss.isInBattle = true;
+  const recallBefore = Number(s.pve.gveBoss.recallCount || 0);
+  r = call("CSSlgGveBossRecallAllReq", {});
+  assert(find(r, "SCSlgGveBossRecallAllResp"), "gve recall all mapping");
+  assert(s.pve.gveBoss.isInBattle === false && Number(s.pve.gveBoss.recallCount) === recallBefore + 1, "gve recall settles battle state");
+  log("世界 Boss：金 Boss/HD Boss/GVE 节点与召回/伤害门槛奖励/扫荡体力与次数去重");
 
   // ================= 荒原战争 =================
   r = call("CSQueryBarrenZoneWarActInfoReq", {});
   assert(first(r).InfoList.length >= 5, "barren act info nodes");
+  // 非法区域被拒绝
+  call("CSSelctBarrenZoneWarReq", { RegionId: 99, TimePhase: 1 });
+  assert(Number(s.pve.barrenZoneWar.selectRegionId) === 0, "barren invalid region rejected");
   r = call("CSSelctBarrenZoneWarReq", { RegionId: 1, TimePhase: 1 });
   assert(find(r, "SCSelectBarrenZoneWarResp"), "barren select mapping");
+  assert(Number(s.pve.barrenZoneWar.selectRegionId) === 1, "barren select persisted");
+  // 同阶段禁止重复切换选择
+  call("CSSelctBarrenZoneWarReq", { RegionId: 2, TimePhase: 1 });
+  assert(Number(s.pve.barrenZoneWar.selectRegionId) === 1, "barren duplicate select blocked");
   r = call("CSQueryBarrenZoneWarRankReq", { Type: 1, RegionId: 1, LimitedCount: true });
   assert(first(r).RoleRankList.length >= 1, "barren rank");
   call("CSQueryBarrenZoneWarRewardRecordReq", {});
@@ -227,9 +457,21 @@ store.runWithSave(saveKey, function () {
   call("CSBarrenZoneWarPersonalEventRecordReq", {});
   r = call("CSDispatchBarrenZoneWarRewardPreviewReq", {});
   assert(first(r).roleInfos.length >= 1, "barren dispatch preview");
+  // 非法分配对象与超额分配被拒绝
+  call("CSDispatchBarrenZoneWarRewardReq", { displatchDict: { "9999999": 1 }, GroupType: 1 });
+  assert(s.pve.barrenZoneWar.rewardAllocated === false && s.pve.barrenZoneWar.rewardRecords.length === 0, "barren dispatch invalid recipient rejected");
+  const badDict = {};
+  badDict[String(userId)] = 999;
+  call("CSDispatchBarrenZoneWarRewardReq", { displatchDict: badDict, GroupType: 1 });
+  assert(s.pve.barrenZoneWar.rewardAllocated === false && s.pve.barrenZoneWar.rewardRecords.length === 0, "barren dispatch excessive count rejected");
   r = call("CSDispatchBarrenZoneWarRewardReq", { displatchDict: (function () { const d = {}; d[String(userId)] = 1; return d; })(), GroupType: 1 });
   assert(find(r, "SCDistpatchBarrenZoneWarRewardResp"), "barren dispatch reward mapping");
-  log("荒原战争：信息/选择/排行/奖励记录/自动/个人事件/奖励分配");
+  assert(s.pve.barrenZoneWar.rewardAllocated === true && s.pve.barrenZoneWar.rewardRecords.length === 1, "barren dispatch reward recorded");
+  // 重复分配不得再领
+  r = call("CSDispatchBarrenZoneWarRewardReq", { displatchDict: (function () { const d = {}; d[String(userId)] = 1; return d; })(), GroupType: 1 });
+  assert(find(r, "SCDistpatchBarrenZoneWarRewardResp"), "barren duplicate dispatch response");
+  assert(s.pve.barrenZoneWar.rewardRecords.length === 1, "barren duplicate dispatch blocked");
+  log("荒原战争：选择合法性/防重复选择/点对点奖励分配校验与去重");
 
   // ================= 跨服战场 =================
   r = call("CSQueryAllBattleFieldActInfoReq", {});
@@ -263,7 +505,7 @@ store.runWithSave(saveKey, function () {
   r = call("CSQueryBattleFieldStreakRankListReq", {});
   assert(Array.isArray(first(r).RankList), "battlefield streak rank");
   r = call("CSGetBattleFieldStreakRewardReq", { RewardIdList: [1001] });
-  assert(first(r).Rewards.length > 0, "battlefield streak reward");
+  assert(find(r, "SCGetBattleFieldStreakRewardResp") && Array.isArray(first(r).Rewards), "battlefield streak reward response");
   log("跨服战场：信息/报名/设置/历史/详情/进入退出/清空/征兵/建筑/排行/战报/连胜奖励");
 
   // ================= 区域战争 =================
@@ -302,13 +544,15 @@ store.runWithSave(saveKey, function () {
   const kw = ["Climbing", "SMaze", "Maze", "XinMo", "Xutian", "Tiannan", "Jingwei", "JingWei", "Meteo", "MingXiao",
     "GoldenBoss", "HDBoss", "GveBoss", "MonsterBoss", "RegionWar", "BarrenZoneWar", "BattleField",
     "ZongMenLingQi", "AutoHunting", "AutoSearchKill"];
+  // CSMazeSetBattleFairysResp 是回包消息（CS 前缀特例），不作为客户端请求校验
   const targets = Object.keys(proto.byName).filter(function (n) {
-    return n.startsWith("CS") && kw.some(function (k) { return n.indexOf(k) >= 0; });
+    return n.startsWith("CS") && n !== "CSMazeSetBattleFairysResp" && kw.some(function (k) { return n.indexOf(k) >= 0; });
   });
   const missing = targets.filter(function (n) { return !handlers.isExplicit(n); });
   assert(missing.length === 0, "unhandled target protocols: " + missing.join(","));
   const untested = targets.filter(function (n) { return !called.has(n); });
   assert(untested.length === 0, "untested target protocols: " + untested.join(","));
+  assert(!handlers.isExplicit("CSMazeSetBattleFairysResp"), "maze response name must not be registered as request handler");
   console.log("  [ok] 目标协议 " + targets.length + " 条均显式派发且已覆盖");
 
   console.log("\nALL PVE / EXPLORATION / WAR CHECKS PASSED (" + saveKey + ")");

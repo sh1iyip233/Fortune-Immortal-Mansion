@@ -11,6 +11,8 @@
 const store = require("./lib/store");
 const handlers = require("./lib/handlers");
 const proto = require("./lib/proto");
+const config = require("./lib/config");
+const createSpiritPool = require("./lib/guild_spirit_pool");
 
 function assert(cond, msg) {
   if (!cond) throw new Error("ASSERT FAILED: " + msg);
@@ -178,6 +180,11 @@ store.runWithSave(saveKey, function () {
   assert(info.ChestActStatus === 2 && Number(info.AppointedOpenSec) === nowSec - 900, "chest act opened");
   const snap = find(r, "SCGuildCelebrationChestActSnapshotNtf");
   assert(snap && snap.obj.Chests.length >= 30, "snapshot generated waves");
+  assert(snap.obj.MyLikedChestIds.length === 0, "snapshot initially no liked chests");
+  const openNtf = find(r, "SCGuildCelebrationChestActOpenNtf");
+  assert(openNtf && Number(openNtf.obj.GuildId) === Number(g.id) && Number(openNtf.obj.StartTimeSec) > 0, "chest act open ntf pushed");
+  const changedNtf0 = find(r, "SCGuildCelebrationChestActChestChangedNtf");
+  assert(changedNtf0 && changedNtf0.obj.UpsertedChests.length >= 30, "chest changed ntf pushed on wave generation");
   const chests = g.celebration.chest.chests;
   assert(chests.length >= 30, "chests persisted");
   const chestId = Number(chests[0].ChestId);
@@ -190,6 +197,13 @@ store.runWithSave(saveKey, function () {
   let likeResp = find(r, "SCGuildCelebrationChestActLikeResp");
   assert(likeResp && likeResp.obj.LikeCount === 1 && Number(likeResp.obj.GuildId) === Number(g.id), "chest like");
   assert(find(r, "SCGuildCelebrationChestActLikeInfoNtf"), "chest like info ntf");
+  const likeChanged = find(r, "SCGuildCelebrationChestActChestChangedNtf");
+  assert(likeChanged && likeChanged.obj.UpsertedChests.some(function (c) { return Number(c.ChestId) === chestId && Number(c.LikeCount) === 1; }), "chest like pushes chest changed ntf");
+
+  // 快照 MyLikedChestIds 必须按角色正确读取（修复原先写 [chestId] 读 [roleId] 错位）
+  r = call("CSGuildCelebrationInfoReq", { GuildId: g.id });
+  const snapAfterLike = find(r, "SCGuildCelebrationChestActSnapshotNtf");
+  assert(snapAfterLike && snapAfterLike.obj.MyLikedChestIds.indexOf(chestId) >= 0, "snapshot shows my liked chest id");
 
   r = call("CSGuildCelebrationChestActLikeInfoQueryReq", { GuildId: g.id, ChestIds: [chestId] });
   let li = first(r);
@@ -222,6 +236,62 @@ store.runWithSave(saveKey, function () {
   asB(function () { call("CSGuildApplyJoinReq", { GuildId: g.id }); });
   call("CSGuildHandleApplyPlayerReq", { Target: userIdB, IsAccept: true });
   assert(g.members.some(function (m) { return Number(m.roleId) === userIdB; }), "member B joined guild");
+
+  // ================= 仙门灵池 / 赐福 / 莲花（安全修复回归） =================
+  const lvRows = config.rawTable("alliancegift_tballiancegiftdroplv");
+  assert(createSpiritPool.levelForExp(lvRows, 0) === 1, "poolLevel exp 0 -> lv1");
+  assert(createSpiritPool.levelForExp(lvRows, 149999) === 1, "poolLevel 149999 -> lv1 (no double accumulation)");
+  assert(createSpiritPool.levelForExp(lvRows, 150000) === 2, "poolLevel 150000 -> lv2");
+  assert(createSpiritPool.levelForExp(lvRows, 250000) === 3, "poolLevel 250000 -> lv3");
+  delete s.items["642"]; delete s.items["634"]; delete s.items["635"];
+  // 付费赐福缺少配置消耗道具时拒绝
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 6 });
+  assert(Number(first(r).BlessingUniqueId) === 0, "send paid blessing without cost item rejected");
+  assert(Number(g.spiritPoolExp || 0) === 0, "rejected blessing does not add exp");
+  // 冒用他人 RoleId 发送被拒绝
+  s.items["634"] = 2;
+  r = call("CSSendBlessReq", { RoleId: userIdB, CfgId: 10001 });
+  assert(Number(first(r).BlessingUniqueId) === 0, "send blessing with impersonated roleId rejected");
+  // 未配置消耗的付费档位被拒绝
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 2731 });
+  assert(Number(first(r).BlessingUniqueId) === 0, "unconfigured paid tier rejected");
+  // 正常发送付费赐福：扣对应配置道具（642）并增加经验，推送灵池通知
+  s.items["642"] = 1;
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 6 });
+  const spUid6 = Number(first(r).BlessingUniqueId);
+  assert(spUid6 > 0 && Number(s.items["642"] || 0) === 0, "paid blessing consumes configured cost");
+  assert(Number(g.spiritPoolExp) === 50, "paid blessing adds exp");
+  assert(find(r, "SCGuildSpiritPoolNotifyNewResp") && find(r, "SCGuildSpiritPoolNotifyResp"), "send blessing pushes spirit pool notify");
+  // 正常发送每日赐福（消耗 634）
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 10001 });
+  const spUidNormal = Number(first(r).BlessingUniqueId);
+  assert(spUidNormal > 0 && Number(s.items["634"] || 0) === 1, "normal blessing consumes configured cost");
+  assert(Number(g.spiritPoolExp) === 60, "normal blessing adds exp");
+  // 禁止领取自己发送的赐福
+  r = call("CSBlessingTakeNewReq", { RoleId: userId, BlessingUniqueId: spUid6 });
+  assert(Object.keys(first(r).Rewards || {}).length === 0, "cannot take own blessing");
+  // 同门乙可以领取甲的赐福
+  r = asB(function () { return call("CSBlessingTakeNewReq", { RoleId: userIdB, BlessingUniqueId: spUid6 }); });
+  assert(Object.keys(first(r).Rewards || {}).length > 0 && find(r, "SCGuildSpiritPoolNotifyNewResp"), "other member takes blessing");
+  // 每日领取上限（300）生效
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 10001 });
+  const spUidNormal2 = Number(first(r).BlessingUniqueId);
+  assert(spUidNormal2 > 0, "second normal blessing sent");
+  const todayKey = new Date().toISOString().slice(0, 10);
+  g.spiritPool.takeDaily = { day: todayKey, counts: {} };
+  g.spiritPool.takeDaily.counts[String(userIdB)] = 300;
+  r = asB(function () { return call("CSBlessingTakeBatchNewReq", { ChestType: 0 }); });
+  assert(Number(first(r).GiftCount) === 0, "batch take respects daily limit");
+  g.spiritPool.takeDaily.counts[String(userIdB)] = 0;
+  r = asB(function () { return call("CSBlessingTakeBatchNewReq", { ChestType: 0 }); });
+  assert(Number(first(r).GiftCount) === 2 && Object.keys(first(r).Rewards || {}).length > 0, "batch take succeeds under limit");
+  // 一键领取忽略自己发送的赐福
+  s.items["634"] = 1;
+  r = call("CSSendBlessReq", { RoleId: userId, CfgId: 10001 });
+  assert(Number(first(r).BlessingUniqueId) > 0, "own normal blessing sent");
+  r = call("CSBlessingTakeBatchNewReq", { ChestType: 0 });
+  assert(Number(first(r).GiftCount) === 0, "batch take skips own blessing");
+  log("仙门灵池：等级阈值/付费消耗/防冒充/领取上限/通知推送");
 
   // 成员入盟时间超过 train_limit_time(4h) 才能登上仙门飞舟
   g.members.forEach(function (m) { m.joinTimestamp = Date.now() - 10 * 3600 * 1000; });
@@ -281,8 +351,32 @@ store.runWithSave(saveKey, function () {
   let army = first(r);
   assert(army.ArmyDetails.length === 3 && army.ArmyDetails[0].Fairys.length > 0 && army.ArmyDetails[0].Combat > 0, "guild boat army info");
 
-  // 掠夺预告 / 换阵 / 掠夺（目标为其他仙门）
+  // 掠夺预告 / 换阵 / 掠夺（目标为真实存在的其他仙门，禁止合成不存在的敌船）
+  const saveKeyE = "u_" + (userId + 10) + "_s_1";
+  const userIdE = userId + 10;
+  let se = null;
+  store.runWithSave(saveKeyE, function () {
+    se = store.loadSave(saveKeyE, { userId: userIdE, serverId: 1, roleId: userIdE, name: "敌对道友" });
+    se.items = Object.assign({}, se.items, { 2: 100000 });
+  });
+  function asE(fn) { return store.runWithSave(saveKeyE, function () { return fn(se); }); }
+  asE(function () {
+    const re = call("CSCreateGuildReq", { GuildName: ("敌" + String(userIdE)).slice(0, 6) });
+    assert(first(re).Result === 0 && Number(first(re).NewGuildId) > 0, "enemy guild create");
+    const rq = call("CSQueryGuildFairyBoatReq", {});
+    assert(rq[0].obj.Boat.length >= 1, "enemy guild boat created");
+    if (se.guild && se.guild.members && se.guild.members[0]) se.guild.members[0].battleScore = 100;
+    se.guild.fairyBoat.boats[0].guardRoleId = userIdE;
+  });
+  const enemyGuildId = Number(se.guild.id);
+  const enemyBoatUid = Number(se.guild.fairyBoat.boats[0].uid);
+
+  // 不存在的敌对仙门不可预览/攻击
   r = call("CSAttackGuildFairyBoatPreviewReq", { Id: 5001, GuildId: 99999, Vwid: 1 });
+  let atkPrevBad = first(r);
+  assert(!atkPrevBad.EnemyRoleSimple.RoleId && atkPrevBad.EnemyArmyDetail.length === 0, "preview nonexistent guild rejected/empty");
+
+  r = call("CSAttackGuildFairyBoatPreviewReq", { Id: enemyBoatUid, GuildId: enemyGuildId, Vwid: 1 });
   let atkPrev = first(r);
   assert(atkPrev.SelfRoleSimple.RoleId === userId && atkPrev.EnemyRoleSimple.RoleId > 0, "attack preview roles");
   assert(atkPrev.SelfArmyDetail[0].Fairys.length > 0 && atkPrev.SelfArmyDetail[0].Combat > 0, "attack preview self army non-empty");
@@ -294,17 +388,35 @@ store.runWithSave(saveKey, function () {
     sw.SelfArmyDetail.some(function (d) { return Number(d.FormationType) === 120002; }), "switch formation keeps both types");
 
   r = call("CSAttackGuildFairyBoatReq", { Id: 5001, GuildId: 99999, Vwid: 1 });
+  assert(first(r).ErrCode !== 0 && first(r).Items.length === 0, "attack nonexistent guild rejected");
+
+  r = call("CSAttackGuildFairyBoatReq", { Id: enemyBoatUid, GuildId: enemyGuildId, Vwid: 1 });
   let atk = first(r);
   assert(atk.ErrCode === 0 && atk.result === 1, "attack guild boat win");
   assert(atk.BattleResult.length === 3 && atk.BattleResult.every(function (b) { return Number(b.WinFormationType) === Number(b.LeftFormationType); }), "attack battle result");
   assert(atk.Items.length > 0, "attack yields rob rewards");
+  assert(Number(se.guild.fairyBoat.boats[0].robCount) === 1 && se.guild.fairyBoat.boats[0].fightRecords.length === 1, "attack state persisted on target boat");
+
+  // 目标飞舟被打劫次数达到上限后拒绝
+  se.guild.fairyBoat.boats[0].robCount = 2;
+  r = call("CSAttackGuildFairyBoatReq", { Id: enemyBoatUid, GuildId: enemyGuildId, Vwid: 1 });
+  assert(first(r).ErrCode === 3 && first(r).Items.length === 0, "target boat rob limit enforced");
+  se.guild.fairyBoat.boats[0].robCount = 1;
+  // 每日攻击次数达到上限后拒绝
+  const dailySnap = Object.assign({}, s.guildBoatDaily);
+  s.guildBoatDaily.attackCount = 10;
+  r = call("CSAttackGuildFairyBoatReq", { Id: enemyBoatUid, GuildId: enemyGuildId, Vwid: 1 });
+  assert(first(r).ErrCode === 2 && first(r).Items.length === 0, "daily attack limit enforced");
+  s.guildBoatDaily = dailySnap;
   log("仙门飞舟：查询/任命预览/守护者/登舱/感谢/刷新/阵型/掠夺");
 
   // 飞舟详情（本盟 + 分享查询）
   r = call("CSQueryGuildFairyBoatDetailReq", { Vwid: 1, NodeId: boatUid, GuildId: g.id });
   assert(Number(first(r).Boat.UId) === boatUid && first(r).Boat.ParticipateInfos.length === 5, "guild boat detail");
+  r = call("CSQueryGuildFairyBoatFromShareReq", { Vwid: 1, NodeId: enemyBoatUid, GuildId: enemyGuildId });
+  assert(first(r).Boat.IsFromShare === true && Number(first(r).Boat.UId) === enemyBoatUid, "guild boat from share");
   r = call("CSQueryGuildFairyBoatFromShareReq", { Vwid: 1, NodeId: 5001, GuildId: 99999 });
-  assert(first(r).Boat.IsFromShare === true && Number(first(r).Boat.UId) === 5001, "guild boat from share");
+  assert(!first(r).Boat.UId, "nonexistent guild shared boat rejected/empty");
 
   // 同门乙（守护者）打开感谢列表并领取仙舟令
   asB(function () {
@@ -316,11 +428,21 @@ store.runWithSave(saveKey, function () {
   r = call("CSQueryGuildFairyBoatDetailReq", { Vwid: 1, NodeId: boatUid, GuildId: g.id });
   assert(first(r).Boat.ThankInfoList[0].IsRecieved === true, "thank marked received");
 
-  // 付费金舟：立即出航的金色飞舟（全 6 品质船舱）与购买次数
+  // 付费金舟：必须消耗玄金鲲鹏令（900/901），无效/无道具时不发舟
+  delete s.items["900"]; delete s.items["901"];
+  r = call("CSSetOutPaidGuildFairyBoatReq", {});
+  assert(find(r, "SCSetOutPaidGuildFairyBoatResp"), "paid guild boat response");
+  let paidQuery0 = find(r, "SCQueryGuildFairyBoatResp");
+  assert(paidQuery0 && Number(paidQuery0.obj.SetOutPaidGuildFairyBoatCount) === 0, "paid guild boat rejected without item");
+  assert(!paidQuery0.obj.Boat.some(function (b) { return Number(b.GuildBoatType) === 2 && Number(b.EndTimeMs) > 0; }), "no golden boat without cost item");
+
+  s.items["900"] = 1;
+  s.items["901"] = 1;
   r = call("CSSetOutPaidGuildFairyBoatReq", {});
   assert(find(r, "SCSetOutPaidGuildFairyBoatResp"), "paid guild boat response");
   let paidQuery = find(r, "SCQueryGuildFairyBoatResp");
   assert(paidQuery && Number(paidQuery.obj.SetOutPaidGuildFairyBoatCount) === 1, "paid guild boat count");
+  assert(Number(s.items["900"] || 0) === 0 && Number(s.items["901"] || 0) === 1, "paid golden boat consumes configured item");
   const goldBoat = paidQuery.obj.Boat.find(function (b) { return Number(b.GuildBoatType) === 2 && Number(b.EndTimeMs) > 0; });
   assert(goldBoat && goldBoat.ParticipateInfos.every(function (c) { return Number(c.Quality) === 6; }), "golden guild boat quality 6 and dispatched");
   assert(Number(goldBoat.GuardRoleSimple.RoleId) === userId, "golden boat guarded by buyer");
@@ -388,10 +510,25 @@ store.runWithSave(saveKey, function () {
   assert(Number(g.singleBoss.challengeCount[String(userId)]) === 1, "single boss challenge count");
   assert(Number(g.singleBoss.totalDamage) > 0, "single boss damage recorded");
   let singleRewardFrames = callEmpty("CSGuildSingleBossProgressRewardReq", {});
-  assert(Array.isArray(singleRewardFrames), "single boss progress reward dispatch");
+  assert(Array.isArray(singleRewardFrames) && singleRewardFrames.some(function (f) { return f.name === "SCItemListResp"; }), "single boss progress reward returns state SC frame");
   assert(Array.isArray(g.singleBoss.rankList) && g.singleBoss.rankList.length >= 1, "single boss rank list persisted");
-  callEmpty("CSGuildSingleBossRankListReq", {});
+  let singleRankFrames = callEmpty("CSGuildSingleBossRankListReq", {});
+  const singleRankFrame = find(singleRankFrames, "SCQueryGuildWeekBossRankListResp");
+  assert(singleRankFrame && singleRankFrame.obj.RankList.length >= 1 && Number(singleRankFrame.obj.RankList[0].RoleId) === userId, "single boss rank list returns real state SC frame");
   assert(g.singleBoss.rankList[0].RoleId === userId, "single boss rank first is self");
+  // 无伤害成员不能领取个人进度奖励（不能靠仙门总伤害白嫖）
+  let singleRewardB = asB(function () { return callEmpty("CSGuildSingleBossProgressRewardReq", {}); });
+  assert(singleRewardB.some(function (f) { return f.name === "SCItemListResp"; }), "single boss reward negative path returns state SC frame");
+  assert(!g.singleBoss.claimed[String(userIdB)] || g.singleBoss.claimed[String(userIdB)].length === 0, "zero-damage member cannot claim progress reward");
+  asB(function () { callEmpty("CSGuildSingleBossChallengeReq", {}); });
+  asB(function () { callEmpty("CSGuildSingleBossProgressRewardReq", {}); });
+  assert((g.singleBoss.claimed[String(userIdB)] || []).indexOf(1) >= 0, "member with personal damage can claim stage 1");
+  // 单 Boss 每日次数上限 3
+  callEmpty("CSGuildSingleBossChallengeReq", {});
+  callEmpty("CSGuildSingleBossChallengeReq", {});
+  let singleCapFrames = callEmpty("CSGuildSingleBossChallengeReq", {});
+  assert(Number(g.singleBoss.challengeCount[String(userId)]) === 3, "single boss daily challenge cap enforced");
+  assert(singleCapFrames.some(function (f) { return f.name === "SCItemListResp"; }), "single boss cap returns state SC frame");
   log("仙门单 Boss：挑战/进度奖励/排行");
 
   // ================= 仙门周 Boss =================
@@ -427,6 +564,17 @@ store.runWithSave(saveKey, function () {
   assert(wbRew.Rewards.length > 0 && wbRew.RewardIdList.length > 0, "week boss damage reward granted");
   r = call("CSGetGuildWeekBossDamageRewardReq", { RewardIdList: wbRew.RewardIdList });
   assert(first(r).Rewards.length === 0, "week boss damage reward not repeated");
+  // 零伤害/零次数成员不得领取排名或伤害奖励（修复 rank=1 写死与 maxAttacks 漏洞）
+  g.weekBoss.attackCountByRole[String(userIdB)] = 0;
+  g.weekBoss.damageByRole[String(userIdB)] = 0;
+  let wbActB = asB(function () { return first(call("CSQueryGuildWeekBossActInfoReq", {})); });
+  assert(wbActB.RewardIdList.length === 0 && Number(wbActB.Rank) === 0 && Number(wbActB.AttackCount) === 0, "zero-damage member not eligible for week boss rewards");
+  let wbRewB = asB(function () { return first(call("CSGetGuildWeekBossDamageRewardReq", { RewardIdList: [14, 1, 5] })); });
+  assert(wbRewB.Rewards.length === 0 && wbRewB.RewardIdList.length === 0, "zero-damage member cannot claim rank/damage rewards");
+  g.weekBoss.attackCountByRole[String(userIdB)] = 1;
+  g.weekBoss.damageByRole[String(userIdB)] = 0;
+  let wbRewB2 = asB(function () { return first(call("CSGetGuildWeekBossDamageRewardReq", { RewardIdList: [14, 1] })); });
+  assert(wbRewB2.Rewards.length === 0, "attack with zero damage cannot claim week boss rewards");
   log("仙门周 Boss：状态/活动信息/战报/排行/详情/伤害奖励");
 
   // ================= 讨价还价商店 =================
@@ -450,6 +598,17 @@ store.runWithSave(saveKey, function () {
   const priceBeforeBuy = Number(g.bargainStore.currPrice);
   const count62Before = Number(s.items["62"]) || 0;
   const lingyuBeforeBuy = Number(s.items["2"]) || 0;
+  // 不允许客户端 BuyItems 低价买任意道具或超出服务端商品数量
+  asB(function () {
+    const b62 = Number(sb.items["62"]) || 0;
+    const b2 = Number(sb.items["2"]) || 0;
+    let rb = call("CSGuildBargainStoreBuyReq", { BuyTsMillis: Date.now(), BuyItems: [{ ItemId: 1, Count: 1 }] });
+    assert(first(rb).Result === 2700 && first(rb).BuyItems.length === 0, "bargain buy arbitrary item rejected");
+    rb = call("CSGuildBargainStoreBuyReq", { BuyTsMillis: Date.now(), BuyItems: [{ ItemId: 62, Count: 99999 }] });
+    assert(first(rb).Result === 2700 && first(rb).BuyItems.length === 0, "bargain buy over-limit count rejected");
+    assert((Number(sb.items["62"]) || 0) === b62 && (Number(sb.items["2"]) || 0) === b2, "rejected bargain buy grants/consumes nothing");
+    assert(!g.bargainStore.buyers[String(userIdB)], "rejected bargain buyer not marked");
+  });
   r = call("CSGuildBargainStoreBuyReq", { BuyTsMillis: Date.now(), BuyItems: [{ ItemId: 62, Count: 2 }] });
   let bgBuy = first(r);
   assert(bgBuy.Result === 0 && bgBuy.BuyItems.length === 1 && Number(bgBuy.BuyItems[0].Count) === 2, "bargain buy success");
@@ -460,18 +619,25 @@ store.runWithSave(saveKey, function () {
   log("讨价还价商店：信息/砍价/假次数/购买");
 
   // ================= 仙门宝库 =================
-  callEmpty("CSGuildTreasureFetchListReq", {});
+  let trFetchFrames = callEmpty("CSGuildTreasureFetchListReq", {});
+  assert(trFetchFrames.some(function (x) { return x.name === "SCItemListResp"; }), "treasure fetch returns state SC frame");
   assert(Array.isArray(g.guildTreasure.fetchList) && g.guildTreasure.fetchList.length > 0, "treasure fetch list built");
   const beforeTreasure2 = Number(s.items["2"]) || 0;
   let trFrames = callEmpty("CSGuildTakeTreasureAllReq", {});
   assert((Number(s.items["2"]) || 0) > beforeTreasure2, "take treasure all grants items");
   assert(g.guildTreasure.fetchList.length === 0, "take treasure all clears list");
-  assert(trFrames.length === 0 || trFrames.some(function (x) { return x.name === "SCItemListResp"; }), "take treasure all item push");
+  assert(trFrames.length > 0 && trFrames.some(function (x) { return x.name === "SCItemListResp"; }), "take treasure all item push");
+  // 同一天再次 Fetch→TakeAll 不能重复刷奖
+  const afterTake2 = Number(s.items["2"]) || 0;
+  let trFetchFrames2 = callEmpty("CSGuildTreasureFetchListReq", {});
+  assert(g.guildTreasure.fetchList.length === 0 && trFetchFrames2.some(function (x) { return x.name === "SCItemListResp"; }), "treasure fetch blocked after daily claim");
+  let trFrames2 = callEmpty("CSGuildTakeTreasureAllReq", {});
+  assert((Number(s.items["2"]) || 0) === afterTake2 && trFrames2.some(function (x) { return x.name === "SCItemListResp"; }), "take treasure all cannot repeat same day");
   const beforeBig = Number(s.items["80007"]) || 0;
-  callEmpty("CSGuildTakeBigTreasureReq", {});
-  assert((Number(s.items["80007"]) || 0) === beforeBig + 1, "take big treasure grants once");
-  callEmpty("CSGuildTakeBigTreasureReq", {});
-  assert((Number(s.items["80007"]) || 0) === beforeBig + 1, "take big treasure daily limit");
+  let bigFrames1 = callEmpty("CSGuildTakeBigTreasureReq", {});
+  assert((Number(s.items["80007"]) || 0) === beforeBig + 1 && bigFrames1.length > 0, "take big treasure grants once");
+  let bigFrames2 = callEmpty("CSGuildTakeBigTreasureReq", {});
+  assert((Number(s.items["80007"]) || 0) === beforeBig + 1 && bigFrames2.length > 0, "take big treasure daily limit");
   log("仙门宝库：取宝列表/领取全部/大宝库");
 
   // ================= 仙门动员 =================
@@ -599,6 +765,8 @@ store.runWithSave(saveKey, function () {
   assert(first(r).IsSafe === false, "guild text too long rejected");
   r = call("CSGuildFetchSuggestPlayersReq", {});
   assert(first(r).Result === 0 && first(r).SuggestPlayers.some(function (x) { return Number(x.RoleId) === userIdC; }), "fetch suggest players");
+  const sugC = first(r).SuggestPlayers.find(function (x) { return Number(x.RoleId) === userIdC; });
+  assert(sugC && Number(sugC.BattleScore) > 1, "suggest player uses real combat score (not 1)");
   r = call("CSGuildInnerRankingQueryReq", { RankingType: 1 });
   assert(first(r).RankingInfos.length >= 2 && Number(first(r).RankingInfos[0].RoleSimpleInfo.RoleId) > 0, "guild inner ranking");
   log("文本安全/推荐邀请/仙门内榜");
@@ -664,6 +832,11 @@ store.runWithSave(saveKey, function () {
   assert(first(r).Result === 0 && g.wechatInfo === "wx_group_123", "guild wechat info");
   r = call("CSGuildSetInitialSectReq", { GuildSect: 2 });
   assert(Number(first(r).GuildSect) === 2 && Number(first(r).GuildBannerColor) > 0, "guild initial sect");
+  // 普通成员无权修改门派；已设置后不可重复设置，非法门派 ID 被拒绝
+  r = asB(function () { return call("CSGuildSetInitialSectReq", { GuildSect: 4 }); });
+  assert(Number(first(r).GuildSect) === 2, "non-manager cannot change initial sect");
+  r = call("CSGuildChangeSectReq", { GuildSect: 99 });
+  assert(first(r).Result === 1, "invalid sect id rejected");
   r = call("CSGuildChangeSectReq", { GuildSect: 3 });
   assert(first(r).Result === 0 && Number(g.sect) === 3, "guild change sect");
   r = call("CSGuildAlterJoinCondReq", { NeedApprove: true, BattleScoreRequirement: 123, RefuseApplyWhenFull: true, RoleJuLingZhenRequirement: 4 });
@@ -703,10 +876,22 @@ store.runWithSave(saveKey, function () {
   log("定时公告：创建/查询/修改/取消");
 
   // 邀请 / 查看邀请 / 接受邀请
+  // 普通成员无邀请权限；邀请不存在的角色应被拒绝
+  r = asB(function () { return call("CSGuildInvitePlayerReq", { TargetRoleId: userIdC }); });
+  assert(first(r).Result === 1, "regular member cannot invite player");
+  r = call("CSGuildInvitePlayerReq", { TargetRoleId: 987654321 });
+  assert(first(r).Result === 1, "invite nonexistent role rejected");
   r = call("CSGuildInvitePlayerReq", { TargetRoleId: userIdC });
   assert(first(r).Result === 0 && Number(first(r).TargetRoleId) === userIdC, "guild invite player");
   r = call("CSGuildViewInviteReq", { GuildId: g.id });
   assert(first(r).Result === 0 && Number(first(r).GuildId) === Number(g.id), "guild view invite");
+  // 满员时即使持有邀请也必须拒绝（不可绕过人数上限）
+  const origMembers = g.members.slice();
+  const cap = Number((config.guildLevelRow(Math.max(0, (Number(g.level) || 1) - 1)) || {}).member) || 50;
+  for (let i = g.members.length; i < cap; i++) g.members.push({ roleId: 880000 + i, position: 12, name: "占位" });
+  r = asC(function () { return call("CSGuildAcceptInviteReq", { TargetGuildId: g.id }); });
+  assert(first(r).Result === 3, "accept invite respects guild member limit even with invite");
+  g.members = origMembers;
   r = asC(function () { return call("CSGuildAcceptInviteReq", { TargetGuildId: g.id }); });
   assert(first(r).Result === 0 && sc.guild && Number(sc.guild.id) === Number(g.id), "guild accept invite");
   assert(g.members.some(function (m) { return Number(m.roleId) === userIdC; }), "invited member joined guild");
@@ -716,6 +901,24 @@ store.runWithSave(saveKey, function () {
   let batch = first(r);
   assert(batch.Result === 0 && batch.ApplyInfos.length === 0, "batch handle applies");
   assert(g.members.length >= 4, "batch accept added members");
+
+  // 拒绝批量申请时清理申请人的 guildApply 记录，且普通成员无审批权限
+  const saveKeyD = "u_" + (userId + 3) + "_s_1";
+  const userIdD = userId + 3;
+  let sd = null;
+  store.runWithSave(saveKeyD, function () {
+    sd = store.loadSave(saveKeyD, { userId: userIdD, serverId: 1, roleId: userIdD, name: "申请丁" });
+    sd.items = Object.assign({}, sd.items, { 2: 100000 });
+  });
+  function asD(fn) { return store.runWithSave(saveKeyD, function () { return fn(sd); }); }
+  asD(function () { call("CSGuildApplyJoinReq", { GuildId: g.id }); });
+  assert(!!sd.guildApply && Number(sd.guildApply.guildId) === Number(g.id), "applicant D has guildApply");
+  r = asB(function () { return call("CSGuildHandleApplyPlayerBatchReq", { IsAccept: false }); });
+  assert(first(r).Result === 1, "regular member cannot handle apply batch");
+  r = call("CSGuildHandleApplyPlayerBatchReq", { IsAccept: false });
+  assert(first(r).Result === 0 && (g.applies || []).length === 0, "reject batch clears applies");
+  const dApplyAfter = asD(function () { const cur = store.get(); return cur.guildApply || null; });
+  assert(dApplyAfter === null, "reject batch clears applicant guildApply");
 
   // 被踢通知确认（无回包）
   callEmpty("CSGuildRemKickedNoticeReq", {});

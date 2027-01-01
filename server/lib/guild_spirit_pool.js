@@ -31,6 +31,8 @@ function createSpiritPool(api, C) {
     if (!Number.isFinite(Number(st.nextUid)) || Number(st.nextUid) <= 0) st.nextUid = 1;
     if (typeof st.anonymous !== "boolean") st.anonymous = false;
     if (!st.lotus || typeof st.lotus !== "object") st.lotus = {};
+    if (!st.takeDaily || typeof st.takeDaily !== "object") st.takeDaily = { day: "", counts: {} };
+    if (!st.takeDaily.counts || typeof st.takeDaily.counts !== "object") st.takeDaily.counts = {};
     st.blessings = st.blessings.filter(function (b) { return b && Number(b.UniqueId) > 0; }).map(function (b) {
       return {
         RoleId: Number(b.RoleId) || 0,
@@ -78,16 +80,86 @@ function createSpiritPool(api, C) {
     });
   }
 
-  function poolLevel(exp) {
-    const rows = dropLevels();
-    if (!rows.length) return 1;
-    let acc = 0;
-    for (let i = 0; i < rows.length; i++) {
-      const e = Number(rows[i].exp) || 0;
-      if (acc + e >= exp) return Number(rows[i].lv) || 1;
-      acc += e;
+  // alliancegift_tballiancegiftdroplv 的 exp 列本身就是累计阈值（10000/150000/250000...），
+  // 不能再次累加，否则高等级阈值会被成倍放大导致池等级严重错后。
+  function levelForExp(rows, exp) {
+    const list = (Array.isArray(rows) ? rows : []).slice().sort(function (a, b) {
+      return (Number(a.lv) || 0) - (Number(b.lv) || 0);
+    });
+    if (!list.length) return 1;
+    const total = Math.max(0, Number(exp) || 0);
+    let lv = Number(list[0].lv) || 1;
+    for (let i = 0; i < list.length; i++) {
+      const threshold = Number(list[i].exp) || 0;
+      if (total >= threshold) lv = Number(list[i].lv) || lv;
+      else break;
     }
-    return Number(rows[rows.length - 1].lv) || 1;
+    return lv;
+  }
+
+  function poolLevel(exp) {
+    return levelForExp(dropLevels(), exp);
+  }
+
+  function constVal(key, fallback) {
+    const rows = C.raw("constant_tbconstant");
+    const row = Array.isArray(rows) ? rows[0] : rows;
+    if (row && row[key] !== undefined && row[key] !== null) return row[key];
+    return fallback;
+  }
+
+  function callerRoleId(s) {
+    return Number(s && s.player && s.player.roleId) || 0;
+  }
+
+  function isGuildMember(g, roleId) {
+    if (!g || !(Number(roleId) > 0)) return false;
+    const members = Array.isArray(g.members) ? g.members : [];
+    return members.some(function (m) { return Number(m && m.roleId) === Number(roleId); });
+  }
+
+  function dailyTakeLimit() {
+    return Math.max(1, Number(constVal("guild_lingchi_daily_take_limit", 300)) || 300);
+  }
+
+  function todayDayKey() {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  function takeDailyState(sp) {
+    const day = todayDayKey();
+    if (!sp.st.takeDaily || typeof sp.st.takeDaily !== "object") sp.st.takeDaily = { day: day, counts: {} };
+    if (sp.st.takeDaily.day !== day) sp.st.takeDaily = { day: day, counts: {} };
+    if (!sp.st.takeDaily.counts || typeof sp.st.takeDaily.counts !== "object") sp.st.takeDaily.counts = {};
+    return sp.st.takeDaily;
+  }
+
+  function blessNotifyFrames() {
+    return [
+      { name: "SCGuildSpiritPoolNotifyResp", obj: {} },
+      { name: "SCGuildSpiritPoolNotifyNewResp", obj: {} }
+    ];
+  }
+
+  function blessingCost(s, cfg) {
+    const type = Number(cfg && cfg.type) || 0;
+    const chest = chestRow(cfg && cfg.id) || (type === 0 ? chestRow(10001) : null);
+    // 未在 guild_lingchi_chest 配置消耗的档位（如 2731-2735 等付费档）一律禁止白嫖发送。
+    if (!chest) return null;
+    const itemId = Number(chest.count_item_id) || 0;
+    if (!(itemId > 0)) return null;
+    return { ItemId: itemId, Count: 1 };
+  }
+
+  function consumeBlessCost(s, cost) {
+    if (!cost || !(cost.ItemId > 0) || !(cost.Count > 0)) return false;
+    if (typeof api.consumeItems === "function") return !!api.consumeItems(s, cost.ItemId, cost.Count);
+    const have = Number(s.items && s.items[String(cost.ItemId)]) || 0;
+    if (have < cost.Count) return false;
+    const left = have - cost.Count;
+    if (left > 0) s.items[String(cost.ItemId)] = left;
+    else delete s.items[String(cost.ItemId)];
+    return true;
   }
 
   function dropRowFor(cfgId, lv) {
@@ -177,8 +249,15 @@ function createSpiritPool(api, C) {
   }
 
   function createBlessing(s, sp, cfgId, roleId) {
+    const callerId = callerRoleId(s);
+    const senderId = Number(roleId) > 0 ? Number(roleId) : callerId;
+    // 强制校验调用者身份，禁止冒用他人 RoleId 发送赐福。
+    if (!(callerId > 0) || senderId !== callerId) return null;
+    if (!sp || !sp.g || !isGuildMember(sp.g, callerId)) return null;
     const cfg = giftConfig(cfgId);
     if (!cfg) return null;
+    const cost = blessingCost(s, cfg);
+    if (!cost || !consumeBlessCost(s, cost)) return null;
     const lv = poolLevel(Number(sp.g.spiritPoolExp) || 0);
     const drop = dropRowFor(cfgId, lv);
     let reward = pickDropReward(drop);
@@ -191,7 +270,7 @@ function createSpiritPool(api, C) {
     const desc = String(cfg.desc || cfg.name || "");
     const content = desc ? [desc.replace("%s", name).replace("%s", cfg.name || name)] : [];
     const b = {
-      RoleId: Number(roleId) || Number(s.player.roleId) || 0,
+      RoleId: callerId,
       UniqueId: Number(sp.st.nextUid) || 1,
       CfgId: Number(cfgId) || 0,
       Name: name,
@@ -212,8 +291,16 @@ function createSpiritPool(api, C) {
     return st.blessings.find(function (b) { return Number(b.UniqueId) === Number(uniqueId); }) || null;
   }
 
-  function takeOne(s, sp, b) {
+  function takeOne(s, sp, b, callerId) {
     if (!b) return null;
+    const cid = Number(callerId) || callerRoleId(s);
+    if (!(cid > 0)) return null;
+    // 不能领取自己发送的赐福。
+    if (Number(b.RoleId) === cid) return null;
+    // 每日一键/单次领取上限（默认 300 次/日，可由常量覆盖）。
+    const dayState = takeDailyState(sp);
+    const used = Number(dayState.counts[String(cid)]) || 0;
+    if (used >= dailyTakeLimit()) return null;
     const items = [];
     if (Number(b.SingleRewardId) > 0 && Number(b.SingleRewardNum) > 0) {
       api.addItem(s, b.SingleRewardId, b.SingleRewardNum);
@@ -224,6 +311,7 @@ function createSpiritPool(api, C) {
     if (idx >= 0) sp.st.blessings.splice(idx, 1);
     sp.st.records.push(b);
     if (sp.st.records.length > MAX_RECORDS) sp.st.records = sp.st.records.slice(-MAX_RECORDS);
+    dayState.counts[String(cid)] = used + 1;
     return items;
   }
 
@@ -259,6 +347,9 @@ function createSpiritPool(api, C) {
     return rid > 0 ? rid : Number(s.player.roleId) || 0;
   }
 
+  // 对外暴露纯函数便于回归测试等级阈值计算。
+  createSpiritPool.levelForExp = levelForExp;
+
   const handlers = {
     CSSpiritPoolInfoReq: function (ctx, body) {
       const s = api.store.get();
@@ -292,10 +383,12 @@ function createSpiritPool(api, C) {
         sp.st.anonymous = anonymous;
         api.store.save();
       }
-      return [{
+      const out = [{
         name: "SCSpiritPoolAnonymousResp",
         obj: { RoleId: withRole(s, body), Anonymous: sp.st ? sp.st.anonymous : false }
       }];
+      if (sp.st) out.push({ name: "SCGuildSpiritPoolNotifyResp", obj: {} });
+      return out;
     },
     CSSpiritPoolAnonymousNewReq: function (ctx, body) {
       const s = api.store.get();
@@ -305,10 +398,12 @@ function createSpiritPool(api, C) {
         sp.st.anonymous = anonymous;
         api.store.save();
       }
-      return [{
+      const out = [{
         name: "SCSpiritPoolAnonymousNewResp",
         obj: { RoleId: withRole(s, body), Anonymous: sp.st ? sp.st.anonymous : false }
       }];
+      if (sp.st) out.push({ name: "SCGuildSpiritPoolNotifyNewResp", obj: {} });
+      return out;
     },
     CSSpiritPoolGetBlessingReq: function (ctx, body) {
       const s = api.store.get();
@@ -347,58 +442,73 @@ function createSpiritPool(api, C) {
     CSSendBlessReq: function (ctx, body) {
       const s = api.store.get();
       const sp = spiritState(s);
+      const callerId = callerRoleId(s);
+      const reqRoleId = Number(body && body.RoleId) || 0;
       const cfgId = Number(body && body.CfgId) || 0;
       let created = null;
-      if (sp.g && cfgId > 0) {
-        created = createBlessing(s, sp, cfgId, body && body.RoleId);
+      // RoleId 为可选的调用者确认字段；若客户端传入他人 RoleId 直接拒绝。
+      if (sp.g && cfgId > 0 && callerId > 0 && (!reqRoleId || reqRoleId === callerId)) {
+        created = createBlessing(s, sp, cfgId, callerId);
         if (created) api.store.save();
       }
-      return [{
+      const out = [{
         name: "SCSendBlessResp",
         obj: {
-          RoleId: created ? created.RoleId : withRole(s, body),
+          RoleId: created ? created.RoleId : callerId,
           BlessingUniqueId: created ? created.UniqueId : 0
         }
       }];
+      if (created) out.push.apply(out, blessNotifyFrames());
+      return out;
     },
     CSBlessingTakeNewReq: function (ctx, body) {
       const s = api.store.get();
       const sp = spiritState(s);
+      const callerId = callerRoleId(s);
       const uid = Number(body && body.BlessingUniqueId) || 0;
       const items = [];
-      if (sp.st) {
+      let taken = false;
+      if (sp.st && isGuildMember(sp.g, callerId)) {
         const b = findActive(sp.st, uid);
         if (b) {
-          const got = takeOne(s, sp, b);
-          got.forEach(function (it) { items.push(it); });
-          api.store.save();
+          const got = takeOne(s, sp, b, callerId);
+          if (got) {
+            got.forEach(function (it) { items.push(it); });
+            taken = true;
+            api.store.save();
+          }
         }
       }
       const out = [{
         name: "SCBlessingTakeNewResp",
         obj: {
-          RoleId: withRole(s, body),
+          RoleId: callerId,
           BlessingUniqueId: uid,
           Rewards: takeRewardsMap(items)
         }
       }];
+      if (taken) out.push.apply(out, blessNotifyFrames());
       if (items.length) out.push(api.itemListPush(s));
       return out;
     },
     CSBlessingTakeBatchNewReq: function (ctx, body) {
       const s = api.store.get();
       const sp = spiritState(s);
+      const callerId = callerRoleId(s);
       const chestType = Number(body && body.ChestType);
       const items = [];
       let count = 0;
-      if (sp.st) {
-        const targets = sp.st.blessings.filter(function (b) {
-          if (chestType !== 0 && chestType !== 1) return true;
+      if (sp.st && isGuildMember(sp.g, callerId) && (chestType === 0 || chestType === 1)) {
+        const dayState = takeDailyState(sp);
+        const remain = Math.max(0, dailyTakeLimit() - (Number(dayState.counts[String(callerId)]) || 0));
+        const targets = remain > 0 ? sp.st.blessings.filter(function (b) {
+          if (Number(b.RoleId) === callerId) return false;
           const cfg = giftConfig(b.CfgId);
           return cfg ? Number(cfg.type) === chestType : false;
-        });
+        }).slice(0, remain) : [];
         targets.forEach(function (b) {
-          const got = takeOne(s, sp, b);
+          const got = takeOne(s, sp, b, callerId);
+          if (!got) return;
           got.forEach(function (it) { items.push(it); });
           count += 1;
         });
@@ -408,6 +518,7 @@ function createSpiritPool(api, C) {
         name: "SCBlessingTakeBatchNewResp",
         obj: { GiftCount: count, Rewards: takeRewardsMap(items) }
       }];
+      if (count > 0) out.push.apply(out, blessNotifyFrames());
       if (items.length) out.push(api.itemListPush(s));
       return out;
     },
@@ -416,14 +527,16 @@ function createSpiritPool(api, C) {
       const sp = spiritState(s);
       const uid = Number(body && body.BlessingUniqueId) || 0;
       let delta = {};
+      let changed = false;
       if (sp.st) {
         const b = findActive(sp.st, uid);
-        if (b) {
+        if (b && isGuildMember(sp.g, callerRoleId(s))) {
           delta = convertBlessingToLotus(s, sp, b);
+          changed = true;
           api.store.save();
         }
       }
-      return [{
+      const out = [{
         name: "SCBlessingToLotusResp",
         obj: {
           RoleId: withRole(s, body),
@@ -432,6 +545,8 @@ function createSpiritPool(api, C) {
           DeltaLotus: C.countMapObj(delta)
         }
       }];
+      if (changed) out.push.apply(out, blessNotifyFrames());
+      return out;
     },
     CSBlessingToLotusBatchReq: function (ctx, body) {
       const s = api.store.get();
@@ -461,7 +576,7 @@ function createSpiritPool(api, C) {
         });
         if (reqInfo.length) api.store.save();
       }
-      return [{
+      const batchOut = [{
         name: "SCBlessingToLotusBatchResp",
         obj: {
           Lotus: sp.st ? C.countMapObj(sp.st.lotus) : {},
@@ -469,6 +584,8 @@ function createSpiritPool(api, C) {
           ReqInfo: reqInfo
         }
       }];
+      if (reqInfo.length) batchOut.push.apply(batchOut, blessNotifyFrames());
+      return batchOut;
     },
     CSGetLotusReq: function (ctx, body) {
       const s = api.store.get();
@@ -477,6 +594,7 @@ function createSpiritPool(api, C) {
       const count = Math.max(0, Number(body && body.Count) || 0);
       const delta = {};
       const items = [];
+      let changed = false;
       if (sp.st && itemId > 0 && count > 0) {
         const have = Number(sp.st.lotus[String(itemId)]) || 0;
         if (have >= count) {
@@ -485,6 +603,7 @@ function createSpiritPool(api, C) {
           delta[String(itemId)] = -count;
           api.addItem(s, itemId, count);
           items.push({ ItemId: itemId, ItemNum: count });
+          changed = true;
           api.store.save();
         }
       }
@@ -496,6 +615,7 @@ function createSpiritPool(api, C) {
           DeltaLotus: C.countMapObj(delta)
         }
       }];
+      if (changed) out.push.apply(out, blessNotifyFrames());
       if (items.length) out.push(api.itemListPush(s));
       return out;
     },
