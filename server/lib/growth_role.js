@@ -25,14 +25,10 @@ module.exports = function createRoleHandlers(api, C) {
   }
 
   function roleCombatMap(s) {
+    if (typeof api.roleCombatMap === "function") return api.roleCombatMap(s);
     const combat = Math.max(1, Math.round(api.playerCombatScore(s)));
-    const p = s.player;
-    return {
-      1: combat,
-      2: Math.max(0, Math.round(combat * (1 + (num(p.realm, 1) - 1) * 0.05))),
-      3: Math.max(1, Math.round(combat * (1 + (num(p.level, 1) - 1) * 0.01))),
-      4: combat
-    };
+    // 200 Other is part of the client's DisplayCombatSet.
+    return { 200: combat };
   }
 
   function realmRow(id) {
@@ -191,7 +187,9 @@ module.exports = function createRoleHandlers(api, C) {
           store.save();
           const out = [
             { name: "SCRoleRealmUpResp", obj: {} },
-            { name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p, s) } }
+            { name: "SCRoleInfoUpdate", obj: { Role: api.roleInfo(p, s) } },
+            { name: "SCPropUpdate", obj: { Props: api.rolePropsObj(s) } },
+            { name: "SCRoleCombatResp", obj: { CombatDic: roleCombatMap(s) } }
           ];
           if (typeof api.faBaoInfoObj === "function") {
             try { out.push({ name: "SCFaBaoInfoResp", obj: api.faBaoInfoObj(s) }); } catch (e) {}
@@ -226,7 +224,7 @@ module.exports = function createRoleHandlers(api, C) {
           p.level = lv + 1;
           leveled = true;
         }
-        const out = [{ name: "SCPropInfo", obj: { Props: api.rolePropsObj(s) } }];
+        const out = [{ name: "SCPropUpdate", obj: { Props: api.rolePropsObj(s) } }];
         if (leveled) {
           api.evaluateTasks(s);
           store.save();
@@ -240,7 +238,7 @@ module.exports = function createRoleHandlers(api, C) {
         const s = store.get();
         const cost = Array.isArray(body && body.CostItems) ? body.CostItems : [];
         const res = applyPillToRole(s, cost);
-        const out = [{ name: "SCPropInfo", obj: { Props: api.rolePropsObj(s) } }];
+        const out = [{ name: "SCPropUpdate", obj: { Props: api.rolePropsObj(s) } }];
         if (res) {
           api.evaluateTasks(s);
           store.save();
@@ -526,15 +524,40 @@ module.exports = function createRoleHandlers(api, C) {
           return true;
         });
         if (removed.length) {
+          const removedSet = new Set(removed);
           (s.buildings || []).forEach(function (b) {
-            if (Array.isArray(b.apprentices)) b.apprentices = b.apprentices.filter(function (id) { return removed.indexOf(num(id)) < 0; });
+            if (!Array.isArray(b.apprentices)) return;
+            // 保留槽位下标（0 表示空槽），只做尾部裁剪，避免 WorkingPosIndex 前移错位。
+            b.apprentices = b.apprentices.map(function (id) {
+              return removedSet.has(num(id)) ? 0 : id;
+            });
+            while (b.apprentices.length > 0 && num(b.apprentices[b.apprentices.length - 1]) === 0) b.apprentices.pop();
           });
           store.save();
         }
-        return [
+        const out = [
           { name: "SCApprenticeDismissSpecialResp", obj: { ApprenticeId: removed } },
           { name: "SCApprenticeInfo", obj: api.apprenticeInfoObj(s) }
         ];
+        if (removed.length) {
+          out.push({
+            name: "SCApprenticeUpdate",
+            obj: {
+              Apprentices: [],
+              Removed: removed.slice(),
+              BuildingLastCreateTime: num(s.buildingLastCreateTime),
+              BuildingApprentices: [],
+              RemovedBuildingApprentice: [],
+              RebirthApprentices: [],
+              RumoApprentices: [],
+              RadarApprentices: []
+            }
+          });
+          if (typeof api.buildingInfoObj === "function") {
+            out.push({ name: "SCBuildingInfoV2", obj: api.buildingInfoObj(s) });
+          }
+        }
+        return out;
       },
 
       CSApprenticeGetLvUpItemReq: function (ctx, body) {
@@ -572,8 +595,8 @@ module.exports = function createRoleHandlers(api, C) {
       }
     },
     responseNames: {
-      CSMainRoleEatPillReq: "SCPropInfo",
-      CSRoleLevelUp: "SCPropInfo"
+      CSMainRoleEatPillReq: "SCPropUpdate",
+      CSRoleLevelUp: "SCPropUpdate"
     }
   };
 };

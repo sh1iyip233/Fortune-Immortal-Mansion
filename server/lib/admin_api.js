@@ -323,6 +323,9 @@ function vipExpForLevel(target) {
 
 function calcCombatScore(s) {
   if (!s || typeof s !== "object") return 0;
+  if (handlers && typeof handlers.playerCombatScore === "function") {
+    try { return Math.max(1, Number(handlers.playerCombatScore(s)) || 0); } catch (e) {}
+  }
   const p = s.player || {};
   let score = 1500 + (Number(p.level) || 1) * 200 + Math.max(0, (Number(p.realm) || 1) - 1) * 150;
   (s.fairies || []).forEach(function (f) {
@@ -1561,8 +1564,16 @@ module.exports = function createAdminApi(api) {
       validated.banned = !!body.banned;
     }
 
+    let hudBefore = null;
     store.runWithSave(saveKey, function () {
       const cur = store.get() || st;
+      try {
+        hudBefore = {
+          items: handlers.itemCountsSnapshot(cur),
+          combatKey: handlers.combatMapKey(handlers.roleCombatMap(cur)),
+          propsKey: JSON.stringify(handlers.rolePropsObj(cur))
+        };
+      } catch (e) { hudBefore = null; }
       if (!cur.player || typeof cur.player !== "object") cur.player = {};
       if (validated.name !== undefined) {
         const old = cur.player.name || "";
@@ -1643,7 +1654,25 @@ module.exports = function createAdminApi(api) {
     const onlineSet = getOnlineSet();
     const online = onlineSet.has(rid);
     if (online && updated.length) {
-      const frames = [buildRoleInfoUpdateFrame(st), buildItemListFrame(st)];
+      const after = store.peekSave(saveKey) || st;
+      const frames = [buildRoleInfoUpdateFrame(after)];
+      try {
+        if (hudBefore) {
+          const deltas = handlers.diffItemCounts(hudBefore.items, handlers.itemCountsSnapshot(after));
+          if (deltas.length) frames.push({ name: "SCItemChangeResp", obj: { RoleId: rid, DeltaList: deltas } });
+        }
+      } catch (e) {}
+      frames.push(buildItemListFrame(after));
+      try {
+        const afterCombat = handlers.roleCombatMap(after);
+        if (hudBefore && handlers.combatMapKey(afterCombat) !== hudBefore.combatKey) {
+          frames.push({ name: "SCRoleCombatResp", obj: { CombatDic: afterCombat } });
+        }
+        const afterProps = handlers.rolePropsObj(after);
+        if (hudBefore && JSON.stringify(afterProps) !== hudBefore.propsKey) {
+          frames.push({ name: "SCPropUpdate", obj: { Props: afterProps } });
+        }
+      } catch (e) {}
       pushFramesToRole(rid, frames);
     }
     const fresh = store.peekSave(saveKey) || st;
@@ -1678,8 +1707,16 @@ module.exports = function createAdminApi(api) {
     const st = store.peekSave(saveKey);
     if (!st) return fail(res, 404, "角色存档读取失败");
     const granted = [];
+    let hudBefore = null;
     store.runWithSave(saveKey, function () {
       const cur = store.get() || st;
+      try {
+        hudBefore = {
+          items: handlers.itemCountsSnapshot(cur),
+          combatKey: handlers.combatMapKey(handlers.roleCombatMap(cur)),
+          propsKey: JSON.stringify(handlers.rolePropsObj(cur))
+        };
+      } catch (e) { hudBefore = null; }
       if (!cur.items || typeof cur.items !== "object") cur.items = {};
       parsed.map.forEach(function (count, id) {
         const key = String(id);
@@ -1693,7 +1730,28 @@ module.exports = function createAdminApi(api) {
     invalidateSummary(saveKey);
     const onlineSet = getOnlineSet();
     const online = onlineSet.has(rid);
-    if (online) pushFramesToRole(rid, [buildItemListFrame(st)]);
+    if (online) {
+      const after = store.peekSave(saveKey) || st;
+      const frames = [];
+      try {
+        if (hudBefore) {
+          const deltas = handlers.diffItemCounts(hudBefore.items, handlers.itemCountsSnapshot(after));
+          if (deltas.length) frames.push({ name: "SCItemChangeResp", obj: { RoleId: rid, DeltaList: deltas } });
+        }
+      } catch (e) {}
+      frames.push(buildItemListFrame(after));
+      try {
+        const afterCombat = handlers.roleCombatMap(after);
+        if (hudBefore && handlers.combatMapKey(afterCombat) !== hudBefore.combatKey) {
+          frames.push({ name: "SCRoleCombatResp", obj: { CombatDic: afterCombat } });
+        }
+        const afterProps = handlers.rolePropsObj(after);
+        if (hudBefore && JSON.stringify(afterProps) !== hudBefore.propsKey) {
+          frames.push({ name: "SCPropUpdate", obj: { Props: afterProps } });
+        }
+      } catch (e) {}
+      pushFramesToRole(rid, frames);
+    }
     const freshState = store.peekSave(saveKey) || st;
     return ok(res, {
       roleId: rid,

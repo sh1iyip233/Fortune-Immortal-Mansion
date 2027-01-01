@@ -134,7 +134,13 @@ store.runWithSave(saveKey, function () {
   s.player.realm = 2;
   s.player.realmExp = 1000000;
   r = call("CSRoleCombat", {});
-  assert(Number(first(r).CombatDic["1"]) > 0, "role combat");
+  {
+    const cd = first(r).CombatDic || {};
+    const displayKeys = [3, 5, 6, 7, 12, 14, 15, 16, 17, 18, 19, 20, 21, 28, 29, 30, 31, 32, 33, 36, 40, 42, 45, 46, 47, 48, 50, 200];
+    const sum = Object.keys(cd).reduce(function (n, k) { return n + Number(cd[k] || 0); }, 0);
+    assert(sum > 0, "role combat sum > 0");
+    assert(Object.keys(cd).every(function (k) { return displayKeys.indexOf(Number(k)) >= 0; }), "role combat keys must be in DisplayCombatSet: " + Object.keys(cd).join(","));
+  }
   r = call("CSMainRoleEatPillReq", { CostItems: [{ ItemId: 1203, Count: 2 }], ActionType: 1 });
   log("主角吃丹/升级/境界/宗门境界/战力");
 
@@ -401,6 +407,7 @@ store.runWithSave(saveKey, function () {
   assert(first(r).BattleV2.Attacker.RoleID > 0, "pvp start");
   r = call("CSBattleStageSimulateBattleReq", { RoleId: s.player.roleId, BattleStageId: 1001, BattleTypeId: 1, ReqIndex: 1 });
   assert(first(r).resp.Details.FightTime > 0, "simulate battle details");
+
   // 讨伐/主线结算：FightDetailsStructV2（MVP/输出/承伤/战报/重打/失败/模拟战）
   const origBattle = s.battle ? JSON.parse(JSON.stringify(s.battle)) : null;
   s.battle = { open: true, stage: 1001, pass: 0 };

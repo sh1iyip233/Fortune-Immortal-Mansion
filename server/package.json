@@ -18,6 +18,7 @@
     "test:issue2": "node test_issue2.js",
     "test:admin": "node test_admin_api.js",
     "test:build_queue": "node test_build_queue.js",
+    "test:top_hud_sync": "node test_top_hud_sync.js",
     "test:chapter_reward": "node test_chapter_reward.js",
     "test:cross": "node test_cross.js",
     "test:tutorial_74001": "node test_tutorial_74001.js",

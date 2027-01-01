@@ -376,7 +376,27 @@ module.exports = function createRankHighlightHandlers(api, C) {
     return (items || []).map(function (it) { return { ItemId: num(it.ItemId), ItemNum: num(it.ItemNum) }; });
   }
 
+  function highlightLoginPushes(s, ctx) {
+    const now = Date.now();
+    const serverId = C.serverIdOf(s);
+    const sh = highlightState(s);
+    const rewarded = sh.rewardedCfgIds.map(Number);
+    const entries = serverRoleEntries(serverId);
+    const cfgIds = [];
+    globalRows().forEach(function (row) {
+      const id = num(row && row.id);
+      if (!(id > 0) || rewarded.indexOf(id) >= 0) return;
+      if (globalAchiever(row, entries, now)) cfgIds.push(id);
+    });
+    const out = [C.build("SCHighLightMainPageRewardNotify", { CfgIds: cfgIds })];
+    try {
+      out.push(C.build("SCRoleHighLight", { HighLightEntities: personalHighlights(s, now) }));
+    } catch (e) {}
+    return out;
+  }
+
   return {
+    loginPushes: highlightLoginPushes,
     handlers: {
       CSLeaderboardListReq: function (ctx, body) {
         const infoList = [];
