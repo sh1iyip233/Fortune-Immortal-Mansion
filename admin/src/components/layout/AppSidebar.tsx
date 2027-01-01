@@ -1,6 +1,7 @@
 import * as React from "react";
 import { NavLink } from "react-router-dom";
 import {
+  KeyRound,
   PanelLeftClose,
   PanelLeftOpen,
   ShieldCheck,
@@ -27,6 +28,8 @@ interface SidebarContentProps {
   onNavigate?: () => void;
   /** 桌面端折叠开关（移动端抽屉中不显示） */
   onToggleCollapse?: () => void;
+  /** 打开修改管理员密码弹窗 */
+  onChangePassword?: () => void;
 }
 
 export function BrandMark({ className }: { className?: string }) {
@@ -85,6 +88,7 @@ export function SidebarContent({
   collapsed,
   onNavigate,
   onToggleCollapse,
+  onChangePassword,
 }: SidebarContentProps) {
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -198,6 +202,35 @@ export function SidebarContent({
         )}
       >
         <SidebarFooterStatus collapsed={collapsed} />
+        {onChangePassword &&
+          (collapsed ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={onChangePassword}
+                  className="size-8 text-sidebar-foreground/60 hover:bg-sidebar-accent hover:text-sidebar-foreground"
+                  aria-label="修改密码"
+                >
+                  <KeyRound className="size-4" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="right">修改密码</TooltipContent>
+            </Tooltip>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onChangePassword}
+              className="w-full justify-start text-sidebar-foreground/60 hover:bg-sidebar-accent hover:text-sidebar-foreground"
+            >
+              <KeyRound className="size-4" />
+              <span className="text-xs">修改密码</span>
+            </Button>
+          ))}
         {onToggleCollapse && (
           <Button
             type="button"
@@ -228,9 +261,14 @@ export function SidebarContent({
 interface AppSidebarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
+  onChangePassword?: () => void;
 }
 
-export function AppSidebar({ collapsed, onToggleCollapse }: AppSidebarProps) {
+export function AppSidebar({
+  collapsed,
+  onToggleCollapse,
+  onChangePassword,
+}: AppSidebarProps) {
   return (
     <aside
       data-collapsed={collapsed}
@@ -242,6 +280,7 @@ export function AppSidebar({ collapsed, onToggleCollapse }: AppSidebarProps) {
       <SidebarContent
         collapsed={collapsed}
         onToggleCollapse={onToggleCollapse}
+        onChangePassword={onChangePassword}
       />
     </aside>
   );
@@ -250,9 +289,14 @@ export function AppSidebar({ collapsed, onToggleCollapse }: AppSidebarProps) {
 interface MobileSidebarProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onChangePassword?: () => void;
 }
 
-export function MobileSidebar({ open, onOpenChange }: MobileSidebarProps) {
+export function MobileSidebar({
+  open,
+  onOpenChange,
+  onChangePassword,
+}: MobileSidebarProps) {
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
@@ -266,6 +310,14 @@ export function MobileSidebar({ open, onOpenChange }: MobileSidebarProps) {
         <SidebarContent
           collapsed={false}
           onNavigate={() => onOpenChange(false)}
+          onChangePassword={
+            onChangePassword
+              ? () => {
+                  onOpenChange(false);
+                  window.setTimeout(onChangePassword, 180);
+                }
+              : undefined
+          }
         />
       </SheetContent>
     </Sheet>

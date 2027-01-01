@@ -4,6 +4,7 @@ import { Outlet, useLocation } from "react-router-dom";
 import { cn } from "@/lib/utils";
 import { AppSidebar, MobileSidebar } from "@/components/layout/AppSidebar";
 import { Topbar } from "@/components/layout/Topbar";
+import { ChangePasswordDialog } from "@/components/features/ChangePasswordDialog";
 
 const COLLAPSE_KEY = "zh-admin-sidebar-collapsed";
 
@@ -18,7 +19,12 @@ function readCollapsed(): boolean {
 export default function AdminLayout() {
   const [collapsed, setCollapsed] = React.useState<boolean>(readCollapsed);
   const [mobileOpen, setMobileOpen] = React.useState(false);
+  const [passwordOpen, setPasswordOpen] = React.useState(false);
   const location = useLocation();
+
+  const openChangePassword = React.useCallback(() => {
+    setPasswordOpen(true);
+  }, []);
 
   React.useEffect(() => {
     setMobileOpen(false);
@@ -42,14 +48,20 @@ export default function AdminLayout() {
       <AppSidebar
         collapsed={collapsed}
         onToggleCollapse={handleToggleCollapse}
+        onChangePassword={openChangePassword}
       />
-      <MobileSidebar open={mobileOpen} onOpenChange={setMobileOpen} />
+      <MobileSidebar
+        open={mobileOpen}
+        onOpenChange={setMobileOpen}
+        onChangePassword={openChangePassword}
+      />
 
       <div className="flex min-w-0 flex-1 flex-col">
         <Topbar
           collapsed={collapsed}
           onToggleCollapse={handleToggleCollapse}
           onOpenMobile={() => setMobileOpen(true)}
+          onChangePassword={openChangePassword}
         />
 
         <main className="relative isolate flex-1 overflow-hidden">
@@ -81,6 +93,11 @@ export default function AdminLayout() {
           </span>
         </footer>
       </div>
+
+      <ChangePasswordDialog
+        open={passwordOpen}
+        onOpenChange={setPasswordOpen}
+      />
     </div>
   );
 }

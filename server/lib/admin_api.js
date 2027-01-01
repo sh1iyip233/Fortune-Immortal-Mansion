@@ -23,6 +23,7 @@ const adminAuth = require("./admin_auth");
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAIN_CURRENCY_IDS = ["1", "2", "3", "4", "6", "15", "57", "40"];
 const ADMIN_STATE_PATH = path.join(paths.DATA_DIR, "admin_state.json");
+const ADMIN_AUDIT_PATH = path.join(paths.LOG_DIR, "admin_audit.jsonl");
 const MAX_LOG_TAIL_BYTES = Math.max(256 * 1024, Number(process.env.ZH_ADMIN_LOG_SCAN_MB || 6) * 1024 * 1024);
 
 // ---------------------------------------------------------------------------
@@ -55,6 +56,16 @@ function failThrow(status, message) {
 
 function safeDecode(s) {
   try { return decodeURIComponent(String(s || "")); } catch (e) { return String(s || ""); }
+}
+
+// Lightweight admin audit trail. Callers must never pass passwords or other
+// secrets in `entry`; failures are swallowed so auditing cannot break a request.
+function appendAdminAudit(entry) {
+  try {
+    fs.mkdirSync(path.dirname(ADMIN_AUDIT_PATH), { recursive: true });
+    const rec = Object.assign({ time: Date.now() }, entry);
+    fs.appendFileSync(ADMIN_AUDIT_PATH, JSON.stringify(rec) + "\n", "utf8");
+  } catch (e) { /* best effort */ }
 }
 
 function atomicWriteJson(filePath, obj) {
@@ -1737,7 +1748,7 @@ module.exports = function createAdminApi(api) {
     });
   }
 
-  function sendAccountResetPassword(res, username, body) {
+  function sendAccountResetPassword(res, username, body, actor) {
     const uname = safeDecode(username);
     const u = findAccountDiskByUsername(uname);
     if (!u) return fail(res, 404, "账号不存在");
@@ -1756,11 +1767,20 @@ module.exports = function createAdminApi(api) {
     if (apiCtx && typeof apiCtx.kickUser === "function") {
       try { apiCtx.kickUser(Number(u.userId), 2); } catch (e) {}
     }
+    appendAdminAudit({
+      action: "account.reset-password",
+      actor: actor || adminAuth.adminUsername(),
+      target: u.username,
+      userId: Number(u.userId) || 0,
+      result: "success",
+      generated: generated
+    });
     return ok(res, {
       username: u.username,
       userId: Number(u.userId) || 0,
       password: pwd,
-      generated: generated
+      generated: generated,
+      message: generated ? "已生成随机新密码" : "密码重置成功"
     });
   }
 
@@ -2499,6 +2519,30 @@ module.exports = function createAdminApi(api) {
       if (!r.ok) return fail(res, r.status, r.error);
       return ok(res, r.data);
     }
+    if (sub === "/change-password") {
+      if (method !== "POST") return fail(res, 405, "Method Not Allowed");
+      const r = adminAuth.changePassword(token, body);
+      if (!r.ok) {
+        if (r.reason) {
+          appendAdminAudit({
+            action: "admin.change-password",
+            actor: rec.username,
+            target: rec.username,
+            result: "failed",
+            reason: r.reason
+          });
+        }
+        return fail(res, r.status, r.error);
+      }
+      appendAdminAudit({
+        action: "admin.change-password",
+        actor: r.data.username,
+        target: r.data.username,
+        result: "success",
+        changedAt: r.data.changedAt
+      });
+      return ok(res, r.data);
+    }
     if (sub === "/overview") {
       if (method !== "GET") return fail(res, 405, "Method Not Allowed");
       return sendOverview(res);
@@ -2515,7 +2559,7 @@ module.exports = function createAdminApi(api) {
     }
     if (segs.length === 3 && segs[0] === "accounts" && segs[2] === "reset-password") {
       if (method !== "POST") return fail(res, 405, "Method Not Allowed");
-      return sendAccountResetPassword(res, segs[1], body);
+      return sendAccountResetPassword(res, segs[1], body, rec.username);
     }
     if (sub === "/players") {
       if (method !== "GET") return fail(res, 405, "Method Not Allowed");

@@ -56,6 +56,22 @@ export interface LoginResponse {
   user: AdminUser;
 }
 
+export interface ChangePasswordPayload {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword?: string;
+}
+
+export interface ChangePasswordResult {
+  username?: string;
+  token?: string;
+  createdAt?: number | string;
+  expiresAt?: number | string | null;
+  changedAt?: number | string;
+  requireRelogin: boolean;
+  message?: string;
+}
+
 /* -------------------------------------------------------------------------- */
 /*                              总览 / 仪表盘                                */
 /* -------------------------------------------------------------------------- */

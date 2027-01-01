@@ -5,9 +5,6 @@ import {
   ArrowRight,
   CheckCircle2,
   CircleAlert,
-  Eye,
-  EyeOff,
-  KeyRound,
   Loader2,
   LockKeyhole,
   Mail,
@@ -31,6 +28,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { PasswordInput } from "@/components/ui/password-input";
 import { BrandMark } from "@/components/layout/AppSidebar";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
 
@@ -52,22 +50,29 @@ const FEATURES = [
   },
 ];
 
-const DEFAULT_ACCOUNT = { username: "admin", password: "admin123" };
+interface LoginLocationState {
+  from?: { pathname?: string };
+  username?: string;
+  passwordChanged?: boolean;
+}
 
 export default function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const { login } = useAuth();
 
-  const [username, setUsername] = React.useState("");
+  const locationState = location.state as LoginLocationState | null;
+  const from = locationState?.from?.pathname;
+  const initialUsername =
+    typeof locationState?.username === "string" ? locationState.username : "";
+
+  const [username, setUsername] = React.useState(initialUsername);
   const [password, setPassword] = React.useState("");
-  const [showPassword, setShowPassword] = React.useState(false);
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState<string | null>(null);
-
-  const from = (
-    location.state as { from?: { pathname?: string } } | null
-  )?.from?.pathname;
+  const [passwordChangedNotice, setPasswordChangedNotice] = React.useState(
+    Boolean(locationState?.passwordChanged)
+  );
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -79,6 +84,7 @@ export default function LoginPage() {
     }
     setSubmitting(true);
     setError(null);
+    setPasswordChangedNotice(false);
     try {
       const me = await login(u, password);
       toast.success("登录成功", {
@@ -91,12 +97,6 @@ export default function LoginPage() {
     } finally {
       setSubmitting(false);
     }
-  };
-
-  const fillDemoAccount = () => {
-    setUsername(DEFAULT_ACCOUNT.username);
-    setPassword(DEFAULT_ACCOUNT.password);
-    setError(null);
   };
 
   return (
@@ -246,6 +246,16 @@ export default function LoginPage() {
                     </Alert>
                   )}
 
+                  {!error && passwordChangedNotice && (
+                    <Alert variant="success" className="animate-fade-in">
+                      <CheckCircle2 />
+                      <AlertTitle>密码已修改</AlertTitle>
+                      <AlertDescription>
+                        请使用新密码重新登录管理后台。
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
                   <div className="space-y-2">
                     <Label htmlFor="login-username">管理员账号</Label>
                     <div className="relative">
@@ -262,43 +272,29 @@ export default function LoginPage() {
                           if (error) setError(null);
                         }}
                         disabled={submitting}
-                        autoFocus
+                        autoFocus={!initialUsername}
                       />
                     </div>
                   </div>
 
                   <div className="space-y-2">
                     <Label htmlFor="login-password">登录密码</Label>
-                    <div className="relative">
-                      <LockKeyhole className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" />
-                      <Input
-                        id="login-password"
-                        name="password"
-                        type={showPassword ? "text" : "password"}
-                        autoComplete="current-password"
-                        placeholder="请输入登录密码"
-                        className="h-10 pr-10 pl-9"
-                        value={password}
-                        onChange={(e) => {
-                          setPassword(e.target.value);
-                          if (error) setError(null);
-                        }}
-                        disabled={submitting}
-                      />
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        onClick={() => setShowPassword((s) => !s)}
-                        aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                        className="text-muted-foreground hover:text-foreground absolute top-1/2 right-2.5 flex size-7 -translate-y-1/2 items-center justify-center rounded-md transition-colors"
-                      >
-                        {showPassword ? (
-                          <EyeOff className="size-4" />
-                        ) : (
-                          <Eye className="size-4" />
-                        )}
-                      </button>
-                    </div>
+                    <PasswordInput
+                      id="login-password"
+                      name="password"
+                      autoComplete="current-password"
+                      placeholder="请输入登录密码"
+                      containerClassName="h-10"
+                      className="h-10"
+                      leadingIcon={<LockKeyhole className="size-4" />}
+                      value={password}
+                      onChange={(e) => {
+                        setPassword(e.target.value);
+                        if (error) setError(null);
+                      }}
+                      disabled={submitting}
+                      autoFocus={Boolean(initialUsername)}
+                    />
                   </div>
 
                   <Button
@@ -323,32 +319,11 @@ export default function LoginPage() {
                   </Button>
                 </form>
 
-                <div className="bg-muted/50 border-border mt-6 rounded-lg border border-dashed p-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-muted-foreground flex items-center gap-2 text-xs">
-                      <KeyRound className="text-gold size-3.5 shrink-0" />
-                      <span>
-                        默认测试账号：{" "}
-                        <code className="font-mono-code text-foreground">
-                          admin
-                        </code>{" "}
-                        /{" "}
-                        <code className="font-mono-code text-foreground">
-                          admin123
-                        </code>
-                      </span>
-                    </div>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-7 shrink-0 px-2.5 text-[11px]"
-                      onClick={fillDemoAccount}
-                      disabled={submitting}
-                    >
-                      一键填入
-                    </Button>
-                  </div>
+                <div className="bg-muted/40 border-border mt-6 flex items-start gap-2 rounded-lg border border-dashed p-3 text-[11px] leading-relaxed text-muted-foreground">
+                  <ShieldCheck className="text-primary mt-0.5 size-3.5 shrink-0" />
+                  <span>
+                    请使用管理员账号登录；如忘记密码，请联系系统管理员或按部署文档重置凭据。
+                  </span>
                 </div>
               </div>
             </Card>

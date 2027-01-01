@@ -18,6 +18,8 @@ import type {
   BroadcastPayload,
   BroadcastResult,
   BuildingInfo,
+  ChangePasswordPayload,
+  ChangePasswordResult,
   ChatChannel,
   ChatLogsResponse,
   ChatMessage,
@@ -1162,6 +1164,32 @@ export const api = {
   async me(): Promise<AdminUser> {
     const raw = await request<unknown>("/me");
     return normalizeAdminUser(raw);
+  },
+
+  async changePassword(payload: ChangePasswordPayload): Promise<ChangePasswordResult> {
+    const raw = await request<unknown>("/change-password", {
+      method: "POST",
+      body: payload,
+    });
+    const obj: Dict = isObj(raw) ? raw : {};
+    const token = optStr(firstDef(obj.token, obj.sessionToken, obj.accessToken));
+    const requireRaw = firstDef(obj.requireRelogin, obj.reloginRequired, obj.mustRelogin);
+    const requireRelogin = requireRaw !== undefined ? bool(requireRaw) : !token;
+    return {
+      username: optStr(
+        firstDef(
+          obj.username,
+          isObj(obj.user) ? obj.user.username : undefined,
+          isObj(obj.admin) ? obj.admin.username : undefined
+        )
+      ),
+      token,
+      createdAt: firstDef(obj.createdAt, obj.createTime) as number | string | undefined,
+      expiresAt: firstDef(obj.expiresAt, obj.expireAt) as number | string | null | undefined,
+      changedAt: firstDef(obj.changedAt, obj.updatedAt) as number | string | undefined,
+      requireRelogin,
+      message: optStr(firstDef(obj.message, obj.msg)),
+    };
   },
 
   /* ------------------------------- 概览 ------------------------------- */

@@ -1,7 +1,11 @@
 import * as React from "react";
 
 import { api, onUnauthorized, setToken, getToken } from "@/lib/api";
-import type { AdminUser } from "@/types/admin";
+import type {
+  AdminUser,
+  ChangePasswordPayload,
+  ChangePasswordResult,
+} from "@/types/admin";
 
 export type AuthStatus = "loading" | "authenticated" | "unauthenticated";
 
@@ -11,6 +15,7 @@ interface AuthContextValue {
   login: (username: string, password: string) => Promise<AdminUser>;
   logout: () => Promise<void>;
   refreshMe: () => Promise<void>;
+  changePassword: (payload: ChangePasswordPayload) => Promise<ChangePasswordResult>;
 }
 
 const AuthContext = React.createContext<AuthContextValue | null>(null);
@@ -97,9 +102,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const changePassword = React.useCallback(
+    async (payload: ChangePasswordPayload): Promise<ChangePasswordResult> => {
+      const result = await api.changePassword(payload);
+      if (result.requireRelogin) {
+        clearSession();
+      } else if (result.token) {
+        setToken(result.token);
+        try {
+          const me = await api.me();
+          if (mountedRef.current) setUser(me);
+        } catch {
+          /* 新 token 已写入；若 /me 401 由全局回调清理会话 */
+        }
+      }
+      return result;
+    },
+    [clearSession]
+  );
+
   const value = React.useMemo<AuthContextValue>(
-    () => ({ status, user, login, logout, refreshMe }),
-    [status, user, login, logout, refreshMe]
+    () => ({ status, user, login, logout, refreshMe, changePassword }),
+    [status, user, login, logout, refreshMe, changePassword]
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

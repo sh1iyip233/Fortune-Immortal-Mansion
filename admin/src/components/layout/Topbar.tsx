@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import {
   ChevronDown,
   Gauge,
+  KeyRound,
   LogOut,
   Menu,
   PanelLeftClose,
@@ -170,12 +171,14 @@ interface TopbarProps {
   collapsed: boolean;
   onToggleCollapse: () => void;
   onOpenMobile: () => void;
+  onChangePassword: () => void;
 }
 
 export function Topbar({
   collapsed,
   onToggleCollapse,
   onOpenMobile,
+  onChangePassword,
 }: TopbarProps) {
   const location = useLocation();
   const navigate = useNavigate();
@@ -258,6 +261,21 @@ export function Topbar({
       <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
         <ServerStatusBadge pathname={location.pathname} />
         <ThemeToggle />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="size-8 rounded-lg"
+              onClick={onChangePassword}
+              aria-label="修改密码"
+            >
+              <KeyRound className="size-[18px]" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">修改密码</TooltipContent>
+        </Tooltip>
         <Separator
           orientation="vertical"
           className="mx-0.5 hidden h-5 sm:block"
@@ -308,15 +326,22 @@ export function Topbar({
                 总览仪表盘
               </Link>
             </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => void handleRefreshMe()}>
-              <RefreshCw />
-              刷新管理员信息
-            </DropdownMenuItem>
             <DropdownMenuItem asChild>
               <Link to="/players">
                 <UserRound />
                 账号与角色管理
               </Link>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              onSelect={() => window.setTimeout(onChangePassword, 0)}
+            >
+              <KeyRound />
+              修改密码
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => void handleRefreshMe()}>
+              <RefreshCw />
+              刷新管理员信息
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem

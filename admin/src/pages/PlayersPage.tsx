@@ -2,9 +2,7 @@ import * as React from "react";
 import {
   Ban,
   Building2,
-  Check,
   Coins,
-  Copy,
   Crown,
   Eye,
   Gift,
@@ -31,7 +29,6 @@ import { toast } from "sonner";
 import { apiRequest, getErrorMessage } from "@/lib/api";
 import {
   cn,
-  copyText,
   formatCompactNumber,
   formatRelativeTime,
   formatTimestamp,
@@ -95,6 +92,7 @@ import {
   useDebouncedValue,
 } from "@/components/features/shared";
 import { ItemPickerDialog } from "@/components/features/ItemPickerDialog";
+import { ResetAccountPasswordDialog } from "@/components/features/ResetAccountPasswordDialog";
 import {
   CURRENCY_LIST,
   QUICK_GRANT_PRESETS,
@@ -135,14 +133,6 @@ interface BanDialogState {
   account: AccountRow | null;
   banned: boolean;
   reason: string;
-}
-
-interface ResetDialogState {
-  open: boolean;
-  account: AccountRow | null;
-  password: string;
-  loading: boolean;
-  result: { username: string; userId?: number; password: string; generated?: boolean } | null;
 }
 
 function roleStatusText(p: PlayerRow): string {
@@ -487,6 +477,7 @@ function PlayerDetailSheet({
   const [kickOpen, setKickOpen] = React.useState(false);
   const [kickLoading, setKickLoading] = React.useState(false);
   const [kickError, setKickError] = React.useState("");
+  const [resetPwdOpen, setResetPwdOpen] = React.useState(false);
 
   const nextRowKey = () => {
     rowSeq.current += 1;
@@ -520,6 +511,7 @@ function PlayerDetailSheet({
     setGrantRows([]);
     setInventoryFilter("");
     setKickError("");
+    setResetPwdOpen(false);
     void loadDetail();
   }, [loadDetail]);
 
@@ -744,23 +736,39 @@ function PlayerDetailSheet({
                 {/* 账号信息 + 踢下线 */}
                 <Card>
                   <CardHeader className="pb-3">
-                    <CardTitle className="flex items-center justify-between gap-2 text-sm">
+                    <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-sm">
                       <span className="flex items-center gap-2">
                         <UserCog className="size-4" />
                         关联账号与操作
                       </span>
-                      <Button
-                        variant="destructive"
-                        size="sm"
-                        disabled={!detail.online}
-                        onClick={() => {
-                          setKickError("");
-                          setKickOpen(true);
-                        }}
-                      >
-                        <LogOut className="size-3.5" />
-                        踢下线
-                      </Button>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!accountInfo?.username}
+                          title={
+                            accountInfo?.username
+                              ? `重置账号 ${accountInfo.username} 的登录密码`
+                              : "该角色未关联可重置密码的账号"
+                          }
+                          onClick={() => setResetPwdOpen(true)}
+                        >
+                          <KeyRound className="size-3.5" />
+                          重置密码
+                        </Button>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={!detail.online}
+                          onClick={() => {
+                            setKickError("");
+                            setKickOpen(true);
+                          }}
+                        >
+                          <LogOut className="size-3.5" />
+                          踢下线
+                        </Button>
+                      </div>
                     </CardTitle>
                   </CardHeader>
                   <CardContent className="grid grid-cols-1 gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
@@ -1161,6 +1169,20 @@ function PlayerDetailSheet({
         onConfirm={handleKick}
       />
 
+      {/* 重置关联账号密码 */}
+      <ResetAccountPasswordDialog
+        open={resetPwdOpen}
+        onOpenChange={setResetPwdOpen}
+        account={
+          accountInfo?.username
+            ? {
+                username: accountInfo.username,
+                userId: accountInfo.userId ?? detail?.userId,
+              }
+            : null
+        }
+      />
+
       {/* 配置表选择物品 */}
       <ItemPickerDialog
         open={pickerOpen}
@@ -1231,15 +1253,7 @@ function AccountsPanel() {
   const [banLoading, setBanLoading] = React.useState(false);
   const [banError, setBanError] = React.useState("");
 
-  const [resetDialog, setResetDialog] = React.useState<ResetDialogState>({
-    open: false,
-    account: null,
-    password: "",
-    loading: false,
-    result: null,
-  });
-  const [resetError, setResetError] = React.useState("");
-  const [copiedPwd, setCopiedPwd] = React.useState(false);
+  const [resetAccount, setResetAccount] = React.useState<AccountRow | null>(null);
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -1315,57 +1329,6 @@ function AccountsPanel() {
       toast.error(msg);
     } finally {
       setBanLoading(false);
-    }
-  };
-
-  const openResetDialog = (account: AccountRow) => {
-    setResetError("");
-    setCopiedPwd(false);
-    setResetDialog({
-      open: true,
-      account,
-      password: "",
-      loading: false,
-      result: null,
-    });
-  };
-
-  const handleResetSubmit = async () => {
-    const account = resetDialog.account;
-    if (!account) return;
-    const pwd = resetDialog.password.trim();
-    if (pwd && (pwd.length < 6 || pwd.length > 64)) {
-      setResetError("自定义密码长度需为 6 - 64 位；留空则由系统生成随机密码。");
-      return;
-    }
-    setResetDialog((prev) => ({ ...prev, loading: true }));
-    setResetError("");
-    try {
-      const res = await apiRequest<{
-        username: string;
-        userId?: number;
-        password: string;
-        generated?: boolean;
-      }>(`/accounts/${encodeURIComponent(account.username)}/reset-password`, {
-        method: "POST",
-        body: pwd ? { password: pwd } : {},
-      });
-      setResetDialog((prev) => ({
-        ...prev,
-        loading: false,
-        result: {
-          username: res.username || account.username,
-          userId: res.userId,
-          password: res.password || pwd,
-          generated: res.generated,
-        },
-      }));
-      toast.success(`账号「${account.username}」密码已重置`);
-    } catch (e) {
-      const msg = getErrorMessage(e, "重置密码失败");
-      setResetError(msg);
-      setResetDialog((prev) => ({ ...prev, loading: false }));
-      toast.error(msg);
     }
   };
 
@@ -1535,7 +1498,7 @@ function AccountsPanel() {
                             </>
                           )}
                         </Button>
-                        <Button variant="outline" size="sm" onClick={() => openResetDialog(acc)}>
+                        <Button variant="outline" size="sm" onClick={() => setResetAccount(acc)}>
                           <KeyRound className="size-3.5" />
                           重置密码
                         </Button>
@@ -1642,113 +1605,17 @@ function AccountsPanel() {
       </Dialog>
 
       {/* 重置密码对话框 */}
-      <Dialog
-        open={resetDialog.open}
+      <ResetAccountPasswordDialog
+        open={resetAccount !== null}
         onOpenChange={(open) => {
-          if (!resetDialog.loading) setResetDialog((prev) => ({ ...prev, open }));
+          if (!open) setResetAccount(null);
         }}
-      >
-        <DialogContent className="sm:max-w-md">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2">
-              <KeyRound className="size-4" />
-              重置账号密码
-            </DialogTitle>
-            <DialogDescription>
-              重置账号「{resetDialog.account?.username ?? ""}」的登录密码。可自定义新密码，或留空由系统自动生成。
-            </DialogDescription>
-          </DialogHeader>
-
-          {resetDialog.result ? (
-            <div className="space-y-3">
-              <Alert>
-                <Check className="size-4" />
-                <AlertTitle>密码已重置成功</AlertTitle>
-                <AlertDescription>
-                  请立即复制并安全地告知玩家；关闭窗口后不会再次展示明文密码。
-                </AlertDescription>
-              </Alert>
-              <div className="bg-muted/50 flex items-center justify-between gap-2 rounded-md border px-3 py-2.5">
-                <code className="min-w-0 flex-1 truncate font-mono text-sm">
-                  {resetDialog.result.password}
-                </code>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={async () => {
-                    const ok = await copyText(resetDialog.result?.password || "");
-                    if (ok) {
-                      setCopiedPwd(true);
-                      toast.success("新密码已复制到剪贴板");
-                      window.setTimeout(() => setCopiedPwd(false), 1600);
-                    } else {
-                      toast.error("复制失败，请手动选择复制");
-                    }
-                  }}
-                >
-                  {copiedPwd ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                  {copiedPwd ? "已复制" : "复制密码"}
-                </Button>
-              </div>
-              <p className="text-muted-foreground text-xs">
-                账号：{resetDialog.result.username}
-                {resetDialog.result.generated ? "（系统随机生成）" : "（自定义密码）"}
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="new-password">新密码（可选，6-64 位）</Label>
-                <Input
-                  id="new-password"
-                  autoComplete="new-password"
-                  placeholder="留空将自动生成随机密码"
-                  value={resetDialog.password}
-                  onChange={(e) =>
-                    setResetDialog((prev) => ({ ...prev, password: e.target.value }))
-                  }
-                />
-              </div>
-              {resetError ? (
-                <p className="text-destructive text-xs" role="alert">
-                  {resetError}
-                </p>
-              ) : null}
-            </div>
-          )}
-
-          <DialogFooter>
-            {resetDialog.result ? (
-              <Button
-                onClick={() => setResetDialog((prev) => ({ ...prev, open: false }))}
-              >
-                完成
-              </Button>
-            ) : (
-              <>
-                <Button
-                  variant="outline"
-                  disabled={resetDialog.loading}
-                  onClick={() => setResetDialog((prev) => ({ ...prev, open: false }))}
-                >
-                  取消
-                </Button>
-                <Button
-                  disabled={resetDialog.loading}
-                  onClick={() => void handleResetSubmit()}
-                >
-                  {resetDialog.loading ? (
-                    <Loader2 className="size-4 animate-spin" />
-                  ) : (
-                    <KeyRound className="size-4" />
-                  )}
-                  重置密码
-                </Button>
-              </>
-            )}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        account={
+          resetAccount
+            ? { username: resetAccount.username, userId: resetAccount.userId }
+            : null
+        }
+      />
     </Card>
   );
 }

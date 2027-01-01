@@ -107,6 +107,18 @@ async function rawGet(base, urlPath) {
   return { status: resp.status, headers: resp.headers, text: text };
 }
 
+async function stopServer(proc) {
+  if (!proc || proc.exitCode !== null) return;
+  try { proc.kill(); } catch (e) {}
+  await new Promise(function (resolve) {
+    const timer = setTimeout(function () {
+      try { proc.kill("SIGKILL"); } catch (e) {}
+      resolve();
+    }, 2000);
+    proc.once("exit", function () { clearTimeout(timer); resolve(); });
+  });
+}
+
 // ---- minimal WS client helpers for the online-session tests ----
 function secretHash(e, t) {
   let i = 8e6,
@@ -485,10 +497,22 @@ async function main() {
     assert(r.status === 200 && r.json.data.account.banned === false, "unban failed");
     gLogin = await api(base, "POST", "/api/auth/login", { body: { username: "test_admin_b", password: "pass5678" } });
     assert(gLogin.status === 200 && gLogin.json.ok, "unbanned login failed");
+    const preResetGameToken = gLogin.json.token;
     ok("account ban blocks game login and revokes tokens; unban restores login");
+
+    r = await api(base, "POST", "/api/admin/accounts/test_admin_b/reset-password", { body: { password: "newpass999" } });
+    assert(r.status === 401 && r.json && r.json.ok === false, "unauthenticated reset-password should 401, got " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/accounts/test_admin_b/reset-password", { token: token, body: { password: "123" } });
+    assert(r.status === 400 && r.json.ok === false && /6-128/.test(r.json.error || ""), "short reset-password should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/accounts/no_such_account/reset-password", { token: token, body: { password: "newpass999" } });
+    assert(r.status === 404 && r.json.ok === false, "missing account reset-password should 404: " + JSON.stringify(r));
+    ok("account reset-password rejects unauthenticated / invalid length / unknown account");
 
     r = await api(base, "POST", "/api/admin/accounts/test_admin_b/reset-password", { token: token, body: { password: "newpass999" } });
     assert(r.status === 200 && r.json.ok && r.json.data.password === "newpass999" && r.json.data.generated === false, "reset-password failed: " + JSON.stringify(r.json));
+    assert(r.json.data.username === "test_admin_b" && r.json.data.userId === 10002, "reset-password response identity mismatch: " + JSON.stringify(r.json.data));
+    let preResetMe = await api(base, "GET", "/api/auth/me", { token: preResetGameToken });
+    assert(preResetMe.status === 401, "reset-password should revoke existing game tokens");
     let oldPw = await api(base, "POST", "/api/auth/login", { body: { username: "test_admin_b", password: "pass5678" } });
     assert(oldPw.status === 401, "old password should fail after reset");
     let newPw = await api(base, "POST", "/api/auth/login", { body: { username: "test_admin_b", password: "newpass999" } });
@@ -743,6 +767,147 @@ async function main() {
     r = await api(base, "GET", "/api/admin/me", { token: token });
     assert(r.status === 401, "token should be invalid after logout");
     ok("POST /api/admin/logout invalidates token");
+
+    // ---------------- Admin change password ----------------
+    const credFile = path.join(dataDir, "admin_credentials.json");
+    const auditFile = path.join(logsDir, "admin_audit.jsonl");
+    const newAdminPw = "NewAdminPass_2027";
+    const finalAdminPw = "FinalAdminPass_2027";
+    assert(!fs.existsSync(credFile), "credentials file should not exist before first password change");
+
+    r = await api(base, "POST", "/api/admin/change-password", { body: { currentPassword: "admin123", newPassword: newAdminPw } });
+    assert(r.status === 401 && r.json && r.json.ok === false, "unauthenticated change-password should 401, got " + JSON.stringify(r));
+    ok("unauthenticated change-password rejected with 401");
+
+    r = await api(base, "POST", "/api/admin/login", { body: { username: "admin", password: "admin123" } });
+    assert(r.status === 200 && r.json.ok && r.json.data.token, "re-login before password change failed");
+    let pwToken = r.json.data.token;
+
+    r = await api(base, "GET", "/api/admin/change-password", { token: pwToken });
+    assert(r.status === 405, "GET change-password should 405, got " + r.status);
+
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { newPassword: newAdminPw } });
+    assert(r.status === 400 && r.json.ok === false && /当前密码/.test(r.json.error || ""), "missing currentPassword should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "admin123" } });
+    assert(r.status === 400 && r.json.ok === false && /新密码/.test(r.json.error || ""), "missing newPassword should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "admin123", newPassword: "12345" } });
+    assert(r.status === 400 && r.json.ok === false && /6-128/.test(r.json.error || ""), "short newPassword should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "admin123", newPassword: "a".repeat(129) } });
+    assert(r.status === 400 && r.json.ok === false && /6-128/.test(r.json.error || ""), "overlong newPassword should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "admin123", newPassword: newAdminPw, confirmPassword: "DifferentPass_1" } });
+    assert(r.status === 400 && r.json.ok === false && /不一致/.test(r.json.error || ""), "confirmPassword mismatch should 400: " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "wrongpass", newPassword: newAdminPw } });
+    assert(r.status === 400 && r.json.ok === false && /当前密码错误/.test(r.json.error || ""), "wrong currentPassword should 400 (not 401): " + JSON.stringify(r));
+    r = await api(base, "POST", "/api/admin/change-password", { token: pwToken, body: { currentPassword: "admin123", newPassword: "admin123" } });
+    assert(r.status === 400 && r.json.ok === false && /不能与当前密码相同/.test(r.json.error || ""), "same password should 400: " + JSON.stringify(r));
+    r = await api(base, "GET", "/api/admin/me", { token: pwToken });
+    assert(r.status === 200 && r.json.ok, "failed password changes must not revoke current session");
+    assert(!fs.existsSync(credFile), "failed password changes must not create credentials file");
+    ok("change-password validates input, wrong current password (400), same password and confirm mismatch");
+
+    r = await api(base, "POST", "/api/admin/change-password", {
+      token: pwToken,
+      body: { currentPassword: "admin123", newPassword: newAdminPw, confirmPassword: newAdminPw }
+    });
+    assert(r.status === 200 && r.json.ok, "change-password failed: " + JSON.stringify(r));
+    const changed = r.json.data;
+    assert(changed.username === "admin" && changed.token && changed.token !== pwToken, "change-password token payload invalid: " + JSON.stringify(changed));
+    assert(Number(changed.expiresAt) > Date.now() && Number(changed.changedAt) > 0, "change-password timestamps invalid");
+    assert(changed.requireRelogin === false && typeof changed.message === "string", "change-password flags invalid: " + JSON.stringify(changed));
+    const newAdminToken = changed.token;
+
+    r = await api(base, "GET", "/api/admin/me", { token: pwToken });
+    assert(r.status === 401, "old admin token should be revoked after password change");
+    r = await api(base, "GET", "/api/admin/me", { token: newAdminToken });
+    assert(r.status === 200 && r.json.ok && r.json.data.username === "admin", "new admin token should stay valid: " + JSON.stringify(r));
+
+    r = await api(base, "POST", "/api/admin/login", { body: { username: "admin", password: "admin123" } });
+    assert(r.status === 401 && r.json.ok === false, "old admin password should fail after change");
+    r = await api(base, "POST", "/api/admin/login", { body: { username: "admin", password: newAdminPw } });
+    assert(r.status === 200 && r.json.ok && r.json.data.token, "new admin password login failed: " + JSON.stringify(r));
+    const freshAdminToken = r.json.data.token;
+
+    assert(fs.existsSync(credFile), "credentials file should be persisted to dataDir");
+    const credJson = readJson(credFile);
+    assert(credJson.algo === "scrypt" && typeof credJson.salt === "string" && typeof credJson.passwordHash === "string", "credentials file missing scrypt fields: " + JSON.stringify(Object.keys(credJson)));
+    assert(credJson.salt.length >= 32 && credJson.passwordHash.length === 128, "credentials hash/salt size invalid");
+    const credText = fs.readFileSync(credFile, "utf8");
+    assert(credText.indexOf(newAdminPw) < 0 && credText.indexOf("admin123") < 0, "credentials file must not contain plaintext passwords");
+    ok("POST /api/admin/change-password persists scrypt hash, revokes old tokens, returns new token");
+
+    // Restart the isolated server with the same data dir and original ZH_ADMIN_PASS env.
+    await stopServer(child);
+    const port2 = await getFreePort();
+    const base2 = "http://127.0.0.1:" + port2;
+    const restartedEnv = Object.assign({}, serverEnv, { ZH_PORT: String(port2) });
+    child = spawn(process.execPath, ["index.js"], { cwd: SERVER_DIR, env: restartedEnv, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.on("data", function (d) { serverOut += d.toString(); });
+    child.stderr.on("data", function (d) { serverErr += d.toString(); });
+    await waitServer(base2, child, 15000);
+    ok("server restarted on port " + port2 + " with persisted admin credentials");
+
+    r = await api(base2, "GET", "/api/admin/me", { token: freshAdminToken });
+    assert(r.status === 401, "pre-restart admin token should be invalid after restart");
+    r = await api(base2, "POST", "/api/admin/login", { body: { username: "admin", password: "admin123" } });
+    assert(r.status === 401 && r.json.ok === false, "env/default admin password must fail after restart once persisted");
+    r = await api(base2, "POST", "/api/admin/login", { body: { username: "admin", password: newAdminPw } });
+    assert(r.status === 200 && r.json.ok && r.json.data.token, "persisted admin password login failed after restart: " + JSON.stringify(r));
+    let persistedToken = r.json.data.token;
+    r = await api(base2, "GET", "/api/admin/me", { token: persistedToken });
+    assert(r.status === 200 && r.json.data.username === "admin", "persisted token /me failed after restart");
+    ok("after server restart: new password works, old env password fails, old tokens invalid");
+
+    // Changing again verifies persisted-hash current-password checks and updates on disk.
+    r = await api(base2, "POST", "/api/admin/change-password", { token: persistedToken, body: { currentPassword: "admin123", newPassword: finalAdminPw } });
+    assert(r.status === 400 && r.json.ok === false && /当前密码错误/.test(r.json.error || ""), "old env password must not pass currentPassword after restart: " + JSON.stringify(r));
+    r = await api(base2, "POST", "/api/admin/change-password", { token: persistedToken, body: { currentPassword: newAdminPw, newPassword: newAdminPw } });
+    assert(r.status === 400 && r.json.ok === false && /不能与当前密码相同/.test(r.json.error || ""), "same as persisted password should 400: " + JSON.stringify(r));
+    r = await api(base2, "POST", "/api/admin/change-password", { token: persistedToken, body: { currentPassword: newAdminPw, newPassword: finalAdminPw } });
+    assert(r.status === 200 && r.json.ok && r.json.data.token && r.json.data.token !== persistedToken, "second change-password after restart failed: " + JSON.stringify(r));
+    const finalAdminToken = r.json.data.token;
+    r = await api(base2, "GET", "/api/admin/me", { token: finalAdminToken });
+    assert(r.status === 200 && r.json.ok && r.json.data.username === "admin", "final admin token /me failed");
+    r = await api(base2, "GET", "/api/admin/me", { token: persistedToken });
+    assert(r.status === 401, "second change-password should revoke previous token");
+    r = await api(base2, "POST", "/api/admin/login", { body: { username: "admin", password: newAdminPw } });
+    assert(r.status === 401, "previous persisted password should fail after second change");
+    r = await api(base2, "POST", "/api/admin/login", { body: { username: "admin", password: finalAdminPw } });
+    assert(r.status === 200 && r.json.ok && r.json.data.token, "final admin password login failed");
+    const finalLoginToken = r.json.data.token;
+    r = await api(base2, "GET", "/api/admin/overview", { token: finalLoginToken });
+    assert(r.status === 200 && r.json.ok, "overview with final admin token failed");
+    ok("change-password works again against persisted hash and updates credentials file");
+
+    // Audit log: entries exist for password events and never contain plaintext passwords.
+    assert(fs.existsSync(auditFile), "admin audit log should exist after password events");
+    const auditText = fs.readFileSync(auditFile, "utf8");
+    const auditLines = auditText.split(/\r?\n/).filter(Boolean).map(function (line) { return JSON.parse(line); });
+    assert(auditLines.some(function (e) { return e.action === "admin.change-password" && e.result === "success"; }), "audit log missing admin.change-password success");
+    assert(auditLines.some(function (e) { return e.action === "admin.change-password" && e.result === "failed" && e.reason === "wrong_current_password"; }), "audit log missing failed change-password event");
+    assert(auditLines.some(function (e) { return e.action === "account.reset-password" && e.target === "test_admin_b" && e.result === "success"; }), "audit log missing account.reset-password event");
+    [ "admin123", "wrongpass", newAdminPw, finalAdminPw, "newpass999", genPw ].forEach(function (secret) {
+      assert(auditText.indexOf(secret) < 0, "audit log must not contain plaintext password: " + secret);
+    });
+    ok("admin audit log records password events without plaintext secrets");
+
+    // Corrupt credentials file must fail closed (never fall back to env/default secret).
+    await stopServer(child);
+    fs.writeFileSync(credFile, "{not valid json", "utf8");
+    const port3 = await getFreePort();
+    const base3 = "http://127.0.0.1:" + port3;
+    child = spawn(process.execPath, ["index.js"], {
+      cwd: SERVER_DIR,
+      env: Object.assign({}, serverEnv, { ZH_PORT: String(port3) }),
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    child.stdout.on("data", function (d) { serverOut += d.toString(); });
+    child.stderr.on("data", function (d) { serverErr += d.toString(); });
+    await waitServer(base3, child, 15000);
+    r = await api(base3, "POST", "/api/admin/login", { body: { username: "admin", password: "admin123" } });
+    assert(r.status === 401 && r.json.ok === false, "corrupt credentials must not fall back to default password");
+    r = await api(base3, "POST", "/api/admin/login", { body: { username: "admin", password: finalAdminPw } });
+    assert(r.status === 401 && r.json.ok === false, "corrupt credentials must fail closed");
+    ok("corrupt admin credentials file fails closed instead of falling back to default password");
 
     console.log("\nALL ADMIN API TESTS PASSED (" + passed + " checks)");
   } catch (err) {
