@@ -317,6 +317,21 @@ function createCommon(api) {
     if (!d.active || typeof d.active !== "object") d.active = null;
     if (!Number.isFinite(Number(d.startTime))) d.startTime = 0;
     if (!Array.isArray(d.history)) d.history = [];
+    let migrated = false;
+    if (d.active) {
+      const status = num(d.duJieStatus);
+      if (!d.active.finished && status <= 1) {
+        d.duJieStatus = 2;
+        migrated = true;
+      } else if (d.active.finished && status <= 2) {
+        const claimed = d.claimedRewardIds && typeof d.claimedRewardIds === "object" ? d.claimedRewardIds : {};
+        d.duJieStatus = claimed[String(num(d.active.duJieId))] ? 4 : 3;
+        migrated = true;
+      }
+    }
+    if (migrated && store && typeof store.save === "function") {
+      try { store.save(); } catch (e) {}
+    }
     return d;
   }
 

@@ -46,7 +46,6 @@ function createGrowthHandlers(api) {
 
   const cultivation = modules[1];
   const alchimia = modules[2];
-  const dujie = modules[3];
   const battle = modules[4];
   const equip = modules[5];
   const fairy = modules[6];
@@ -84,7 +83,9 @@ function createGrowthHandlers(api) {
     safePush(out, "SCFairyQuery", function () { return { Fairies: fairy.fairyListObj(s) }; });
     safePush(out, "SCPetResp", function () { return { Pets: petDisciple.petsObj(s) }; });
     safePush(out, "SCPetPatrolResp", function () { return petDisciple.patrolRespObj(s); });
-    safePush(out, "SCQuerySingleBuildingDuJieResp", function () { return { SelfInfo: dujie.selfInfoObj(s) }; });
+    // SCQuerySingleBuildingDuJieResp 是客户端主动查询（CSQuerySelfBuildingDuJieReq）的响应，
+    // 客户端收到后会无条件弹出 BuildInfoRiseShareInfoPop；绝不能在登录/重连时推送。
+    // 这里只同步纯状态帧 SCQueryBuildingDuJieReward（更新 DuJieStatus / DuJieRewardCntUsed）。
     safePush(out, "SCQueryBuildingDuJieReward", function () {
       const d = C.dujieState(s);
       return { DuJieRewardCntUsed: C.num(d.rewardCntUsed), DuJieStatus: C.num(d.duJieStatus) };

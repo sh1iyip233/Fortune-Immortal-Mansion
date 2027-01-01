@@ -94,6 +94,7 @@ function login(uid) {
     key: "u_" + userId + "_s_1",
     roleId: Number(resp.obj.RoleId),
     token: String(resp.obj.ReLoginToken || ""),
+    authToken: bearer,
     frames: frames
   };
 }
@@ -770,6 +771,188 @@ function assertChangeFrame(frames, s, beforeItems, label) {
     assert(list.length === Object.keys(snap).length, "CSReLogin SCItemListResp should reflect settled final state");
   });
   ok("CSReLogin pushes SCItemListResp + SCBuildingInfoV2 + SCApprenticeInfo + SCRoleCombatResp (and settles expired buildings)");
+})();
+
+// ===========================================================================
+// 7b) 渡劫登录同步：登录/重连绝不推 SCQuerySingleBuildingDuJieResp（客户端无条件弹分享窗）
+// ===========================================================================
+(function duJieLoginSync() {
+  function assertNoSharePopup(frames, label) {
+    assert(!find(frames, "SCQuerySingleBuildingDuJieResp"), label + " must not push SCQuerySingleBuildingDuJieResp: " + namesOf(frames).join(","));
+    const reward = find(frames, "SCQueryBuildingDuJieReward");
+    assert(!!reward, label + " missing SCQueryBuildingDuJieReward state sync: " + namesOf(frames).join(","));
+    return reward;
+  }
+  function freshLoginFrames(user) {
+    const session = { authed: true, userId: user.userId, serverId: 1, token: user.authToken || "" };
+    const lctx = { session: session, log: function () {}, journal: function () {}, ws: null };
+    const frames = call(lctx, "CSLogin", { UserId: user.userId, ServerId: 1 }, "CSLogin re " + user.uid);
+    const resp = find(frames, "SCLoginResp");
+    assert(resp && Number(resp.obj.RoleId) > 0, "CSLogin re missing RoleId");
+    return {
+      user: {
+        uid: user.uid,
+        userId: user.userId,
+        key: user.key,
+        roleId: Number(resp.obj.RoleId),
+        token: String(resp.obj.ReLoginToken || ""),
+        authToken: user.authToken || ""
+      },
+      frames: frames
+    };
+  }
+
+  // a) 新号（建筑 1001 Lv1）：CSLogin / CSReLogin 不推 SCQuerySingleBuildingDuJieResp，但推状态帧
+  const fresh = login(930010);
+  store.runWithSave(fresh.key, function () {
+    const s = store.get();
+    const b1001 = s.buildings.find(function (b) { return Number(b.id) === 1001; });
+    assert(b1001 && Number(b1001.level) === 1, "fresh account building 1001 should be Lv1");
+  });
+  let reward = assertNoSharePopup(fresh.frames, "fresh CSLogin");
+  assert(Number(reward.obj.DuJieStatus) === 0, "fresh CSLogin DuJieStatus should be 0");
+  const freshRe = relogin(fresh);
+  reward = assertNoSharePopup(freshRe, "fresh CSReLogin");
+  assert(Number(reward.obj.DuJieStatus) === 0, "fresh CSReLogin DuJieStatus should be 0");
+
+  // b) 与 test2566 同构存档（建筑 1001 Lv4，dujie.duJieStatus=0, active=null）
+  const iso = login(930011);
+  store.runWithSave(iso.key, function () {
+    const s = store.get();
+    s.player.realm = 1;
+    s.radar.level = 1;
+    const b1001 = s.buildings.find(function (b) { return Number(b.id) === 1001; });
+    b1001.level = 4;
+    b1001.upgradeEnd = 0;
+    b1001.modules = { "300": 15 };
+    s.dujie = { rewardCntUsed: 0, duJieStatus: 0, helpers: [], helped: {}, active: null, startTime: 0, history: [] };
+    store.save();
+  });
+  const isoLogin = freshLoginFrames(iso);
+  reward = assertNoSharePopup(isoLogin.frames, "test2566-like CSLogin");
+  assert(Number(reward.obj.DuJieStatus) === 0, "test2566-like CSLogin DuJieStatus should be 0");
+  const isoRe = relogin(isoLogin.user);
+  reward = assertNoSharePopup(isoRe, "test2566-like CSReLogin");
+  assert(Number(reward.obj.DuJieStatus) === 0, "test2566-like CSReLogin DuJieStatus should be 0");
+
+  // c) 宗主境界 14 且处于渡劫中：登录/重连仍不推 SCQuerySingleBuildingDuJieResp，状态帧为 InDuJie(2)
+  const d14 = login(930012);
+  store.runWithSave(d14.key, function () {
+    const s = store.get();
+    s.player.realm = 14;
+    const b1001 = s.buildings.find(function (b) { return Number(b.id) === 1001; });
+    b1001.level = 14;
+    b1001.upgradeEnd = 0;
+    s.dujie = {
+      rewardCntUsed: 0,
+      duJieStatus: 2,
+      helpers: [],
+      helped: {},
+      active: {
+        duJieId: 2,
+        code: "DJ" + Number(s.player.roleId) + "-2",
+        startAt: Date.now(),
+        endAt: Date.now() + 1021750,
+        duJieType: 1,
+        finished: false
+      },
+      startTime: Date.now(),
+      history: [],
+      completedIds: [],
+      claimedRewardIds: {},
+      cooldownEnd: 0
+    };
+    store.save();
+  });
+  const d14Login = freshLoginFrames(d14);
+  reward = assertNoSharePopup(d14Login.frames, "realm14 active CSLogin");
+  assert(Number(reward.obj.DuJieStatus) === 2, "realm14 active CSLogin should sync InDuJie(2), got " + reward.obj.DuJieStatus);
+  const d14Re = relogin(d14Login.user);
+  reward = assertNoSharePopup(d14Re, "realm14 active CSReLogin");
+  assert(Number(reward.obj.DuJieStatus) === 2, "realm14 active CSReLogin should sync InDuJie(2)");
+
+  // d) 主动查询 CSQuerySelfBuildingDuJieReq、帮派渡劫列表及起劫失败路径：帧完整且 protobuf 可编解码
+  store.runWithSave(d14Login.user.key, function () {
+    let r = call(plainCtx, "CSQuerySelfBuildingDuJieReq", {}, "dujie self query");
+    const selfFrame = find(r, "SCQuerySingleBuildingDuJieResp");
+    assert(!!selfFrame && selfFrame.obj.SelfInfo, "CSQuerySelfBuildingDuJieReq must return SCQuerySingleBuildingDuJieResp");
+    assert(Number(selfFrame.obj.SelfInfo.DuJieRoleInfo.JuLingZhenLevel) === 14, "active dujie self info JuLingZhenLevel must be 14");
+    assert(Number(selfFrame.obj.SelfInfo.DuJieRoleType) === 1, "active dujie self info DuJieRoleType must be 1");
+    assert(Number(selfFrame.obj.SelfInfo.DuJieRoleInfo.RoleId) === Number(d14Login.user.roleId), "active dujie self info RoleId mismatch");
+
+    r = call(plainCtx, "CSGuildBuildingDuJieListReq", {}, "dujie guild list active");
+    const g = find(r, "SCGuildBuildingDuJieListResp");
+    assert(!!g && Array.isArray(g.obj.Infos) && g.obj.Infos.length === 1, "guild dujie list should include active dujie");
+    assert(Number(g.obj.Infos[0].DuJieRoleInfo.JuLingZhenLevel) === 14, "guild dujie list JuLingZhenLevel must be 14");
+
+    // 失败路径：重复起劫（已有未结束 active）与非法 DuJieId 均不得下发 SCQuerySingleBuildingDuJieResp
+    r = call(plainCtx, "CSDuJieWorldStartReq", { DuJieId: 2 }, "dujie start while active");
+    assert(!!find(r, "SCDuJieWorldStartResp") && !!find(r, "SCQueryBuildingDuJieReward"), "dujie start reject must return resp + reward state");
+    assert(!find(r, "SCQuerySingleBuildingDuJieResp"), "dujie start reject must not push SCQuerySingleBuildingDuJieResp");
+    r = call(plainCtx, "CSDuJieWorldStartReq", { DuJieId: 9999 }, "dujie start invalid id");
+    assert(!!find(r, "SCDuJieWorldStartResp") && !!find(r, "SCQueryBuildingDuJieReward"), "dujie start invalid must return resp + reward state");
+    assert(!find(r, "SCQuerySingleBuildingDuJieResp"), "dujie start invalid must not push SCQuerySingleBuildingDuJieResp");
+  });
+
+  // 起劫成功 -> 渡劫中 -> 完成：不推 SCQuerySingleBuildingDuJieResp，状态枚举与客户端一致
+  const starter = login(930013);
+  store.runWithSave(starter.key, function () {
+    const s = store.get();
+    s.player.realm = 14;
+    const b1001 = s.buildings.find(function (b) { return Number(b.id) === 1001; });
+    b1001.level = 14;
+    b1001.upgradeEnd = 0;
+    s.dujie = {
+      rewardCntUsed: 0,
+      duJieStatus: 0,
+      helpers: [],
+      helped: {},
+      active: null,
+      startTime: 0,
+      history: [],
+      completedIds: [],
+      claimedRewardIds: {},
+      cooldownEnd: 0
+    };
+    store.save();
+
+    let r = call(plainCtx, "CSDuJieWorldStartReq", { DuJieId: 2 }, "dujie start success");
+    const startResp = find(r, "SCDuJieWorldStartResp");
+    assert(!!startResp && Number(startResp.obj.DuJieId) === 2, "dujie start success DuJieId should be 2");
+    assert(!find(r, "SCQuerySingleBuildingDuJieResp"), "dujie start success must not push SCQuerySingleBuildingDuJieResp");
+    const startState = find(r, "SCQueryBuildingDuJieReward");
+    assert(!!startState && Number(startState.obj.DuJieStatus) === 2, "dujie start success must push InDuJie(2) state");
+
+    r = call(plainCtx, "CSDuJieFinishedReq", { DuJieType: 1 }, "dujie finish too early");
+    assert(Number(s.dujie.duJieStatus) === 2, "dujie early finish must keep InDuJie(2)");
+    s.dujie.active.endAt = Date.now() - 1000;
+    const item70BeforeFinish = Number(s.items["70"]) || 0;
+    r = call(plainCtx, "CSDuJieFinishedReq", { DuJieType: 1 }, "dujie finish success");
+    assert(!!find(r, "SCDuJieFinishedResp") && !!find(r, "SCQueryBuildingDuJieReward"), "dujie finish must return resp + reward state");
+    assert(!find(r, "SCQuerySingleBuildingDuJieResp"), "dujie finish must not push SCQuerySingleBuildingDuJieResp");
+    assert(Number(find(r, "SCQueryBuildingDuJieReward").obj.DuJieStatus) === 3, "dujie finish must sync DuJieSuccess(3)");
+    assert(!find(r, "SCGetBuildingDuJieReward") && (Number(s.items["70"]) || 0) === item70BeforeFinish, "dujie finish must not grant reward before claim");
+    r = call(plainCtx, "CSGetBuildingDuJieReward", {}, "dujie claim reward");
+    const claimResp = find(r, "SCGetBuildingDuJieReward");
+    assert(!!claimResp && (claimResp.obj.Rewards || []).length > 0, "dujie claim must return rewards");
+    const claimState = find(r, "SCQueryBuildingDuJieReward");
+    assert(!!claimState && Number(claimState.obj.DuJieStatus) === 4, "dujie claim must push DuJieRewardRecieved(4) state");
+    assert((Number(s.items["70"]) || 0) === item70BeforeFinish + 10, "dujie claim must grant item 70 once");
+    r = call(plainCtx, "CSGetBuildingDuJieReward", {}, "dujie claim duplicate");
+    assert((find(r, "SCGetBuildingDuJieReward").obj.Rewards || []).length === 0 && Number(s.dujie.duJieStatus) === 4, "dujie duplicate claim must not grant again");
+
+    // finished 后帮派列表为空；无 active 的 selfInfo 不伪造分享码且类型默认为 1
+    r = call(plainCtx, "CSGuildBuildingDuJieListReq", {}, "dujie guild list finished");
+    assert(find(r, "SCGuildBuildingDuJieListResp").obj.Infos.length === 0, "finished dujie should leave guild list");
+    s.dujie.active = null;
+    s.dujie.duJieStatus = 0;
+    store.save();
+    r = call(plainCtx, "CSQuerySelfBuildingDuJieReq", {}, "dujie self query inactive");
+    const inactiveSelf = find(r, "SCQuerySingleBuildingDuJieResp");
+    assert(!!inactiveSelf && inactiveSelf.obj.SelfInfo.BuildingDuJieCode === "" && Number(inactiveSelf.obj.SelfInfo.DuJieRoleType) === 1, "inactive self info must not fake code and must default DuJieRoleType=1");
+  });
+
+  ok("dujie login/reLogin never push SCQuerySingleBuildingDuJieResp; reward state + active query/start/finish protocols ok");
 })();
 
 // ===========================================================================
